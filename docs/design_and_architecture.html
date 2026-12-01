@@ -181,16 +181,16 @@
     </header>
 
     <div class="stats-bar">
-      <div class="stat"><div class="k">4-Path + Leiden</div><div class="l">Adaptive Hybrid GraphRAG Router</div></div>
+      <div class="stat"><div class="k">5-Route + DRIFT</div><div class="l">HippoRAG 2 Bipartite PPR + MMR + Leiden</div></div>
       <div class="stat"><div class="k">7 RLS Tables</div><div class="l">Fail-Closed <code>NOBYPASSRLS</code> Postgres 16</div></div>
-      <div class="stat"><div class="k">15 MCP Tools</div><div class="l">100% HTTP <code>/mcp</code> &amp; <code>stdio</code> Parity</div></div>
-      <div class="stat"><div class="k">85–98% Lower</div><div class="l">Ontology Induction Cost via Centroid Sampling</div></div>
+      <div class="stat"><div class="k">15 MCP Tools</div><div class="l">100% HTTP &amp; <code>stdio</code> (<code>mcp</code> v2/v1) Parity</div></div>
+      <div class="stat"><div class="k">O(N) Token ER</div><div class="l">Batched Neural Encode &amp; Hub-Fanout Gate</div></div>
       <div class="stat"><div class="k">0 Full Scans</div><div class="l">Indexed Entities, Ego-PPR &amp; Cached Communities</div></div>
     </div>
 
     <nav class="tabs">
       <button class="tab-btn active" onclick="openTab('tab-flow', this)">1. End-to-End Architecture Flow</button>
-      <button class="tab-btn" onclick="openTab('tab-router', this)">2. Adaptive 4-Path Query Simulator</button>
+      <button class="tab-btn" onclick="openTab('tab-router', this)">2. Adaptive 5-Route Query Simulator</button>
       <button class="tab-btn" onclick="openTab('tab-security', this)">3. Multi-Tenant Security &amp; Concurrency</button>
       <button class="tab-btn" onclick="openTab('tab-catalog', this)">4. Storage Schemas, REST &amp; 15 MCP Tools</button>
     </nav>
@@ -364,30 +364,31 @@
         </p>
 
         <div class="sim-presets">
-          <button class="preset-btn active" onclick="runSim(0, this)">Multi-Hop Blast Radius (Local PPR + Safe Cypher)</button>
-          <button class="preset-btn" onclick="runSim(1, this)">Point-in-Time Historical Audit (<code>as_of_iso</code>)</button>
-          <button class="preset-btn" onclick="runSim(2, this)">Global Estate Sensemaking (Persisted Leiden)</button>
-          <button class="preset-btn" onclick="runSim(3, this)">Simple Factual Snippet Lookup (Fast Vector)</button>
+          <button class="preset-btn active" onclick="runSim(0, this)">3-Hop Unstructured Runbook (HippoRAG 2 Bipartite PPR)</button>
+          <button class="preset-btn" onclick="runSim(1, this)">Macro + Asset Drilldown (<code>HYBRID_DRIFT</code>)</button>
+          <button class="preset-btn" onclick="runSim(2, this)">Point-in-Time Historical Audit (<code>as_of_iso</code>)</button>
+          <button class="preset-btn" onclick="runSim(3, this)">Global Estate Sensemaking (Persisted Leiden)</button>
+          <button class="preset-btn" onclick="runSim(4, this)">Simple Factual Snippet Lookup (Fast Vector + MMR)</button>
         </div>
 
         <div id="sim-header" class="card" style="background:var(--bg-elev);margin-bottom:12px;"></div>
 
         <div class="route-lanes">
           <div class="lane" id="lane-vec">
-            <h4>Path 1 &amp; 2: Hybrid Vector + BM25 RRF</h4>
-            <p>Queries <code>unified_rag_chunks</code> (canonical HNSW + <code>tsvector</code> GIN) + native-dim allowlisted legacy tables, then Cross-Encoder reranks.</p>
+            <h4>Path 1 &amp; 2: Concurrent Native Vector + Disjunctive BM25 + MMR</h4>
+            <p>Queries <code>unified_rag_chunks</code> (HNSW + disjunctive <code>tsquery</code>) + concurrent native legacy tables (1 embed per model group), then applies Multi-Seed Coverage + MMR (&lambda;=0.78).</p>
           </div>
           <div class="lane" id="lane-ppr">
-            <h4>Path 3: Indexed Seeds + Bounded Ego-PPR</h4>
-            <p>Finds seeds via Neo4j <code>TEXT INDEX</code> (ABAC before <code>LIMIT</code>) + <code>pgvector</code> HNSW, expands 2–3 hop ego-subgraph, applies HippoRAG 2 inverse-degree hub damping.</p>
+            <h4>Path 3: Hub-Gated Ego-Graph + HippoRAG 2 Bipartite Passage PPR</h4>
+            <p>Neo4j <code>TEXT INDEX</code> (ranked <code>match_tier</code> + ABAC before <code>LIMIT</code>), O(1) degree Hub-Fanout Gate (<code>&le;30</code>), bipartite Entity&ndash;Passage PPR + <code>fetch_chunks_by_ids</code> provenance recovery.</p>
           </div>
           <div class="lane" id="lane-cypher">
             <h4>Path 4: Safe Template OpenCypher</h4>
-            <p>Compiles TBox-validated <code>{predicate, entity_hint}</code> into hardcoded <code>{tenant_id: $tenant_id}</code> Cypher + fail-closed <code>(source, predicate, target)</code> ABAC filter.</p>
+            <p>Compiles TBox-validated <code>{predicate, entity_hint}</code> into hardcoded <code>{tenant_id: $tenant_id}</code> Cypher (<code>WITH seed LIMIT 4</code>) + fail-closed <code>(source, predicate, target)</code> ABAC filter.</p>
           </div>
           <div class="lane" id="lane-global">
-            <h4>Global Route: Cached Leiden Communities</h4>
-            <p>Reads build-time <code>kg_community_summaries</code> in O(C), strips restricted member entities per caller <code>acl_groups</code>, and ranks thematic clusters.</p>
+            <h4>Global / DRIFT: Cached Leiden Communities</h4>
+            <p>Reads build-time <code>kg_community_summaries</code> in O(C), strips restricted member entities per caller <code>acl_groups</code>, and either synthesizes globally or primes <code>HYBRID_DRIFT</code> local drilldown.</p>
           </div>
         </div>
 
@@ -534,14 +535,14 @@
         code: "CREATE UNIQUE INDEX uq_kg_sync_jobs_active_tenant\n  ON kg_sync_jobs (tenant_id)\n  WHERE status IN ('QUEUED', 'RUNNING');"
       },
       {
-        title: "Stage 5 — Zero-Full-Scan Adaptive 4-Path Hybrid GraphRAG Engine",
+        title: "Stage 5 — Zero-Full-Scan Adaptive 5-Route Hybrid GraphRAG Engine",
         modules: "adaptive_router.py · rag_engine.py · graph_analytics.py",
         bullets: [
-          "<strong>Zero Full-Graph Loads Per Query</strong>: All 5 query primitives avoid <code>get_all_entities()</code> / <code>get_all_edges()</code> — using Neo4j indexed search (with ABAC pushed before <code>LIMIT</code>), <code>pgvector</code> HNSW entity search, bounded 2–3 hop ego-subgraphs, and build-time persisted <code>kg_community_summaries</code>.",
-          "<strong>HippoRAG 2 Inverse-Degree Hub Damping</strong>: Dampens generic super-hubs (e.g., <code>SOC2-Type-II</code> connected to 100s of leaves) so specific operational dependencies rank first.",
-          "<strong>Injection-Proof Path 4 OpenCypher</strong>: Never executes raw LLM-written Cypher — compiles TBox-validated JSON intent into hardcoded <code>{tenant_id: $tenant_id}</code> templates + fail-closed <code>(source, predicate, target)</code> ABAC verification."
+          "<strong>HippoRAG 2 Bipartite Passage&ndash;Entity PPR</strong>: Builds a bipartite graph of entities + <code>passage::&lt;chunk_id&gt;</code> provenance nodes weighted by inverse entity frequency (<code>0.65 / sqrt(df)</code>), resets PPR jointly from sparse seed entities and dense RRF chunks, and fetches newly discovered 3-hop runbook passages via RLS/ABAC-enforced <code>fetch_chunks_by_ids</code>.",
+          "<strong>O(1) Neo4j Hub-Fanout Frontier Gate &amp; Multi-Seed MMR</strong>: <code>COUNT { (b)-[:KG_RELATION]-() } &le; 30</code> records edges into shared taxonomy hubs without bouncing into unrelated sibling stacks; MMR (&lambda;=0.78) + multi-entity seed coverage prevents comparative query starvation.",
+          "<strong><code>HYBRID_DRIFT</code> &amp; Injection-Proof OpenCypher</strong>: Bridges macro Leiden community summaries with local entity/passage drilldown; Path 4 compiles TBox-validated JSON plans into hardcoded <code>{tenant_id: $tenant_id}</code> templates (<code>WITH seed LIMIT 4</code>) + fail-closed ABAC verification."
         ],
-        code: "# Env-selectable real embeddings in production:\nKG_FABRIC_EMBEDDING_PROVIDER=gemini   # hash | gemini | openai | bedrock | sentence_transformers"
+        code: "# Env-selectable batched real embeddings in production:\nKG_FABRIC_EMBEDDING_PROVIDER=sentence_transformers  # hash | gemini | openai | bedrock | sentence_transformers"
       },
       {
         title: "Stage 6 — Co-Hosted FastAPI REST, 15-Tool MCP, Quality Scorecard & Console",
@@ -557,16 +558,26 @@
 
     const SIMS = [
       {
-        query: "What compliance mandates and CVEs impact upstream databases connected to payment-router-01?",
-        route: "LOCAL_MULTIHOP_PPR",
+        query: "What WAF policy, envoy_burst_rps setting, and X-Shield-Token header are required by the runbook mitigating the vulnerability affecting payments-svc-01?",
+        route: "LOCAL_MULTIHOP_PPR (HippoRAG 2 Bipartite Passage-Entity PPR)",
         lanes: ["lane-vec", "lane-ppr", "lane-cypher"],
-        trace: `1. AdaptiveQueryRouter -> LOCAL_MULTIHOP_PPR (multi-hop relational keywords + entity detected)
-2. Path 1 & 2 (pgvector): Hybrid HNSW + GIN BM25 + native legacy table RRF (filtered by caller_acl_groups) -> Cross-Encoder reranked
-3. Path 3 (Neo4j Index + Bounded Ego-PPR):
-   - search_entities_indexed('payment-router-01') [ABAC filter applied BEFORE LIMIT] -> ent::tenant_alpha::cloudservice::payment-router-01
-   - expand_k_hop_subgraph(max_hops=2) + fetch_ego_subgraph -> HippoRAG 2 inverse-degree hub damping penalizes noisy hubs
-   - Cross-KB Bridge detected: payment-router-01 -> aurora-ledger-01 -> [PCI-DSS-4.0, GDPR-Article-32] across 4 KBs
-4. Path 4 (Safe Template OpenCypher): TBox predicate GOVERNED_BY compiled into {tenant_id: $tenant_id} template + fail-closed ABAC row check`
+        trace: `1. AdaptiveQueryRouter -> LOCAL_MULTIHOP_PPR (operational multi-hop + specific asset detected)
+2. Path 1 & 2 (pgvector): Concurrent native legacy fan-out + canonical HNSW + disjunctive GIN BM25 RRF
+3. Path 3 (Neo4j Hub-Gated Ego-Graph + HippoRAG 2 Bipartite Passage PPR):
+   - search_entities_indexed('payments-svc-01') [ranked match_tier + ABAC before LIMIT]
+   - Hub-Fanout Gate (COUNT { (b)-[:KG_RELATION]-() } <= 30) blocks 120-deg taxonomy bounce while walking:
+     payments-svc-01 <-[AFFECTS_ASSET]- CVE-2026-5001 -[MITIGATED_BY_CONTROL]-> WAF-Policy-001 -> passage::waf_runbook_001
+   - fetch_chunks_by_ids() pulls the unextracted Envoy runbook prose (envoy_burst_rps=327, X-Shield-Token-9001) under RLS + ABAC!
+4. Rerank: Multi-Seed Coverage + MMR (lambda=0.78) returns balanced, non-redundant evidence`
+      },
+      {
+        query: "Across all enterprise ecosystems and overall compliance themes, how is identity-svc-05 positioned in terms of database governance and active vulnerabilities?",
+        route: "HYBRID_DRIFT (Microsoft GraphRAG DRIFT Macro + Local Drilldown)",
+        lanes: ["lane-global", "lane-vec", "lane-ppr", "lane-cypher"],
+        trace: `1. AdaptiveQueryRouter -> HYBRID_DRIFT (combines macro 'across all / overall' cues WITH specific asset 'identity-svc-05')
+2. Macro Priming: Loads build-time Leiden communities from kg_community_summaries in O(C) + strips restricted ACL entities
+3. Local Drilldown: Runs Paths 1-4 for identity-svc-05 -> aurora-identity-db-05 -> GDPR-Article-32 + active CVE advisory
+4. Synthesizes macro ecosystem themes alongside exact entity lineage & provenance chunks in one pass`
       },
       {
         query: "Where was payment-router-01 deployed and which cost center owned it on 2026-06-01?",
@@ -592,8 +603,8 @@
         route: "FACTUAL_VECTOR",
         lanes: ["lane-vec"],
         trace: `1. AdaptiveQueryRouter -> FACTUAL_VECTOR (direct single-hop document snippet lookup; skips graph traversal overhead)
-2. Executes PostgreSQL unified_rag_chunks HNSW + tsvector BM25 RRF + allowlisted native legacy table fan-out
-3. Scrubbed chunk returned (<BEARER_JWT_TOKEN> redacted at ingest) + Cross-Encoder reranked in single-digit milliseconds`
+2. Executes PostgreSQL unified_rag_chunks HNSW + disjunctive tsvector BM25 RRF + allowlisted native legacy table fan-out
+3. Scrubbed contextual chunk returned (<BEARER_JWT_TOKEN> redacted at ingest) + MMR reranked`
       }
     ];
 

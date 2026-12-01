@@ -2488,3 +2488,124 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
         await svc.close()
 
     asyncio.run(_run())
+
+
+def test_sota_hipporag2_bipartite_ppr_hybrid_drift_mmr_and_token_er() -> None:
+    """
+    Verifies the 2025-2026 SOTA retrieval & scale upgrades:
+      1. HippoRAG 2 Bipartite Passage-Entity PPR recovers a 2-hop provenance chunk via
+         `fetch_chunks_by_ids` even when the query has zero lexical overlap with that chunk.
+      2. `AdaptiveQueryRouter` routes macro+asset queries to `HYBRID_DRIFT` (returning both
+         persisted Leiden community summaries AND concrete local facts/chunks).
+      3. Multi-Entity Seed Coverage + MMR guarantees balanced chunks across comparative entities.
+      4. `CrossKBEntityResolver` token-inverted blocking merges variants while still blocking siblings.
+      5. Contextual Retrieval chunk headers (`[Domain: ... | KB: ... | Section: ...]`) are stamped.
+    """
+    import asyncio
+    from enterprise_kg_fabric import (
+        AdaptiveQueryRouter,
+        GraphRAGQueryRequest,
+        QueryRouteDecision,
+        RawDocumentInput,
+    )
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        chunks = await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_svc_a",
+                    kb_id="kb_sre",
+                    tenant_id="t_sota",
+                    domain_tag="sre",
+                    title="Payments Topology",
+                    acl_groups=["public"],
+                    content=(
+                        "Microservice payments-svc-01 depends on aurora-pay-01. "
+                        "Vulnerability CVE-2026-7701 affects payments-svc-01."
+                    ),
+                ),
+                RawDocumentInput(
+                    doc_id="doc_waf_b",
+                    kb_id="kb_secops",
+                    tenant_id="t_sota",
+                    domain_tag="secops",
+                    title="WAF Advisory",
+                    acl_groups=["public"],
+                    content=(
+                        "Vulnerability CVE-2026-7701 is mitigated by WAF-Edge-701. "
+                        "Operational note: set envoy_burst_rps=555 and rotate X-Shield-701."
+                    ),
+                ),
+                RawDocumentInput(
+                    doc_id="doc_svc_c",
+                    kb_id="kb_sre",
+                    tenant_id="t_sota",
+                    domain_tag="sre",
+                    title="Trading Topology",
+                    acl_groups=["public"],
+                    content="Microservice trading-svc-02 depends on aurora-trd-02.",
+                ),
+            ]
+        )
+        assert all(c.text.startswith("[Domain:") for c in chunks)
+
+        await svc.induce_and_align_ontology(tenant_id="t_sota")
+        rep = await svc.build_or_update_knowledge_graph(tenant_id="t_sota", incremental=True)
+        assert rep.canonical_entities_after_er >= 5
+
+        # 1. HippoRAG 2 Bipartite Passage PPR recovers 2-hop operational prose (`envoy_burst_rps=555`)
+        resp_ppr = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_sota",
+                query="What mitigation and envoy_burst_rps apply to payments-svc-01?",
+                caller_acl_groups=["public"],
+                max_graph_hops=3,
+                use_adaptive_routing=True,
+                enable_bipartite_passage_ppr=True,
+                enable_mmr_diversity=True,
+            )
+        )
+        assert resp_ppr.route_taken == QueryRouteDecision.LOCAL_MULTIHOP_PPR
+        assert "envoy_burst_rps=555" in " ".join(c.text for c in resp_ppr.chunk_contexts)
+        assert any(
+            "hipporag2_bipartite_passage_ppr" in c.retrieval_channels
+            for c in resp_ppr.chunk_contexts
+        )
+
+        # 2. Macro + specific asset routes to HYBRID_DRIFT with both communities AND local facts
+        drift_q = (
+            "Across all enterprise ecosystems and overall themes, what database depends on payments-svc-01?"
+        )
+        assert AdaptiveQueryRouter.classify_query(drift_q) == QueryRouteDecision.HYBRID_DRIFT
+        resp_drift = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_sota",
+                query=drift_q,
+                caller_acl_groups=["public"],
+                use_adaptive_routing=True,
+            )
+        )
+        assert resp_drift.route_taken == QueryRouteDecision.HYBRID_DRIFT
+        assert len(resp_drift.community_summaries_used) >= 1
+        assert len(resp_drift.graph_facts) >= 1
+
+        # 3. Comparative query covers BOTH entities via Multi-Seed Coverage + MMR
+        resp_cmp = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_sota",
+                query="Compare payments-svc-01 versus trading-svc-02 databases",
+                caller_acl_groups=["public"],
+                top_k_chunks=4,
+                use_adaptive_routing=True,
+                enable_mmr_diversity=True,
+            )
+        )
+        cmp_blob = " ".join(c.text for c in resp_cmp.chunk_contexts)
+        assert "payments-svc-01" in cmp_blob and "trading-svc-02" in cmp_blob
+        await svc.close()
+
+    asyncio.run(_run())

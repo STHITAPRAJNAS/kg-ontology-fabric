@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import math
 from typing import Sequence
 
 from .models import (
@@ -63,17 +64,31 @@ class GraphAnalyticsEngine:
         seed_nodes: Sequence[str],
         alpha: float = 0.85,
         max_iter: int = 150,
+        personalization_weights: dict[str, float] | None = None,
     ) -> tuple[dict[str, float], str]:
         """
-        Computes Personalized PageRank (PPR) seeded from `seed_nodes`.
+        Computes Personalized PageRank (PPR) seeded from `seed_nodes` or explicit
+        `personalization_weights` (HippoRAG 2 dense-sparse phrase+passage reset).
         Reuses `networkx.pagerank` if installed, otherwise runs exact sparse power iteration.
         """
         node_set = set(nodes)
-        valid_seeds = [s for s in seed_nodes if s in node_set]
-        if not node_set or not valid_seeds:
+        if not node_set:
             return {}, "empty"
 
-        pers = {n: (1.0 / len(valid_seeds) if n in valid_seeds else 0.0) for n in node_set}
+        if personalization_weights:
+            raw_p = {
+                n: max(0.0, float(personalization_weights.get(n, 0.0))) for n in node_set
+            }
+            p_sum = sum(raw_p.values())
+            if p_sum <= 1e-12:
+                return {}, "empty"
+            pers = {n: v / p_sum for n, v in raw_p.items()}
+            valid_seeds = [n for n, v in pers.items() if v > 0.0]
+        else:
+            valid_seeds = [s for s in seed_nodes if s in node_set]
+            if not valid_seeds:
+                return {}, "empty"
+            pers = {n: (1.0 / len(valid_seeds) if n in valid_seeds else 0.0) for n in node_set}
 
         try:
             import networkx as nx
@@ -114,7 +129,7 @@ class GraphAnalyticsEngine:
             dangling_mass = sum(scores[n] for n in node_set if deg_sum[n] <= 0.0)
             if dangling_mass > 0.0:
                 for s in valid_seeds:
-                    new_scores[s] += alpha * dangling_mass / len(valid_seeds)
+                    new_scores[s] += alpha * dangling_mass * pers[s]
 
             for u, neighbors in adj.items():
                 d_u = deg_sum[u]
@@ -142,8 +157,21 @@ class GraphAnalyticsEngine:
         as_of_iso: str | None = None,
         include_quarantined: bool = False,
         caller_acl_groups: Sequence[str] | None = None,
+        seed_passage_weights: dict[str, float] | None = None,
+        passage_reset_weight: float = 0.20,
+        enable_bipartite_passages: bool = True,
+        top_k_passages: int = 8,
     ) -> PPRSearchResponse:
-        # Filter entities & edges by governance bucket, bi-temporal validity, and ABAC ACLs
+        """
+        HippoRAG 2 Bipartite Entity-Passage Personalized PageRank:
+          1. Filters entities & edges by governance bucket, bi-temporal validity, and ABAC ACLs.
+          2. Applies transition-level inverse-hub damping on high-degree shared sinks (e.g. `PCI-DSS-4.0`,
+             `us-east-1`) so random-walk probability mass does NOT leak into unrelated sibling services.
+          3. Integrates `passage::<chunk_id>` provenance nodes connected to their contained entities
+             with specificity weight `0.65 / sqrt(df(entity))`, and fuses sparse entity seeds with
+             dense/hybrid passage seeds (`seed_passage_weights`).
+          4. Simultaneously ranks multi-hop graph facts AND associative multi-hop provenance passages!
+        """
         allowed_entities = {
             eid: ent
             for eid, ent in entities.items()
@@ -160,19 +188,101 @@ class GraphAnalyticsEngine:
             and _is_acl_allowed(e.acl_groups, caller_acl_groups)
         ]
 
-        undirected = [
-            (e.source_entity_id, e.target_entity_id, max(0.1, e.confidence))
-            for e in allowed_edges
-        ]
+        node_degree: dict[str, int] = defaultdict(int)
+        for e in allowed_edges:
+            node_degree[e.source_entity_id] += 1
+            node_degree[e.target_entity_id] += 1
+
+        seed_set = set(seed_entity_ids)
+        undirected: list[tuple[str, str, float]] = []
+        for e in allowed_edges:
+            u, v = e.source_entity_id, e.target_entity_id
+            # Damp random-walk transitions through high-degree non-seed hub supernodes
+            hub_penalty = 1.0
+            if u not in seed_set and node_degree[u] >= 5:
+                hub_penalty *= 1.0 / math.sqrt(node_degree[u])
+            if v not in seed_set and node_degree[v] >= 5:
+                hub_penalty *= 1.0 / math.sqrt(node_degree[v])
+            undirected.append((u, v, max(0.05, e.confidence * hub_penalty)))
+
+        all_graph_nodes: list[str] = list(allowed_entities.keys())
+        passage_prefix = "passage::"
+
+        if enable_bipartite_passages:
+            entity_chunks: dict[str, set[str]] = defaultdict(set)
+            for eid, ent in allowed_entities.items():
+                for cid in ent.source_chunk_ids:
+                    if cid:
+                        entity_chunks[eid].add(cid)
+            for e in allowed_edges:
+                for cid in e.source_chunk_ids:
+                    if cid:
+                        entity_chunks[e.source_entity_id].add(cid)
+                        entity_chunks[e.target_entity_id].add(cid)
+
+            passage_nodes_seen: set[str] = set()
+            for eid, cids in entity_chunks.items():
+                # Specificity weight: entities appearing in fewer chunks carry stronger passage signal
+                spec_w = 0.65 / math.sqrt(max(1, len(cids)))
+                for cid in cids:
+                    p_node = f"{passage_prefix}{cid}"
+                    if p_node not in passage_nodes_seen:
+                        passage_nodes_seen.add(p_node)
+                        all_graph_nodes.append(p_node)
+                    undirected.append((eid, p_node, spec_w))
+
+            if seed_passage_weights:
+                for cid in seed_passage_weights:
+                    p_node = f"{passage_prefix}{cid}"
+                    if p_node not in passage_nodes_seen:
+                        passage_nodes_seen.add(p_node)
+                        all_graph_nodes.append(p_node)
+
+        # Build HippoRAG 2 Dense-Sparse Personalization Vector
+        pers_weights: dict[str, float] = {}
+        valid_ent_seeds = [eid for eid in seed_entity_ids if eid in allowed_entities]
+        valid_pass_seeds = (
+            {
+                f"{passage_prefix}{cid}": max(0.0, float(w))
+                for cid, w in (seed_passage_weights or {}).items()
+                if enable_bipartite_passages and float(w) > 0.0
+            }
+        )
+        pass_sum = sum(valid_pass_seeds.values())
+
+        if valid_ent_seeds and pass_sum > 0.0:
+            ent_budget = max(0.05, 1.0 - passage_reset_weight)
+            pass_budget = 1.0 - ent_budget
+            for eid in valid_ent_seeds:
+                pers_weights[eid] = ent_budget / len(valid_ent_seeds)
+            for p_node, w in valid_pass_seeds.items():
+                pers_weights[p_node] = pass_budget * (w / pass_sum)
+        elif valid_ent_seeds:
+            for eid in valid_ent_seeds:
+                pers_weights[eid] = 1.0 / len(valid_ent_seeds)
+        elif pass_sum > 0.0:
+            for p_node, w in valid_pass_seeds.items():
+                pers_weights[p_node] = w / pass_sum
+
         ppr_scores, engine_used = self.compute_personalized_pagerank(
-            nodes=list(allowed_entities.keys()),
+            nodes=all_graph_nodes,
             undirected_edges=undirected,
-            seed_nodes=seed_entity_ids,
+            seed_nodes=valid_ent_seeds,
             alpha=alpha,
+            personalization_weights=pers_weights if pers_weights else None,
         )
 
-        # Rank nodes by PPR score
-        sorted_nodes = sorted(ppr_scores.items(), key=lambda x: x[1], reverse=True)
+        # Separate Entity PPR scores and Passage PPR scores
+        entity_ppr = {
+            k: v for k, v in ppr_scores.items() if not k.startswith(passage_prefix) and k in allowed_entities
+        }
+        passage_ppr = [
+            {"chunk_id": k[len(passage_prefix) :], "ppr_score": round(v, 6)}
+            for k, v in sorted(ppr_scores.items(), key=lambda x: x[1], reverse=True)
+            if k.startswith(passage_prefix) and v > 1e-5
+        ][:top_k_passages]
+
+        sorted_nodes = sorted(entity_ppr.items(), key=lambda x: x[1], reverse=True)
         top_ranked_nodes = [
             {
                 "entity_id": eid,
@@ -185,20 +295,11 @@ class GraphAnalyticsEngine:
             if score > 1e-4
         ]
 
-        # Compute node degrees for HippoRAG 2 inverse-degree hub damping
-        import math
-
-        node_degree: dict[str, int] = defaultdict(int)
-        for e in allowed_edges:
-            node_degree[e.source_entity_id] += 1
-            node_degree[e.target_entity_id] += 1
-
-        # Score each edge by hub-damped PPR (penalizes supernode hubs like SOC2/Java with high degree)
-        seed_set = set(seed_entity_ids)
+        # Score each edge by hub-damped PPR
         ranked_facts: list[RetrievedGraphFact] = []
         for edge in allowed_edges:
-            ps = ppr_scores.get(edge.source_entity_id, 0.0)
-            pt = ppr_scores.get(edge.target_entity_id, 0.0)
+            ps = entity_ppr.get(edge.source_entity_id, 0.0)
+            pt = entity_ppr.get(edge.target_entity_id, 0.0)
             d_s = 1.0 if edge.source_entity_id in seed_set else math.sqrt(max(1, node_degree[edge.source_entity_id]))
             d_t = 1.0 if edge.target_entity_id in seed_set else math.sqrt(max(1, node_degree[edge.target_entity_id]))
             damped_s = ps / d_s
@@ -235,6 +336,7 @@ class GraphAnalyticsEngine:
             tenant_id=tenant_id,
             engine_used=engine_used,
             top_ranked_nodes=top_ranked_nodes,
+            top_ranked_passages=passage_ppr,
             ranked_facts=ranked_facts[:top_k_facts],
         )
 

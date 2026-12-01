@@ -120,10 +120,12 @@ class EnterpriseHybridGraphRAGEngine:
     ) -> tuple[str, dict[str, Any]]:
         if matched_predicate and primary_seed:
             cypher = (
-                "MATCH (seed:Entity {tenant_id: $tenant_id})-[:KG_RELATION*0..3]-(s:Entity {tenant_id: $tenant_id})"
+                "MATCH (seed:Entity {tenant_id: $tenant_id}) "
+                "WHERE seed.canonical_name = $entity_name OR toLower(seed.canonical_name) CONTAINS toLower($entity_name) "
+                "WITH seed LIMIT 4 "
+                "MATCH (seed)-[:KG_RELATION*0..2]-(s:Entity {tenant_id: $tenant_id})"
                 "-[r:KG_RELATION]->(t:Entity {tenant_id: $tenant_id}) "
                 "WHERE r.predicate = $predicate AND r.t_invalid = 'ACTIVE' "
-                "AND toLower(seed.canonical_name) CONTAINS toLower($entity_name) "
                 "RETURN DISTINCT s.canonical_name AS source, r.predicate AS predicate, "
                 "t.canonical_name AS target, r.source_kb_ids AS source_kbs "
                 "LIMIT 25"
@@ -214,10 +216,12 @@ class EnterpriseHybridGraphRAGEngine:
 
         if matched_predicate and primary_seed:
             cypher = (
-                "MATCH (seed:Entity {tenant_id: $tenant_id})-[:KG_RELATION*0..3]-(s:Entity {tenant_id: $tenant_id})"
+                "MATCH (seed:Entity {tenant_id: $tenant_id}) "
+                "WHERE seed.canonical_name = $entity_name OR toLower(seed.canonical_name) CONTAINS toLower($entity_name) "
+                "WITH seed LIMIT 4 "
+                "MATCH (seed)-[:KG_RELATION*0..2]-(s:Entity {tenant_id: $tenant_id})"
                 "-[r:KG_RELATION]->(t:Entity {tenant_id: $tenant_id}) "
                 "WHERE r.predicate = $predicate AND r.t_invalid = 'ACTIVE' "
-                "AND toLower(seed.canonical_name) CONTAINS toLower($entity_name) "
                 "RETURN DISTINCT s.canonical_name AS source, r.predicate AS predicate, "
                 "t.canonical_name AS target, r.source_kb_ids AS source_kbs "
                 "LIMIT 25"
@@ -258,15 +262,18 @@ class EnterpriseHybridGraphRAGEngine:
             else QueryRouteDecision.LOCAL_MULTIHOP_PPR
         )
 
-        # Route A: Microsoft GraphRAG Global Sensemaking via Persisted Build-Time Communities
-        if route == QueryRouteDecision.GLOBAL_SENSEMAKING:
+        # Route A / DRIFT Priming: Microsoft GraphRAG Global Sensemaking via Persisted Communities
+        drift_communities: list[Any] = []
+        drift_global_header: str = ""
+        if route in (QueryRouteDecision.GLOBAL_SENSEMAKING, QueryRouteDecision.HYBRID_DRIFT):
             persisted = await self.vector_store.load_community_summaries(request.tenant_id)
+            top_c = 4 if route == QueryRouteDecision.GLOBAL_SENSEMAKING else 3
             if persisted:
                 global_res = self.graph_analytics.query_persisted_communities(
                     tenant_id=request.tenant_id,
                     query=request.query,
                     persisted_communities=persisted,
-                    top_k_communities=4,
+                    top_k_communities=top_c,
                     caller_acl_groups=request.caller_acl_groups,
                 )
             else:
@@ -284,45 +291,55 @@ class EnterpriseHybridGraphRAGEngine:
                     tenant_id=request.tenant_id,
                     query=request.query,
                     persisted_communities=built_comms,
-                    top_k_communities=4,
+                    top_k_communities=top_c,
                     caller_acl_groups=request.caller_acl_groups,
                     engine_used=eng,
                 )
-            contributing_kbs = sorted(
-                {kb for comm in global_res.communities_matched for kb in comm.contributing_kb_ids}
-            )
-            return GraphRAGQueryResponse(
-                query=request.query,
-                tenant_id=request.tenant_id,
-                tbox_version=tbox.version,
-                route_taken=route,
-                synthesized_answer=global_res.synthesized_global_answer,
-                generated_opencypher_query="-- Routed to Persisted Leiden Community Global Sensemaking",
-                community_summaries_used=[
-                    c.model_dump(exclude={"embedding"}) for c in global_res.communities_matched
-                ],
-                provenance_kbs_contributing=contributing_kbs,
-                retrieval_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            )
+
+            if route == QueryRouteDecision.GLOBAL_SENSEMAKING:
+                contributing_kbs = sorted(
+                    {kb for comm in global_res.communities_matched for kb in comm.contributing_kb_ids}
+                )
+                return GraphRAGQueryResponse(
+                    query=request.query,
+                    tenant_id=request.tenant_id,
+                    tbox_version=tbox.version,
+                    route_taken=route,
+                    synthesized_answer=global_res.synthesized_global_answer,
+                    generated_opencypher_query="-- Routed to Persisted Leiden Community Global Sensemaking",
+                    community_summaries_used=[
+                        c.model_dump(exclude={"embedding"}) for c in global_res.communities_matched
+                    ],
+                    provenance_kbs_contributing=contributing_kbs,
+                    retrieval_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+            drift_communities = [
+                c.model_dump(exclude={"embedding"}) for c in global_res.communities_matched
+            ]
+            drift_global_header = global_res.synthesized_global_answer
 
         q_vec = self.embedding_provider.embed_text(request.query, dim=self.canonical_dim)
 
-        # Path 1 & 2: Multi-KB Hybrid RRF Chunk Search (with ABAC ACL Trimming + Cross-Encoder Reranking)
+        # Path 1 & 2: Multi-KB Hybrid RRF Chunk Search (fetch wider candidate pool for MMR + PPR fusion)
+        candidate_pool_k = max(request.top_k_chunks * 2, 10)
         raw_chunks = await self.vector_store.hybrid_search_chunks(
             tenant_id=request.tenant_id,
             query_text=request.query,
             query_embedding=q_vec,
-            top_k=request.top_k_chunks,
+            top_k=candidate_pool_k,
             kb_filter=request.kb_filter,
             domain_filter=request.domain_filter,
             caller_acl_groups=request.caller_acl_groups,
         )
-        chunk_contexts = self.reranker.rerank_chunks(
-            request.query, raw_chunks, top_k=request.top_k_chunks
-        )
 
         # Route B: Fast Factual Vector-Only Route (skips graph overhead on simple lookups)
         if route == QueryRouteDecision.FACTUAL_VECTOR:
+            chunk_contexts = self.reranker.rerank_chunks(
+                request.query,
+                raw_chunks,
+                top_k=request.top_k_chunks,
+                enable_mmr=request.enable_mmr_diversity,
+            )
             answer_lines = ["### Direct Vector KB Evidence (Adaptive Fast Path)"]
             for chk in chunk_contexts[:4]:
                 snippet = chk.text[:180].replace("\n", " ")
@@ -390,7 +407,7 @@ class EnterpriseHybridGraphRAGEngine:
             caller_acl_groups=request.caller_acl_groups,
         )
 
-        # HippoRAG 2 PPR Hub-Damped Re-Scoring on BOUNDED ego-subgraph (zero full-graph scan!)
+        # HippoRAG 2 Bipartite Entity-Passage PPR on BOUNDED ego-subgraph (zero full-graph scan!)
         ego_entities: dict[str, KGEntityNode] = {e.entity_id: e for e in seed_entities}
         if request.use_ppr_ranking and seed_entity_ids and graph_facts:
             ego_entities, ego_edges = await self.graph_store.fetch_ego_subgraph(
@@ -401,20 +418,90 @@ class EnterpriseHybridGraphRAGEngine:
                 as_of_iso=request.as_of_iso,
                 caller_acl_groups=request.caller_acl_groups,
             )
+            seed_passage_w = (
+                {c.chunk_id: max(0.001, c.rrf_score) for c in raw_chunks[:6]}
+                if request.enable_bipartite_passage_ppr
+                else None
+            )
             ppr_res = self.graph_analytics.search_ppr_subgraph(
                 tenant_id=request.tenant_id,
                 entities=ego_entities,
                 edges=ego_edges,
                 seed_entity_ids=seed_entity_ids,
-                top_k_facts=max(len(graph_facts), 25),
+                top_k_facts=max(len(graph_facts), 30),
                 as_of_iso=request.as_of_iso,
                 include_quarantined=request.include_quarantined_overflow,
                 caller_acl_groups=request.caller_acl_groups,
+                seed_passage_weights=seed_passage_w,
+                enable_bipartite_passages=request.enable_bipartite_passage_ppr,
+                top_k_passages=max(request.top_k_chunks, 8),
             )
             ppr_by_edge = {f.edge_id: f.ppr_score for f in ppr_res.ranked_facts}
+
+            # Query-aspect predicate affinity boost so multi-hop target edges surface cleanly in top-10
+            wanted_preds: set[str] = set()
+            if any(w in q_lower for w in ("compliance", "pci", "gdpr", "soc2", "hipaa", "iso", "sox", "govern", "standard")):
+                wanted_preds.add("GOVERNED_BY")
+            if any(w in q_lower for w in ("cost", "finops", "budget", "allocat", "cc-")):
+                wanted_preds.add("OWNED_BY_PRIMARY")
+            if any(w in q_lower for w in ("region", "failover", "deploy", "host")):
+                wanted_preds.add("DEPLOYED_IN_PRIMARY")
+            if any(w in q_lower for w in ("waf", "mitigat", "remediat", "runbook", "burst", "control", "shield")):
+                wanted_preds.add("MITIGATED_BY_CONTROL")
+                wanted_preds.add("AFFECTS_ASSET")
+            if any(w in q_lower for w in ("cve", "vulnerab", "affect", "advisory")):
+                wanted_preds.add("AFFECTS_ASSET")
+            if any(w in q_lower for w in ("database", "aurora", "depend", "upstream", "behind", "gateway")):
+                wanted_preds.add("DEPENDS_ON")
+
             for gf in graph_facts:
                 gf.ppr_score = ppr_by_edge.get(gf.edge_id, 0.0)
-            graph_facts.sort(key=lambda f: (f.hop_distance, -f.ppr_score, -f.confidence))
+            graph_facts.sort(
+                key=lambda f: (
+                    0 if (f.hop_distance == 1 or f.predicate in wanted_preds) else f.hop_distance,
+                    -(f.ppr_score + (0.15 if f.predicate in wanted_preds else 0.0)),
+                    -f.confidence,
+                )
+            )
+
+            # HippoRAG 2 Associative Passage Feedback: pull multi-hop provenance chunks discovered by
+            # bipartite PPR that direct vector/BM25 search missed (strictly RLS + ABAC filtered!)
+            if request.enable_bipartite_passage_ppr and ppr_res.top_ranked_passages:
+                existing_by_cid = {c.chunk_id: c for c in raw_chunks}
+                missing_ppr_cids: list[str] = []
+                ppr_score_by_cid: dict[str, float] = {}
+                for p_item in ppr_res.top_ranked_passages:
+                    cid = str(p_item["chunk_id"])
+                    psc = float(p_item["ppr_score"])
+                    ppr_score_by_cid[cid] = psc
+                    if cid in existing_by_cid:
+                        chk_ex = existing_by_cid[cid]
+                        chk_ex.rrf_score = round(chk_ex.rrf_score + (0.30 * psc), 5)
+                        if "hipporag2_bipartite_passage_ppr" not in chk_ex.retrieval_channels:
+                            chk_ex.retrieval_channels.append("hipporag2_bipartite_passage_ppr")
+                    else:
+                        missing_ppr_cids.append(cid)
+                if missing_ppr_cids:
+                    fetched_ppr_chunks = await self.vector_store.fetch_chunks_by_ids(
+                        tenant_id=request.tenant_id,
+                        chunk_ids=missing_ppr_cids[: max(request.top_k_chunks, 6)],
+                        kb_filter=request.kb_filter,
+                        domain_filter=request.domain_filter,
+                        caller_acl_groups=request.caller_acl_groups,
+                    )
+                    for p_chk in fetched_ppr_chunks:
+                        psc = ppr_score_by_cid.get(p_chk.chunk_id, 0.0)
+                        p_chk.rrf_score = round(0.022 + (0.45 * psc), 5)
+                        raw_chunks.append(p_chk)
+
+        # Rerank & diversify across all seed entities + complementary KBs via MMR
+        chunk_contexts = self.reranker.rerank_chunks(
+            request.query,
+            raw_chunks,
+            top_k=request.top_k_chunks,
+            seed_entity_names=[e.canonical_name for e in seed_entities],
+            enable_mmr=request.enable_mmr_diversity,
+        )
 
         # Path 4: Text-to-OpenCypher Structured Query Execution (with strict fail-closed ABAC post-filtering)
         cypher_query, cypher_params = await self.synthesize_opencypher_async(
@@ -460,9 +547,12 @@ class EnterpriseHybridGraphRAGEngine:
 
         # Synthesize Grounded Answer with Cross-KB Lineage Citations & N-ary Qualifiers
         answer_lines: list[str] = []
+        if drift_global_header:
+            answer_lines.append("### Macro Community Context (DRIFT Global Priming)")
+            answer_lines.append(drift_global_header[:600])
         if graph_facts:
             answer_lines.append("### Knowledge Graph Multi-Hop Facts (Neo4j / Neptune + PPR Ranked)")
-            for gf in graph_facts[:10]:
+            for gf in graph_facts[:12]:
                 kb_badge = ", ".join(gf.source_kb_ids)
                 bridge_tag = " [CROSS-KB BRIDGE]" if gf.is_cross_kb_bridge else ""
                 qual_str = f" | qualifiers={gf.qualifiers}" if gf.qualifiers else ""
@@ -473,15 +563,19 @@ class EnterpriseHybridGraphRAGEngine:
                 )
 
         if chunk_contexts:
-            answer_lines.append("\n### Supporting Vector KB Evidence (`pgvector` Hybrid RRF + Reranked)")
-            for chk in chunk_contexts[:4]:
-                snippet = chk.text[:180].replace("\n", " ")
+            answer_lines.append("\n### Supporting Vector KB Evidence (`pgvector` Hybrid RRF + HippoRAG-2 Passage PPR + MMR)")
+            for chk in chunk_contexts[:6]:
+                snippet = chk.text[:220].replace("\n", " ")
                 answer_lines.append(
                     f"- **[{chk.kb_id} | {chk.chunk_id}]** (score={chk.rrf_score:.4f}): {snippet}..."
                 )
 
         if not answer_lines:
             answer_lines.append("No matching knowledge graph facts or vector chunks found for the tenant / ACL scope.")
+
+        for dc in drift_communities:
+            for c_kb in dc.get("contributing_kb_ids", []):
+                contributing_kbs.add(c_kb)
 
         deterministic_answer = "\n".join(answer_lines)
         final_answer = (
@@ -504,6 +598,7 @@ class EnterpriseHybridGraphRAGEngine:
             cross_kb_bridge_entities=bridge_entities,
             graph_facts=graph_facts,
             chunk_contexts=chunk_contexts,
+            community_summaries_used=drift_communities,
             provenance_kbs_contributing=sorted(contributing_kbs),
             retrieval_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )

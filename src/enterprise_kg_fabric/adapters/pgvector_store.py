@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import json
 import os
@@ -473,6 +474,27 @@ class PgVectorStorePort(ABC):
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
 
+    async def count_kb_chunks(
+        self,
+        kb_id: str,
+        tenant_id: str | None = None,
+    ) -> int:
+        return len(
+            await self.fetch_kb_chunks(
+                kb_id=kb_id, only_unindexed_or_changed=False, tenant_id=tenant_id
+            )
+        )
+
+    async def fetch_chunks_by_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_filter: list[str] | None = None,
+        domain_filter: list[str] | None = None,
+        caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        return []
+
     @abstractmethod
     async def mark_chunks_watermarked(
         self,
@@ -757,6 +779,22 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 )
 
         table = self._kb_tables.setdefault(kb_id, {})
+        missing_native = [c for c in chunks if not c.native_embedding]
+        if missing_native:
+            n_vecs = self.embedding_provider.embed_batch(
+                [c.text for c in missing_native], dim=reg.embedding_dim
+            )
+            for c, nv in zip(missing_native, n_vecs):
+                c.native_embedding = nv
+                c.native_embedding_dim = reg.embedding_dim
+        missing_canon = [c for c in chunks if not c.canonical_embedding]
+        if missing_canon:
+            c_vecs = self.embedding_provider.embed_batch(
+                [c.text for c in missing_canon], dim=self.canonical_dim
+            )
+            for c, cv in zip(missing_canon, c_vecs):
+                c.canonical_embedding = cv
+
         count = 0
         for chk in chunks:
             prev = table.get(chk.chunk_id)
@@ -764,18 +802,57 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 raise PermissionError(
                     f"Chunk '{chk.chunk_id}' belongs to another tenant and cannot be overwritten."
                 )
-            if not chk.native_embedding:
-                chk.native_embedding = self.embedding_provider.embed_text(
-                    chk.text, dim=reg.embedding_dim
-                )
-                chk.native_embedding_dim = reg.embedding_dim
-            if not chk.canonical_embedding:
-                chk.canonical_embedding = self.embedding_provider.embed_text(
-                    chk.text, dim=self.canonical_dim
-                )
             table[chk.chunk_id] = chk
             count += 1
         return count
+
+    async def count_kb_chunks(
+        self,
+        kb_id: str,
+        tenant_id: str | None = None,
+    ) -> int:
+        table = self._kb_tables.get(kb_id, {})
+        if tenant_id is None:
+            return len(table)
+        return sum(1 for c in table.values() if c.tenant_id == tenant_id)
+
+    async def fetch_chunks_by_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_filter: list[str] | None = None,
+        domain_filter: list[str] | None = None,
+        caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        if not chunk_ids:
+            return []
+        target_ids = set(chunk_ids)
+        caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
+        out_by_id: dict[str, RetrievedChunkContext] = {}
+        for kid, table in self._kb_tables.items():
+            if kb_filter is not None and kid not in kb_filter:
+                continue
+            for cid, chk in table.items():
+                if cid not in target_ids or chk.tenant_id != tenant_id:
+                    continue
+                if domain_filter is not None and chk.domain_tag not in domain_filter:
+                    continue
+                chk_acls = list(chk.acl_groups or ["public"])
+                if caller_acls is not None:
+                    c_set = {g.lower() for g in chk_acls}
+                    if "public" not in c_set and not caller_acls.intersection(c_set):
+                        continue
+                out_by_id[cid] = RetrievedChunkContext(
+                    chunk_id=chk.chunk_id,
+                    kb_id=chk.kb_id,
+                    domain_tag=chk.domain_tag,
+                    doc_id=chk.doc_id,
+                    text=chk.text,
+                    rrf_score=0.0,
+                    retrieval_channels=["hipporag2_bipartite_passage_ppr"],
+                    acl_groups=chk_acls,
+                )
+        return [out_by_id[cid] for cid in chunk_ids if cid in out_by_id]
 
     async def fetch_kb_chunks(
         self,
@@ -813,12 +890,15 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self,
         entities: Sequence[KGEntityNode],
     ) -> None:
+        missing = [ent for ent in entities if not ent.embedding]
+        if missing:
+            vecs = self.embedding_provider.embed_batch(
+                [f"{e.ontology_class} {e.canonical_name} {e.summary}" for e in missing],
+                dim=self.canonical_dim,
+            )
+            for ent, vec in zip(missing, vecs):
+                ent.embedding = vec
         for ent in entities:
-            if not ent.embedding:
-                ent.embedding = self.embedding_provider.embed_text(
-                    f"{ent.ontology_class} {ent.canonical_name} {ent.summary}",
-                    dim=self.canonical_dim,
-                )
             self._entity_index[(ent.tenant_id, ent.entity_id)] = ent
 
     @staticmethod
@@ -1629,11 +1709,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 rows = await conn.fetch(f"{core_sql} FROM {schema_q}.{table_q}")
 
         hydrated: list[VectorChunkRecord] = []
-        for r in rows:
+        raw_texts = [str(r["txt"]) for r in rows]
+        canon_vecs = (
+            self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim)
+            if raw_texts
+            else []
+        )
+        for r, canon_vec in zip(rows, canon_vecs):
             native_vec = self._parse_json_safe(r["emb"]) if r["emb"] else []
             meta = self._parse_json_safe(r["meta"]) if r["meta"] else {}
             text_val = str(r["txt"])
-            canon_vec = self.embedding_provider.embed_text(text_val, dim=self.canonical_dim)
             hydrated.append(
                 VectorChunkRecord(
                     chunk_id=f"{registration.tenant_id}::{registration.kb_id}::{r['cid']}",
@@ -1678,12 +1763,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     )
 
         # Group by tenant_id so each batch executes under its strict RLS tenant context
+        missing_canon = [chk for chk in chunks if not chk.canonical_embedding]
+        if missing_canon:
+            c_vecs = self.embedding_provider.embed_batch(
+                [chk.text for chk in missing_canon], dim=self.canonical_dim
+            )
+            for chk, cv in zip(missing_canon, c_vecs):
+                chk.canonical_embedding = cv
+
         by_tenant: dict[str, list[tuple[Any, ...]]] = {}
         for chk in chunks:
-            if not chk.canonical_embedding:
-                chk.canonical_embedding = self.embedding_provider.embed_text(
-                    chk.text, dim=self.canonical_dim
-                )
             vec_str = "[" + ",".join(f"{v:.6f}" for v in chk.canonical_embedding) + "]"
             meta_copy = dict(chk.metadata)
             acls = list(chk.acl_groups or ["public"])
@@ -1787,6 +1876,77 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 )
             return out
 
+    async def count_kb_chunks(
+        self,
+        kb_id: str,
+        tenant_id: str | None = None,
+    ) -> int:
+        async with self._scoped_conn(tenant_id or "*") as conn:
+            val = await conn.fetchval(
+                """
+                SELECT count(*)
+                FROM unified_rag_chunks
+                WHERE kb_id = $1
+                  AND ($2::text IS NULL OR tenant_id = $2)
+                """,
+                kb_id,
+                tenant_id,
+            )
+            return int(val or 0)
+
+    async def fetch_chunks_by_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_filter: list[str] | None = None,
+        domain_filter: list[str] | None = None,
+        caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        if not chunk_ids:
+            return []
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT chunk_id, kb_id, domain_tag, doc_id, text, acl_groups, metadata
+                FROM unified_rag_chunks
+                WHERE tenant_id = $1
+                  AND chunk_id = ANY($2::text[])
+                  AND ($3::text[] IS NULL OR kb_id = ANY($3::text[]))
+                  AND ($4::text[] IS NULL OR domain_tag = ANY($4::text[]))
+                  AND ($5::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $5::text[])
+                """,
+                tenant_id,
+                list(chunk_ids),
+                kb_filter,
+                domain_filter,
+                list(caller_acl_groups) if caller_acl_groups is not None else None,
+            )
+        caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
+        out_by_id: dict[str, RetrievedChunkContext] = {}
+        for r in rows:
+            raw_acls = self._parse_json_safe(r["acl_groups"]) if r["acl_groups"] else None
+            meta = self._parse_json_safe(r["metadata"]) if r["metadata"] else {}
+            chk_acls = (
+                raw_acls
+                if isinstance(raw_acls, list) and raw_acls
+                else (meta.get("acl_groups", ["public"]) if isinstance(meta, dict) else ["public"])
+            )
+            if caller_acls is not None:
+                c_set = {str(g).lower() for g in chk_acls}
+                if "public" not in c_set and not caller_acls.intersection(c_set):
+                    continue
+            out_by_id[r["chunk_id"]] = RetrievedChunkContext(
+                chunk_id=r["chunk_id"],
+                kb_id=r["kb_id"],
+                domain_tag=r["domain_tag"],
+                doc_id=r["doc_id"],
+                text=r["text"],
+                rrf_score=0.0,
+                retrieval_channels=["hipporag2_bipartite_passage_ppr"],
+                acl_groups=[str(g) for g in chk_acls],
+            )
+        return [out_by_id[cid] for cid in chunk_ids if cid in out_by_id]
+
     async def mark_chunks_watermarked(self, watermarks: Sequence[KBWatermarkState]) -> None:
         pool = await self._get_pool()
         rows = [(w.kb_id, w.chunk_id, w.content_sha256, w.tbox_version) for w in watermarks]
@@ -1806,13 +1966,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     async def upsert_canonical_entity_embeddings(self, entities: Sequence[KGEntityNode]) -> None:
         if not entities:
             return
+        missing_ent = [ent for ent in entities if not ent.embedding]
+        if missing_ent:
+            e_vecs = self.embedding_provider.embed_batch(
+                [f"{e.ontology_class} {e.canonical_name} {e.summary}" for e in missing_ent],
+                dim=self.canonical_dim,
+            )
+            for ent, ev in zip(missing_ent, e_vecs):
+                ent.embedding = ev
         by_tenant: dict[str, list[tuple[Any, ...]]] = {}
         for ent in entities:
-            if not ent.embedding:
-                ent.embedding = self.embedding_provider.embed_text(
-                    f"{ent.ontology_class} {ent.canonical_name} {ent.summary}",
-                    dim=self.canonical_dim,
-                )
             vec_str = "[" + ",".join(f"{v:.6f}" for v in ent.embedding) + "]"
             by_tenant.setdefault(ent.tenant_id, []).append(
                 (
@@ -1949,88 +2112,102 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 if len(results) >= top_k:
                     break
 
-            # Native-dimension vector fan-out over allowlisted legacy pgvector tables + RRF fusion
-            if self.allowed_legacy_tables:
-                try:
-                    kbs = await self.list_registered_kbs(tenant_id=tenant_id)
-                except Exception:
-                    kbs = []
-                legacy_kbs = [
-                    kb
-                    for kb in kbs
-                    if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
-                    and (kb_filter is None or kb.kb_id in kb_filter)
-                    and (domain_filter is None or kb.domain_tag in domain_filter)
-                ]
-                if legacy_kbs:
-                    fused_map: dict[str, RetrievedChunkContext] = {r.chunk_id: r for r in results}
-                    for kb in legacy_kbs:
-                        cm = kb.column_mapping
-                        try:
-                            validate_legacy_table_access(
-                                schema_name=kb.schema_name,
-                                table_name=kb.table_name,
-                                column_names=[
-                                    cm.id_column,
-                                    cm.doc_id_column,
-                                    cm.text_column,
-                                    cm.embedding_column,
-                                    cm.metadata_column,
-                                ],
-                                allowed_patterns=self.allowed_legacy_tables,
-                                enforce_allowlist=True,
-                            )
-                            native_q_vec = self.model_router.embed_query_for_model(
-                                query_text, kb.embedding_model_id, kb.embedding_dim
-                            )
-                            n_vec_str = "[" + ",".join(f"{v:.6f}" for v in native_q_vec) + "]"
-                            async with self._scoped_alias_conn(
-                                kb.postgres_dsn_alias, tenant_id
-                            ) as lconn:
-                                lrows = await lconn.fetch(
-                                    f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
-                                    f'"{cm.text_column}" AS txt, "{cm.metadata_column}" AS meta '
-                                    f'FROM "{kb.schema_name}"."{kb.table_name}" '
-                                    f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
-                                    n_vec_str,
-                                    max(top_k * 2, 10),
-                                )
-                            chan_name = f"pgvector_native_{kb.embedding_model_id}({kb.embedding_dim}d)"
-                            for rank, lr in enumerate(lrows, start=1):
-                                cid = f"{tenant_id}::{kb.kb_id}::{lr['cid']}"
-                                meta = self._parse_json_safe(lr["meta"]) if lr["meta"] else {}
-                                l_acls = (
-                                    meta.get("acl_groups", ["public"])
-                                    if isinstance(meta, dict)
-                                    else ["public"]
-                                )
-                                if caller_acls is not None:
-                                    l_set = {str(g).lower() for g in l_acls}
-                                    if "public" not in l_set and not caller_acls.intersection(l_set):
-                                        continue
-                                boost = 1.0 / (60.0 + rank)
-                                if cid in fused_map:
-                                    fused_map[cid].rrf_score = round(fused_map[cid].rrf_score + boost, 5)
-                                    if chan_name not in fused_map[cid].retrieval_channels:
-                                        fused_map[cid].retrieval_channels.append(chan_name)
-                                else:
-                                    fused_map[cid] = RetrievedChunkContext(
-                                        chunk_id=cid,
-                                        kb_id=kb.kb_id,
-                                        domain_tag=kb.domain_tag,
-                                        doc_id=str(lr["did"]),
-                                        text=str(lr["txt"]),
-                                        rrf_score=round(boost, 5),
-                                        retrieval_channels=[chan_name],
-                                        acl_groups=[str(g) for g in l_acls],
-                                    )
-                        except Exception:
-                            continue
-                    results = sorted(
-                        fused_map.values(), key=lambda x: x.rrf_score, reverse=True
-                    )[:top_k]
+        # Native-dimension vector fan-out over allowlisted legacy pgvector tables + RRF fusion
+        # (Executed AFTER releasing the primary `_scoped_conn` above to prevent asyncpg pool exhaustion!)
+        if self.allowed_legacy_tables:
+            try:
+                kbs = await self.list_registered_kbs(tenant_id=tenant_id)
+            except Exception:
+                kbs = []
+            legacy_kbs = [
+                kb
+                for kb in kbs
+                if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+                and (kb_filter is None or kb.kb_id in kb_filter)
+                and (domain_filter is None or kb.domain_tag in domain_filter)
+            ]
+            if legacy_kbs:
+                fused_map: dict[str, RetrievedChunkContext] = {r.chunk_id: r for r in results}
+                model_groups = {(kb.embedding_model_id, kb.embedding_dim) for kb in legacy_kbs}
+                group_vecs = self.model_router.embed_query_per_model_group(query_text, model_groups)
+                group_vec_lits = {
+                    k: "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
+                    for k, vec in group_vecs.items()
+                }
+                sem = asyncio.Semaphore(4)
 
-            return results
+                async def _query_one_legacy(kb: VectorKBRegistration) -> tuple[VectorKBRegistration, list[Any]]:
+                    cm = kb.column_mapping
+                    validate_legacy_table_access(
+                        schema_name=kb.schema_name,
+                        table_name=kb.table_name,
+                        column_names=[
+                            cm.id_column,
+                            cm.doc_id_column,
+                            cm.text_column,
+                            cm.embedding_column,
+                            cm.metadata_column,
+                        ],
+                        allowed_patterns=self.allowed_legacy_tables,
+                        enforce_allowlist=True,
+                    )
+                    n_vec_str = group_vec_lits[(kb.embedding_model_id, kb.embedding_dim)]
+                    async with sem:
+                        async with self._scoped_alias_conn(
+                            kb.postgres_dsn_alias, tenant_id
+                        ) as lconn:
+                            lrows = await lconn.fetch(
+                                f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
+                                f'"{cm.text_column}" AS txt, "{cm.metadata_column}" AS meta '
+                                f'FROM "{kb.schema_name}"."{kb.table_name}" '
+                                f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
+                                n_vec_str,
+                                max(top_k * 2, 10),
+                            )
+                    return kb, lrows
+
+                leg_outcomes = await asyncio.gather(
+                    *[_query_one_legacy(kb) for kb in legacy_kbs],
+                    return_exceptions=True,
+                )
+                for outcome in leg_outcomes:
+                    if isinstance(outcome, BaseException):
+                        continue
+                    kb, lrows = outcome
+                    chan_name = f"pgvector_native_{kb.embedding_model_id}({kb.embedding_dim}d)"
+                    for rank, lr in enumerate(lrows, start=1):
+                        cid = f"{tenant_id}::{kb.kb_id}::{lr['cid']}"
+                        meta = self._parse_json_safe(lr["meta"]) if lr["meta"] else {}
+                        l_acls = (
+                            meta.get("acl_groups", ["public"])
+                            if isinstance(meta, dict)
+                            else ["public"]
+                        )
+                        if caller_acls is not None:
+                            l_set = {str(g).lower() for g in l_acls}
+                            if "public" not in l_set and not caller_acls.intersection(l_set):
+                                continue
+                        boost = 1.0 / (60.0 + rank)
+                        if cid in fused_map:
+                            fused_map[cid].rrf_score = round(fused_map[cid].rrf_score + boost, 5)
+                            if chan_name not in fused_map[cid].retrieval_channels:
+                                fused_map[cid].retrieval_channels.append(chan_name)
+                        else:
+                            fused_map[cid] = RetrievedChunkContext(
+                                chunk_id=cid,
+                                kb_id=kb.kb_id,
+                                domain_tag=kb.domain_tag,
+                                doc_id=str(lr["did"]),
+                                text=str(lr["txt"]),
+                                rrf_score=round(boost, 5),
+                                retrieval_channels=[chan_name],
+                                acl_groups=[str(g) for g in l_acls],
+                            )
+                results = sorted(
+                    fused_map.values(), key=lambda x: x.rrf_score, reverse=True
+                )[:top_k]
+
+        return results
 
     async def search_similar_entities(
         self,

@@ -341,6 +341,7 @@ class QueryRouteDecision(str, Enum):
     LOCAL_MULTIHOP_PPR = "LOCAL_MULTIHOP_PPR"
     STRUCTURED_AGGREGATION = "STRUCTURED_AGGREGATION"
     GLOBAL_SENSEMAKING = "GLOBAL_SENSEMAKING"
+    HYBRID_DRIFT = "HYBRID_DRIFT"
 
 
 class GraphRAGQueryRequest(BaseModel):
@@ -358,6 +359,14 @@ class GraphRAGQueryRequest(BaseModel):
     as_of_iso: str | None = None
     use_adaptive_routing: bool = False
     use_ppr_ranking: bool = True
+    enable_bipartite_passage_ppr: bool = Field(
+        default=True,
+        description="HippoRAG 2 bipartite entity-passage Personalized PageRank with dense-sparse reset.",
+    )
+    enable_mmr_diversity: bool = Field(
+        default=True,
+        description="Maximal Marginal Relevance + multi-entity seed coverage diversification.",
+    )
     synthesize_with_llm: bool = Field(
         default=False,
         description="Optional grounded LLM answer synthesis with citations (default False for agent callers).",
@@ -528,6 +537,7 @@ class PPRSearchResponse(BaseModel):
     tenant_id: str
     engine_used: str
     top_ranked_nodes: list[dict[str, Any]] = Field(default_factory=list)
+    top_ranked_passages: list[dict[str, Any]] = Field(default_factory=list)
     ranked_facts: list[RetrievedGraphFact] = Field(default_factory=list)
 
 

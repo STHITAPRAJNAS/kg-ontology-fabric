@@ -81,7 +81,7 @@ class LlamaIndexHierarchicalNodeParser:
         self.canonical_embedding_dim = canonical_embedding_dim
         self.pii_redactor = pii_redactor
 
-    def parse_document(
+    def _split_document_unembedded(
         self,
         doc: RawDocumentInput,
         native_kb_dim: int = 768,
@@ -101,7 +101,6 @@ class LlamaIndexHierarchicalNodeParser:
         if not scrubbed_content:
             return []
 
-        # Split by markdown headers or double-newline semantic paragraphs
         raw_sections = re.split(r"\n(?=#{1,3}\s+)", scrubbed_content)
         records: list[VectorChunkRecord] = []
         parent_id = f"{doc.doc_id}::root"
@@ -114,7 +113,6 @@ class LlamaIndexHierarchicalNodeParser:
             header_line = lines[0].lstrip("#").strip() if lines[0].startswith("#") else doc.title
             section_path = f"{doc.title} > {header_line}" if header_line != doc.title else doc.title
 
-            # Split large sections into overlapping semantic chunks
             paragraphs = [p.strip() for p in re.split(r"\n\s*\n", sec_clean) if p.strip()]
             buffer = ""
             sub_chunks: list[str] = []
@@ -132,14 +130,12 @@ class LlamaIndexHierarchicalNodeParser:
 
             for sub_idx, chunk_text in enumerate(sub_chunks):
                 chunk_id = f"{doc.tenant_id}::{doc.kb_id}::{doc.doc_id}::s{sec_idx}_c{sub_idx}"
+                # Contextual Retrieval header preserves domain, KB, and section hierarchy in both dense & BM25 space
+                ctx_prefix = f"[Domain: {doc.domain_tag} | KB: {doc.kb_id} | Section: {section_path}]"
                 contextual_text = (
-                    f"[{section_path}] {chunk_text}"
-                    if not chunk_text.startswith("#")
+                    f"{ctx_prefix} {chunk_text}"
+                    if not chunk_text.startswith("[Domain:")
                     else chunk_text
-                )
-                native_vec = self.embedding_provider.embed_text(contextual_text, dim=native_kb_dim)
-                canon_vec = self.embedding_provider.embed_text(
-                    contextual_text, dim=self.canonical_embedding_dim
                 )
                 rec = VectorChunkRecord(
                     chunk_id=chunk_id,
@@ -149,9 +145,9 @@ class LlamaIndexHierarchicalNodeParser:
                     doc_id=doc.doc_id,
                     text=contextual_text,
                     content_sha256=compute_sha256(contextual_text),
-                    native_embedding=native_vec,
+                    native_embedding=[],
                     native_embedding_dim=native_kb_dim,
-                    canonical_embedding=canon_vec,
+                    canonical_embedding=[],
                     parent_node_id=parent_id,
                     section_path=section_path,
                     acl_groups=list(doc.acl_groups),
@@ -164,7 +160,6 @@ class LlamaIndexHierarchicalNodeParser:
                 )
                 records.append(rec)
 
-        # Link prev_node_id and next_node_id across chunks in the document
         for idx, rec in enumerate(records):
             if idx > 0:
                 rec.prev_node_id = records[idx - 1].chunk_id
@@ -172,6 +167,44 @@ class LlamaIndexHierarchicalNodeParser:
                 rec.next_node_id = records[idx + 1].chunk_id
 
         return records
+
+    def parse_documents_batch(
+        self,
+        docs: list[RawDocumentInput],
+        native_kb_dim: int = 768,
+        audit_counts: dict[str, int] | None = None,
+    ) -> list[VectorChunkRecord]:
+        """Splits a batch of documents and encodes all chunk vectors via batched neural embedding."""
+        all_records: list[VectorChunkRecord] = []
+        for doc in docs:
+            all_records.extend(
+                self._split_document_unembedded(
+                    doc, native_kb_dim=native_kb_dim, audit_counts=audit_counts
+                )
+            )
+        if not all_records:
+            return []
+        texts = [r.text for r in all_records]
+        native_vecs = self.embedding_provider.embed_batch(texts, dim=native_kb_dim)
+        canon_vecs = (
+            native_vecs
+            if native_kb_dim == self.canonical_embedding_dim
+            else self.embedding_provider.embed_batch(texts, dim=self.canonical_embedding_dim)
+        )
+        for rec, n_vec, c_vec in zip(all_records, native_vecs, canon_vecs):
+            rec.native_embedding = n_vec
+            rec.canonical_embedding = c_vec
+        return all_records
+
+    def parse_document(
+        self,
+        doc: RawDocumentInput,
+        native_kb_dim: int = 768,
+        audit_counts: dict[str, int] | None = None,
+    ) -> list[VectorChunkRecord]:
+        return self.parse_documents_batch(
+            [doc], native_kb_dim=native_kb_dim, audit_counts=audit_counts
+        )
 
 
 class LlamaIndexSchemaAndDynamicExtractor:

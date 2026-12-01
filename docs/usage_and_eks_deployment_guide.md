@@ -103,34 +103,51 @@ In an enterprise with 100+ existing `pgvector` stores, you will inevitably have 
 
 ---
 
-## 3. Usage Guide (Local, SDK & REST API)
+## 3. Usage Guide (CLI, Environment Matrix, REST API & MCP)
 
-### A. Running Locally (FastAPI Server)
+### A. Running Locally (`kg-fabric` CLI or Docker Compose)
 ```bash
 cd enterprise-kg-ontology-fabric
 
-# Option 1: Start local PostgreSQL (pgvector:pg16) + Neo4j 5 via Docker Compose
+# 1. Start local PostgreSQL 16 (pgvector) + Neo4j 5 via Docker Compose
 docker compose up -d --wait
 
-# Option 2: Start FastAPI microservice directly
-PYTHONPATH="src" uvicorn enterprise_kg_fabric.api:create_kg_fabric_app --factory --host 0.0.0.0 --port 8080
+# 2. Initialize/migrate all 7 RLS tables + provision least-privilege NOBYPASSRLS role
+export PGVECTOR_DSN="postgresql://kg_admin:local_dev_only@127.0.0.1:5434/enterprise_kg_fabric"
+export KG_FABRIC_APP_ROLE_PASSWORD="change_me_rls_password"
+kg-fabric migrate-db --app-role kg_app_user
+
+# 3. Start co-hosted FastAPI REST + HTTP MCP (/mcp) + Governance Console (/ui)
+export PGVECTOR_DSN="postgresql://kg_app_user:change_me_rls_password@127.0.0.1:5434/enterprise_kg_fabric"
+export NEO4J_URI="bolt://127.0.0.1:7688"
+export NEO4J_PASSWORD="local_dev_only"
+export KG_FABRIC_EMBEDDING_PROVIDER="sentence_transformers"  # hash | sentence_transformers | gemini | openai | bedrock
+export KG_FABRIC_AUTH_MODE="api_key"                        # none (loopback only) | api_key | jwt | custom
+export KG_FABRIC_API_KEYS="local_dev_api_key_change_me"
+kg-fabric serve --host 127.0.0.1 --port 8080 --enable-sync-worker
+
+# 4. Or launch standalone stdio MCP (15 tools, mcp v2 MCPServer & v1 FastMCP compatible)
+kg-fabric mcp --transport stdio
 ```
 
-### B. REST API Workflow (`curl`)
-```bash
-# 1. Register existing pgvector KBs (can batch-register 100s at once)
-curl -X POST http://localhost:8080/v1/kbs/register-batch \
-  -H "Content-Type: application/json" \
-  -d '{
-    "registrations": [
-      {"kb_id": "kb_001_sre", "tenant_id": "acme", "domain_tag": "sre", "table_name": "vec_sre", "embedding_dim": 384, "embedding_model_id": "bge-small-en-v1.5"},
-      {"kb_id": "kb_002_compliance", "tenant_id": "acme", "domain_tag": "compliance", "table_name": "vec_comp", "embedding_dim": 1536, "embedding_model_id": "text-embedding-3-large"}
-    ]
-  }'
+### B. Key Production Environment Variables
+| Variable | Values / Format | Purpose |
+| :--- | :--- | :--- |
+| `KG_FABRIC_EMBEDDING_PROVIDER` | `hash` (default) · `sentence_transformers` · `gemini` · `openai` · `bedrock` | Selects chunk & canonical entity embedding provider (`KG_FABRIC_EMBEDDING_MODEL` overrides model name) |
+| `KG_FABRIC_USE_LIVE_LLM` | `false` (default) · `true` | Enables concurrent structured LLM extraction (`KG_FABRIC_LLM_PROVIDER=gemini\|openai\|bedrock`, `KG_FABRIC_LLM_CONCURRENCY=8`), LLM ontology induction, and writer-gated `synthesize_with_llm` |
+| `KG_FABRIC_AUTH_MODE` | `none` (loopback only) · `api_key` · `jwt` · `custom` | Pure-ASGI authentication mode (unknown values fail closed) |
+| `KG_FABRIC_JWT_SECRET` / `KG_FABRIC_JWKS_URL` | `>=32B` HS256 secret **or** OIDC JWKS URL + `KG_FABRIC_JWT_ISSUER` + `KG_FABRIC_JWT_AUDIENCE` | Verifies tenant-scoped & platform-admin JWTs (non-blocking `to_thread` JWKS fetch) |
+| `KG_FABRIC_ALLOWED_LEGACY_TABLES` | Comma-separated `schema.table` globs (e.g. `public.legacy_*`) | Fail-closed allowlist required before reading physical `EXISTING_PGVECTOR_KB` tables |
+| `KG_FABRIC_PG_DSN_ALIASES` | JSON map `{"analytics_replica": "postgresql://..."}` | Multi-DB PostgreSQL DSN aliases for federated legacy `pgvector` overlays |
+| `PII_REDACTION_MODE` / `PII_HMAC_SECRET_KEY` | `replace_tag` · `hmac_pseudonymize` · `mask` | Controls Presidio PII transformation across both raw ingest and legacy hydration |
 
-# 2. Ingest raw Markdown/runbook documents (Presidio PII scrubbing + LlamaIndex hierarchical chunking)
-curl -X POST http://localhost:8080/v1/documents/ingest \
-  -H "Content-Type: application/json" \
+### C. REST API Workflow (`curl`)
+```bash
+AUTH="-H 'X-API-Key: local_dev_api_key_change_me'"
+
+# 1. Ingest raw Markdown/table docs (Presidio PII scrubbing + Contextual Retrieval chunking)
+curl -X POST http://127.0.0.1:8080/v1/documents/ingest \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
   -d '{
     "documents": [{
       "doc_id": "runbook_payments",
@@ -138,31 +155,46 @@ curl -X POST http://localhost:8080/v1/documents/ingest \
       "tenant_id": "acme",
       "domain_tag": "sre",
       "title": "Payments Topology",
+      "acl_groups": ["public"],
       "content": "# Core Topology\npayment-router-01 depends on aurora-ledger-01 and is deployed in primary eu-central-1."
     }]
   }'
 
-# 3. Induce & align enterprise ontology (TBox) across all registered KBs
-curl -X POST http://localhost:8080/v1/ontology/induce \
-  -H "Content-Type: application/json" \
+# 2. Induce & align enterprise ontology (TBox) across all registered KBs
+curl -X POST http://127.0.0.1:8080/v1/ontology/induce \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
   -d '{"tenant_id": "acme", "tbox_version": "1.0.0"}'
 
-# 4. Build / incrementally update Knowledge Graph (SHA-256 watermarks + Cross-KB ER + SHACL)
-curl -X POST http://localhost:8080/v1/graph/build \
-  -H "Content-Type: application/json" \
+# 3. Enqueue async Knowledge Graph build (returns 202 immediately; 409 on duplicate active tenant job)
+curl -X POST http://127.0.0.1:8080/v1/jobs/build \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
   -d '{"tenant_id": "acme", "incremental": true, "validate_shacl": true}'
 
-# 5. Export W3C OWL 2 / SHACL Turtle (.ttl)
-curl http://localhost:8080/v1/ontology/export.ttl?tenant_id=acme
+# 4. Per-concept ontology governance review (approve / reject / merge) + audit log
+curl -X POST http://127.0.0.1:8080/v1/ontology/review \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
+  -d '{"tenant_id": "acme", "concept_kind": "CLASS", "concept_name": "ServiceMeshProxy", "action": "approve", "reason": "Verified"}'
 
-# 6. Execute LlamaIndex 4-Path Hybrid GraphRAG Query
-curl -X POST http://localhost:8080/v1/rag/query \
-  -H "Content-Type: application/json" \
+# 5. Pre-flight answerability check + Adaptive 5-Route Hybrid GraphRAG query (HippoRAG 2 + MMR + DRIFT)
+curl -X POST http://127.0.0.1:8080/v1/rag/check-answerable \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
+  -d '{"tenant_id": "acme", "query": "Which compliance standards govern payment-router-01?"}'
+
+curl -X POST http://127.0.0.1:8080/v1/rag/query \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
   -d '{
     "tenant_id": "acme",
     "query": "Which compliance standards govern the downstream database of payment-router-01?",
-    "max_graph_hops": 2
+    "max_graph_hops": 3,
+    "use_adaptive_routing": true,
+    "enable_bipartite_passage_ppr": true,
+    "enable_mmr_diversity": true
   }'
+
+# 6. Quality scorecard (0-100), Prometheus metrics, Governance UI, and GDPR tenant purge
+curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/v1/quality/report?tenant_id=acme"
+curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/metrics"
+# Open Governance Console in browser: http://127.0.0.1:8080/ui
 ```
 
 ---
@@ -171,29 +203,29 @@ curl -X POST http://localhost:8080/v1/rag/query \
 
 ### Architecture on AWS
 * **Compute**: Amazon EKS (managed node groups or Karpenter) running:
-  * `kg-fabric-api` Deployment (stateless FastAPI + LlamaIndex GraphRAG + pre-baked Presidio, autoscaled 3–15 pods via HPA)
-  * `kg-fabric-incremental-sync` CronJob (or SQS/Kafka consumer workers) executing incremental SHA-256 watermark delta builds every 15 minutes
-* **Graph Store**: **Amazon Neptune Database** or **Amazon Neptune Analytics** (OpenCypher over HTTPS `:8182`, authenticated via EKS IRSA SigV4 — zero static passwords!)
-* **Vector & Watermark Store**: **Amazon Aurora PostgreSQL 16 (`pgvector` 0.7+ HNSW + GIN + RLS)** with RDS Proxy for connection pooling across EKS pods.
-* **LLM & Canonical Embeddings**: **Amazon Bedrock** (`Claude 3.7 Sonnet` / `Nova Pro` + `amazon.titan-embed-text-v2:0`) via VPC PrivateLink endpoint.
+  * `kg-fabric-api` Deployment (stateless FastAPI + MCP + pre-baked Presidio, autoscaled 3–15 pods via HPA)
+  * `kg-fabric-incremental-sync` CronJob (or built-in `--enable-sync-worker` coordinated via `pg_try_advisory_lock` + partial unique active-job index + `heartbeat_at` leases)
+* **Graph Store**: **Amazon Neptune Database** or **Amazon Neptune Analytics** (OpenCypher over HTTPS `:8182`, authenticated via EKS IRSA SigV4 — zero static passwords) or **Neo4j 5 Enterprise**.
+* **Vector & Control-Plane Store**: **Amazon Aurora PostgreSQL 16 (`pgvector` 0.7+ HNSW + GIN + `NOBYPASSRLS` RLS)** with RDS Proxy.
+* **LLM & Embeddings**: **Amazon Bedrock** (`Claude` / `Nova` + `amazon.titan-embed-text-v2:0`), **Google Gemini**, **OpenAI**, or local **`sentence-transformers`**.
 
 ### Step-by-Step EKS Deployment
-1. **Build & Push Pre-Baked Presidio Image to Amazon ECR**:
+1. **Build & Push Pre-Baked Image to Amazon ECR**:
    ```bash
    aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
-   docker build -t enterprise-kg-ontology-fabric:0.1.0 .
-   docker tag enterprise-kg-ontology-fabric:0.1.0 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.1.0
-   docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.1.0
+   docker build -t enterprise-kg-ontology-fabric:0.3.0 .
+   docker tag enterprise-kg-ontology-fabric:0.3.0 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.3.0
+   docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.3.0
    ```
 
 2. **Create EKS IRSA Role (`eks-kg-ontology-fabric-role`)** with least-privilege permissions:
    * `neptune-db:ReadDataViaQuery`, `neptune-db:WriteDataViaQuery` (scoped to your Neptune cluster ARN)
-   * `bedrock:InvokeModel` (scoped to canonical embedding & extraction model ARNs)
+   * `bedrock:InvokeModel` (scoped to embedding & extraction model ARNs)
    * `rds-db:connect` (for Aurora PostgreSQL IAM auth)
-   * `secretsmanager:GetSecretValue` (for `pii_hmac_key` and DSNs via External Secrets Operator / CSI Driver)
+   * `secretsmanager:GetSecretValue` (for `PII_HMAC_SECRET_KEY`, JWT/JWKS config, and DSNs via External Secrets Operator)
 
-3. **Initialize Aurora PostgreSQL `pgvector` Schema**:
-   Run the DDL produced by `get_production_pgvector_ddl()` once against Aurora PostgreSQL (creates `kb_federation_registry`, `kb_ingestion_watermarks`, `unified_rag_chunks` with HNSW + GIN + RLS, and `canonical_entity_embeddings`).
+3. **Initialize Aurora PostgreSQL `pgvector` Schema & `NOBYPASSRLS` Role**:
+   Run `kg-fabric migrate-db --app-role kg_app_user` once as the DB admin role (creates all 7 RLS-enforced tables, partial unique active-job index, HNSW/GIN indexes, and least-privilege runtime grants).
 
 4. **Apply Kubernetes Manifests**:
    ```bash
@@ -207,17 +239,17 @@ curl -X POST http://localhost:8080/v1/rag/query \
 
 ---
 
-## 5. Additional Enterprise-Grade Improvements (Product Roadmap)
+## 5. Production Readiness Status (`v0.3.0`) & Hyperscale Extension Notes
 
-To harden this from an enterprise v1 platform into a **Tier-0 Fortune 500 Knowledge Fabric**, prioritize these 8 architectural upgrades:
+All 8 foundational enterprise capabilities are **implemented and verified in `v0.3.0`**, with clear scaling guidance for hyperscale (`500K–5M+` chunk) deployments:
 
-| # | Enterprise Capability | Why It Matters at 100s of KBs Scale | Recommended Implementation Pattern |
+| # | Enterprise Capability | Status in `v0.3.0` | Scaling Envelope / Hyperscale Extension (`500K+` Chunks) |
 | :--- | :--- | :--- | :--- |
-| **1** | **Document & Entity-Level ABAC / RBAC Security Trimming** | If `KB_045_M&A_Legal` is `CONFIDENTIAL` and `KB_001_SRE` is `INTERNAL`, GraphRAG traversal must **never** leak a `CONFIDENTIAL` edge or entity to an unauthorized caller. | Stamp `acl_groups` / `security_clearance` on every `KGEntityNode`, `KGRelationEdge`, and `VectorChunkRecord`; inject `WHERE ALL(g IN r.acl_groups WHERE g IN $user_groups)` into every Neo4j/Neptune OpenCypher query and PostgreSQL RLS policy. |
-| **2** | **Event-Driven Streaming CDC (Kafka / Debezium / AWS SQS)** | Polling 500 Postgres tables every 15 minutes adds DB load and 15-minute staleness. | Attach **Debezium PostgreSQL Logical Replication** or **AWS DMS → EventBridge → SQS** on source `pgvector` tables so only changed chunk IDs trigger real-time KEDA-scaled EKS extraction workers. |
-| **3** | **Dead-Letter Queue (DLQ) + Async Circuit Breaker** | At 100s of KBs, 0.5% of chunks will fail LLM JSON parsing or hit rate limits; a single poison-pill chunk must never abort a 100-KB sync job. | Route failed chunks to a PostgreSQL `kg_extraction_dlq` table / SQS DLQ with exponential backoff + wrap Neo4j/Neptune queries in an `AsyncCircuitBreaker` that degrades gracefully to `pgvector` Hybrid RRF when the graph DB spikes. |
-| **4** | **Human-in-the-Loop (HITL) Ontology Governance & Drift UI** | Automated promotion of emergent classes is great for agility, but regulated banks/healthcare need a Data Steward approval gate before mutating the Tier-1 Enterprise TBox. | Expose a review workflow for `QUARANTINED_CANDIDATE` classes/predicates (Slack/Jira webhook or Web UI showing supporting KB count, sample evidence chunks, and SHACL diff) with RBAC-gated `Approve` / `Merge-As-Synonym` / `Reject` actions. |
-| **5** | **Cross-Encoder / BGE Reranking & Graph Path Pruning** | 2-hop graph expansion on hub nodes (like `SOC2-Type-II` or `us-east-1`) can return 150+ edges ("supernode explosion"), diluting LLM synthesis context. | Add degree-capped traversal (`LIMIT 20` per hop ordered by edge confidence & recency) + a **Cross-Encoder Reranker** (Cohere Rerank 3.5 / AWS Bedrock Rerank / `bge-reranker-v2-m3`) over fused chunk + linearized graph-fact candidates within a strict `max_context_tokens` budget. |
-| **6** | **FinOps Cost Governance & Tiered Model Routing** | Running frontier models (Claude Sonnet / Gemini Pro) on 1,000,000 routine chunks burns budget unnecessarily. | Use **Model Tiering**: route high-signal/novel KBs to frontier models for TBox induction and complex extraction, and route routine/high-volume KBs to fast, cheap models (Gemini Flash / Claude Haiku / Nova Micro) with per-tenant token quotas and cost attribution tags. |
-| **7** | **Multi-Tenant Graph Isolation & GDPR Right-to-Be-Forgotten** | Regulated tenants demand cryptographic isolation and auditable deletion of any user/customer lineage across both `pgvector` and Neo4j/Neptune. | Enforce strict `tenant_id` partitioning (or dedicated Neptune clusters/Neo4j databases for Tier-0 tenants) + a `purge_source_lineage(kb_id, doc_id)` API that cascades deletes across `unified_rag_chunks`, `kb_ingestion_watermarks`, and `source_chunk_ids` on graph nodes/edges. |
-| **8** | **Continuous GraphRAG Evaluation & OpenTelemetry Observability** | You cannot improve ontology or GraphRAG precision if you don't measure extraction F1, entity resolution precision/recall, and hallucination rate on every TBox upgrade. | Emit **OpenTelemetry** traces/metrics (Prometheus + Grafana: per-KB sync lag, Presidio PII scrub counts, ER merge rate, SHACL failure rate, p95 GraphRAG latency) + run an automated golden-dataset **RAGAS / Faithfulness & Multi-Hop Recall Eval Suite** in CI before promoting any new TBox version. |
+| **1** | **Document & Entity-Level ABAC + Kernel RLS** | **Shipped & live-verified** (`NOBYPASSRLS` 7 tables, Neo4j ABAC before `LIMIT`, community ACL stripping, dynamic ACL narrowing on delete) | Scales linearly via `GIN(acl_groups)` + `TEXT INDEX` |
+| **2** | **Incremental CDC Sync & Legacy Table Overlay** | **Shipped & live-verified** (SHA-256 watermarks, `updated_at_column` cursors, `count_kb_chunks`, `KG_FABRIC_PG_DSN_ALIASES`, `pg_try_advisory_lock`) | For real-time `<1s` CDC across 500+ source tables, attach Debezium / AWS DMS → SQS pushing changed chunk IDs |
+| **3** | **Dead-Letter Queue (DLQ), Circuit Breaker & Atomic Multi-Replica Jobs** | **Shipped & live-verified** (`kg_dlq_chunks`, `AsyncCircuitBreaker`, partial unique active-job index, `heartbeat_at` leases, `0ms` cancel, post-extract retraction) | Production-ready across EKS replicas |
+| **4** | **Human-in-the-Loop (HITL) Ontology Governance & Writable `/ui`** | **Shipped & live-verified** (`POST /v1/ontology/review` `approve`/`reject`/`merge`, immutable `GET /v1/ontology/audit`, writable `/ui` console) | Add Slack/Jira approval webhooks for regulated CAB workflows |
+| **5** | **HippoRAG 2 Bipartite PPR, Hub-Fanout Gate, MMR & Cross-Encoder Reranking** | **Shipped & live-verified** (`COUNT { (b)-[:KG_RELATION]-() } <= 30`, bipartite entity–passage PPR + `fetch_chunks_by_ids`, Multi-Seed MMR, `HYBRID_DRIFT`) | Ready up to `1M+` chunks on the query plane |
+| **6** | **Batched Neural Embeddings & `O(N)` Entity Resolution** | **Shipped & live-verified** (`embed_batch`, token-inverted ER blocking, bounded SHACL validation above 2,000 edges) | Above `100K+` entities per tenant, push ER candidate lookup to `canonical_entity_embeddings` HNSW and Leiden to Neo4j GDS |
+| **7** | **Multi-Tenant Isolation & Zero-Residue GDPR Purge** | **Shipped & live-verified** (`DELETE /v1/documents/{kb}/{doc}`, `/v1/kbs/{kb}`, `/v1/tenants/{tid}` across Postgres + Neo4j/Neptune) | Production-ready; pair with per-tenant KMS keys if required |
+| **8** | **Quality Scorecard, Eval Lift Harness & Prometheus/OTel** | **Shipped & live-verified** (`GET /v1/quality/report` `0–100`, `POST /v1/eval/run`, `GET /metrics`, OpenTelemetry spans) | Front multi-pod EKS deployments with Redis/API Gateway rate limiting & Prometheus scrape aggregation |

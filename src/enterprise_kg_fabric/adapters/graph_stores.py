@@ -1011,7 +1011,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                         ($as_of IS NULL AND rel.t_invalid = 'ACTIVE')
                         OR ($as_of IS NOT NULL AND rel.t_valid <= $as_of AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of))
                       )
-                    WITH rel, startNode(rel) AS s, endNode(rel) AS t, b.entity_id AS neighbor_id
+                    WITH rel, startNode(rel) AS s, endNode(rel) AS t, b.entity_id AS neighbor_id,
+                         COUNT { (b)-[:KG_RELATION]-() } AS nbr_deg
                     RETURN DISTINCT
                            rel.edge_id AS edge_id,
                            s.canonical_name AS source_name,
@@ -1027,7 +1028,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                            rel.t_valid AS t_valid,
                            rel.t_invalid AS t_invalid,
                            coalesce(rel.confidence, 0.9) AS confidence,
-                           neighbor_id
+                           neighbor_id,
+                           nbr_deg
                     """,
                     tenant_id=tenant_id,
                     frontier=frontier,
@@ -1040,7 +1042,10 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 for r in rows:
                     if r["neighbor_id"] not in visited_entities:
                         visited_entities.add(r["neighbor_id"])
-                        next_frontier.append(r["neighbor_id"])
+                        # Hub-Fanout Gate: record edges into shared taxonomy hubs (e.g. PCI-DSS-4.0, eu-central-1)
+                        # without bouncing back out into hundreds of unrelated sibling services!
+                        if int(r.get("nbr_deg", 1)) <= 30:
+                            next_frontier.append(r["neighbor_id"])
                     if r["edge_id"] in visited_edges:
                         continue
                     visited_edges.add(r["edge_id"])
@@ -1380,112 +1385,176 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         driver = self._get_driver()
         entities: dict[str, KGEntityNode] = {}
         edges_by_id: dict[str, KGRelationEdge] = {}
+        visited_eids: set[str] = set(seed_entity_ids)
+        frontier: list[str] = list(seed_entity_ids)
+        caller_acls_list = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+
+        def _parse_node(nd: dict[str, Any]) -> KGEntityNode | None:
+            eid = nd.get("entity_id")
+            if not eid:
+                return None
+            gb = OntologyStatus(nd.get("governance_bucket", "APPROVED"))
+            if not include_quarantined and gb != OntologyStatus.APPROVED:
+                return None
+            acls = list(nd.get("acl_groups") or ["public"])
+            if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(acls, caller_acl_groups):
+                return None
+            return KGEntityNode(
+                entity_id=eid,
+                tenant_id=nd.get("tenant_id", tenant_id),
+                canonical_name=nd["canonical_name"],
+                ontology_class=nd["ontology_class"],
+                upper_category=UpperOntologyCategory(nd["upper_category"]),
+                aliases=list(nd.get("aliases") or []),
+                summary=nd.get("summary") or "",
+                source_kb_ids=list(nd.get("source_kb_ids") or []),
+                source_chunk_ids=list(nd.get("source_chunk_ids") or []),
+                acl_groups=acls,
+                mention_count=int(nd.get("mention_count", 1)),
+                confidence=float(nd.get("confidence", 0.9)),
+                governance_bucket=gb,
+            )
+
         async with driver.session() as session:
-            # Fetch bounded K-hop neighborhood in Neo4j instead of full tenant graph
-            res = await session.run(
-                f"""
-                MATCH (seed:Entity {{tenant_id: $tenant_id}})
-                WHERE seed.entity_id IN $seed_ids
-                OPTIONAL MATCH (seed)-[r:KG_RELATION*1..{hops}]-(nbr:Entity {{tenant_id: $tenant_id}})
-                WITH collect(DISTINCT seed) + collect(DISTINCT nbr) AS raw_nodes,
-                     reduce(acc = [], rels IN collect(r) | acc + coalesce(rels, [])) AS raw_rels
-                UNWIND raw_nodes AS n
-                WITH DISTINCT n, raw_rels
-                WHERE n IS NOT NULL
-                RETURN collect(DISTINCT {{
-                    entity_id: n.entity_id,
-                    tenant_id: n.tenant_id,
-                    canonical_name: n.canonical_name,
-                    ontology_class: n.ontology_class,
-                    upper_category: n.upper_category,
-                    aliases: coalesce(n.aliases, []),
-                    summary: coalesce(n.summary, ''),
-                    source_kb_ids: coalesce(n.source_kb_ids, []),
-                    source_chunk_ids: coalesce(n.source_chunk_ids, []),
-                    acl_groups: coalesce(n.acl_groups, ['public']),
-                    mention_count: coalesce(n.mention_count, 1),
-                    confidence: coalesce(n.confidence, 0.9),
-                    governance_bucket: coalesce(n.governance_bucket, 'APPROVED')
-                }}) AS nodes,
-                [rel IN raw_rels | {{
-                    edge_id: rel.edge_id,
-                    tenant_id: coalesce(rel.tenant_id, $tenant_id),
-                    source_entity_id: startNode(rel).entity_id,
-                    target_entity_id: endNode(rel).entity_id,
-                    predicate: rel.predicate,
-                    t_valid: rel.t_valid,
-                    t_invalid: rel.t_invalid,
-                    is_functional: coalesce(rel.is_functional, false),
-                    source_kb_ids: coalesce(rel.source_kb_ids, []),
-                    source_chunk_ids: coalesce(rel.source_chunk_ids, []),
-                    evidence_snippets: coalesce(rel.evidence_snippets, []),
-                    acl_groups: coalesce(rel.acl_groups, ['public']),
-                    qualifiers_json: coalesce(rel.qualifiers_json, '{{}}'),
-                    confidence: coalesce(rel.confidence, 0.9),
-                    governance_bucket: coalesce(rel.governance_bucket, 'APPROVED')
-                }}] AS rels
+            # Load seed nodes first
+            seed_res = await session.run(
+                """
+                MATCH (n:Entity {tenant_id: $tenant_id})
+                WHERE n.entity_id IN $seed_ids
+                RETURN n.entity_id AS entity_id,
+                       n.tenant_id AS tenant_id,
+                       n.canonical_name AS canonical_name,
+                       n.ontology_class AS ontology_class,
+                       n.upper_category AS upper_category,
+                       coalesce(n.aliases, []) AS aliases,
+                       coalesce(n.summary, '') AS summary,
+                       coalesce(n.source_kb_ids, []) AS source_kb_ids,
+                       coalesce(n.source_chunk_ids, []) AS source_chunk_ids,
+                       coalesce(n.acl_groups, ['public']) AS acl_groups,
+                       coalesce(n.mention_count, 1) AS mention_count,
+                       coalesce(n.confidence, 0.9) AS confidence,
+                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
                 tenant_id=tenant_id,
-                seed_ids=list(seed_entity_ids),
+                seed_ids=frontier,
             )
-            rec = await res.single()
-            if not rec:
-                return {}, []
-            for r in rec["nodes"] or []:
-                if not r.get("entity_id"):
-                    continue
-                gb = OntologyStatus(r["governance_bucket"])
-                if not include_quarantined and gb != OntologyStatus.APPROVED:
-                    continue
-                acls = list(r["acl_groups"]) if r["acl_groups"] else ["public"]
-                if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(acls, caller_acl_groups):
-                    continue
-                entities[r["entity_id"]] = KGEntityNode(
-                    entity_id=r["entity_id"],
-                    tenant_id=r["tenant_id"],
-                    canonical_name=r["canonical_name"],
-                    ontology_class=r["ontology_class"],
-                    upper_category=UpperOntologyCategory(r["upper_category"]),
-                    aliases=list(r["aliases"]),
-                    summary=r["summary"],
-                    source_kb_ids=list(r["source_kb_ids"]),
-                    source_chunk_ids=list(r["source_chunk_ids"]),
-                    acl_groups=acls,
-                    mention_count=int(r["mention_count"]),
-                    confidence=float(r["confidence"]),
-                    governance_bucket=gb,
+            for sr in await seed_res.data():
+                parsed_seed = _parse_node(sr)
+                if parsed_seed is not None:
+                    entities[parsed_seed.entity_id] = parsed_seed
+
+            # Hop-by-hop frontier expansion with O(1) Neo4j degree header Hub-Fanout Gate (`nbr_deg <= 30`)
+            for _hop in range(1, hops + 1):
+                if not frontier:
+                    break
+                step_res = await session.run(
+                    """
+                    MATCH (a:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]-(b:Entity {tenant_id: $tenant_id})
+                    WHERE a.entity_id IN $frontier
+                      AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
+                      AND (
+                        $caller_acls IS NULL
+                        OR 'public' IN coalesce(rel.acl_groups, ['public'])
+                        OR ANY(g IN coalesce(rel.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
+                      )
+                      AND (
+                        $caller_acls IS NULL
+                        OR 'public' IN coalesce(b.acl_groups, ['public'])
+                        OR ANY(g IN coalesce(b.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
+                      )
+                      AND (
+                        ($as_of IS NULL AND rel.t_invalid = 'ACTIVE')
+                        OR ($as_of IS NOT NULL AND rel.t_valid <= $as_of AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of))
+                      )
+                    WITH rel, startNode(rel) AS s, endNode(rel) AS t, b,
+                         COUNT { (b)-[:KG_RELATION]-() } AS nbr_deg
+                    RETURN b.entity_id AS b_id,
+                           b.tenant_id AS b_tenant_id,
+                           b.canonical_name AS b_name,
+                           b.ontology_class AS b_cls,
+                           b.upper_category AS b_cat,
+                           coalesce(b.aliases, []) AS b_aliases,
+                           coalesce(b.summary, '') AS b_summary,
+                           coalesce(b.source_kb_ids, []) AS b_kbs,
+                           coalesce(b.source_chunk_ids, []) AS b_chunks,
+                           coalesce(b.acl_groups, ['public']) AS b_acls,
+                           coalesce(b.mention_count, 1) AS b_mentions,
+                           coalesce(b.confidence, 0.9) AS b_conf,
+                           coalesce(b.governance_bucket, 'APPROVED') AS b_gov,
+                           nbr_deg,
+                           rel.edge_id AS edge_id,
+                           s.entity_id AS source_entity_id,
+                           t.entity_id AS target_entity_id,
+                           rel.predicate AS predicate,
+                           rel.t_valid AS t_valid,
+                           rel.t_invalid AS t_invalid,
+                           coalesce(rel.is_functional, false) AS is_functional,
+                           coalesce(rel.source_kb_ids, []) AS e_kbs,
+                           coalesce(rel.source_chunk_ids, []) AS e_chunks,
+                           coalesce(rel.evidence_snippets, []) AS e_snips,
+                           coalesce(rel.acl_groups, ['public']) AS e_acls,
+                           coalesce(rel.qualifiers_json, '{}') AS qualifiers_json,
+                           coalesce(rel.confidence, 0.9) AS e_conf,
+                           coalesce(rel.governance_bucket, 'APPROVED') AS e_gov
+                    """,
+                    tenant_id=tenant_id,
+                    frontier=frontier,
+                    include_q=include_quarantined,
+                    as_of=as_of_iso,
+                    caller_acls=caller_acls_list,
                 )
-            for er in rec["rels"] or []:
-                eid = er.get("edge_id")
-                if not eid or eid in edges_by_id:
-                    continue
-                if er["source_entity_id"] not in entities or er["target_entity_id"] not in entities:
-                    continue
-                gb = OntologyStatus(er["governance_bucket"])
-                if not include_quarantined and gb != OntologyStatus.APPROVED:
-                    continue
-                acls = list(er["acl_groups"]) if er["acl_groups"] else ["public"]
-                if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(acls, caller_acl_groups):
-                    continue
-                edge = KGRelationEdge(
-                    edge_id=eid,
-                    tenant_id=er["tenant_id"],
-                    source_entity_id=er["source_entity_id"],
-                    target_entity_id=er["target_entity_id"],
-                    predicate=er["predicate"],
-                    t_valid=er["t_valid"],
-                    t_invalid=er["t_invalid"],
-                    is_functional=bool(er["is_functional"]),
-                    source_kb_ids=list(er["source_kb_ids"]),
-                    source_chunk_ids=list(er["source_chunk_ids"]),
-                    evidence_snippets=list(er["evidence_snippets"]),
-                    acl_groups=acls,
-                    qualifiers=json.loads(er["qualifiers_json"]) if er.get("qualifiers_json") else {},
-                    confidence=float(er["confidence"]),
-                    governance_bucket=gb,
-                )
-                if InMemoryOpenCypherGraphEmulator._is_edge_valid_at(edge, as_of_iso):
-                    edges_by_id[eid] = edge
+                next_f: list[str] = []
+                for r in await step_res.data():
+                    b_id = r["b_id"]
+                    if b_id not in entities:
+                        p_nbr = _parse_node(
+                            {
+                                "entity_id": b_id,
+                                "tenant_id": r["b_tenant_id"],
+                                "canonical_name": r["b_name"],
+                                "ontology_class": r["b_cls"],
+                                "upper_category": r["b_cat"],
+                                "aliases": r["b_aliases"],
+                                "summary": r["b_summary"],
+                                "source_kb_ids": r["b_kbs"],
+                                "source_chunk_ids": r["b_chunks"],
+                                "acl_groups": r["b_acls"],
+                                "mention_count": r["b_mentions"],
+                                "confidence": r["b_conf"],
+                                "governance_bucket": r["b_gov"],
+                            }
+                        )
+                        if p_nbr is not None:
+                            entities[b_id] = p_nbr
+                    if b_id not in visited_eids and b_id in entities:
+                        visited_eids.add(b_id)
+                        if int(r.get("nbr_deg", 1)) <= 30:
+                            next_f.append(b_id)
+
+                    eid = r["edge_id"]
+                    if eid and eid not in edges_by_id and r["source_entity_id"] in entities and r["target_entity_id"] in entities:
+                        e_acls = list(r["e_acls"] or ["public"])
+                        if InMemoryOpenCypherGraphEmulator._is_acl_allowed(e_acls, caller_acl_groups):
+                            edge = KGRelationEdge(
+                                edge_id=eid,
+                                tenant_id=tenant_id,
+                                source_entity_id=r["source_entity_id"],
+                                target_entity_id=r["target_entity_id"],
+                                predicate=r["predicate"],
+                                t_valid=r["t_valid"],
+                                t_invalid=r["t_invalid"],
+                                is_functional=bool(r["is_functional"]),
+                                source_kb_ids=list(r["e_kbs"]),
+                                source_chunk_ids=list(r["e_chunks"]),
+                                evidence_snippets=list(r["e_snips"]),
+                                acl_groups=e_acls,
+                                qualifiers=json.loads(r["qualifiers_json"]) if r.get("qualifiers_json") else {},
+                                confidence=float(r["e_conf"]),
+                                governance_bucket=OntologyStatus(r["e_gov"]),
+                            )
+                            if InMemoryOpenCypherGraphEmulator._is_edge_valid_at(edge, as_of_iso):
+                                edges_by_id[eid] = edge
+                frontier = next_f
         return entities, list(edges_by_id.values())
 
     async def rename_concept_in_graph(

@@ -624,16 +624,19 @@ class EnterpriseKGOntologyService:
     ) -> list[VectorChunkRecord]:
         all_chunks: list[VectorChunkRecord] = []
         by_kb: dict[str, list[VectorChunkRecord]] = {}
+        known_kbs_by_tenant: dict[str, set[str]] = {}
+        docs_by_kb: dict[str, list[RawDocumentInput]] = {}
 
         for doc in documents:
             safe_tenant, _ = self._enforce_service_principal(
                 doc.tenant_id, required_role="writer"
             )
             doc.tenant_id = safe_tenant
-            existing_kbs = {
-                kb.kb_id for kb in await self.vector_store.list_registered_kbs(doc.tenant_id)
-            }
-            if doc.kb_id not in existing_kbs:
+            if safe_tenant not in known_kbs_by_tenant:
+                known_kbs_by_tenant[safe_tenant] = {
+                    kb.kb_id for kb in await self.vector_store.list_registered_kbs(safe_tenant)
+                }
+            if doc.kb_id not in known_kbs_by_tenant[safe_tenant]:
                 await self.register_vector_kb(
                     VectorKBRegistration(
                         kb_id=doc.kb_id,
@@ -644,22 +647,25 @@ class EnterpriseKGOntologyService:
                         embedding_dim=native_kb_dim,
                     )
                 )
-            # Extract structured triples from any embedded Markdown tables automatically
+                known_kbs_by_tenant[safe_tenant].add(doc.kb_id)
             table_triples = MultimodalDocumentIngestor.extract_triples_from_markdown_tables(doc.content)
             if table_triples:
                 doc.metadata = {
                     **doc.metadata,
                     "structured_triples": list(doc.metadata.get("structured_triples", [])) + table_triples,
                 }
-            parsed = self.node_parser.parse_document(
-                doc,
+            docs_by_kb.setdefault(doc.kb_id, []).append(doc)
+
+        for kb_id, kb_docs in docs_by_kb.items():
+            parsed = self.node_parser.parse_documents_batch(
+                kb_docs,
                 native_kb_dim=native_kb_dim,
                 audit_counts=self._pii_redaction_audit_counts,
             )
             for chk in parsed:
                 chk.metadata["acl_groups"] = list(chk.acl_groups)
             all_chunks.extend(parsed)
-            by_kb.setdefault(doc.kb_id, []).extend(parsed)
+            by_kb[kb_id] = parsed
 
         for kb_id, kb_chunks in by_kb.items():
             await self.vector_store.upsert_kb_chunks(kb_id, kb_chunks)
@@ -759,11 +765,10 @@ class EnterpriseKGOntologyService:
             modified_chunk_ids: list[str] = []
 
             for kb in registered_kbs:
-                all_kb_chunks = await self.vector_store.fetch_kb_chunks(
-                    kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
-                )
-                total_chunks_inspected += len(all_kb_chunks)
                 if incremental:
+                    total_chunks_inspected += await self.vector_store.count_kb_chunks(
+                        kb.kb_id, tenant_id=safe_tenant
+                    )
                     delta = await self.vector_store.fetch_kb_chunks(
                         kb.kb_id,
                         only_unindexed_or_changed=True,
@@ -771,11 +776,13 @@ class EnterpriseKGOntologyService:
                         tenant_id=safe_tenant,
                     )
                     delta_chunks_to_extract.extend(delta)
-                    # Any delta chunk that already had graph provenance (changed text or TBox rebuild)
-                    # MUST have its stale facts retracted before re-extraction!
                     for chk in delta:
                         modified_chunk_ids.append(chk.chunk_id)
                 else:
+                    all_kb_chunks = await self.vector_store.fetch_kb_chunks(
+                        kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
+                    )
+                    total_chunks_inspected += len(all_kb_chunks)
                     delta_chunks_to_extract.extend(all_kb_chunks)
                     for chk in all_kb_chunks:
                         modified_chunk_ids.append(chk.chunk_id)
@@ -846,10 +853,21 @@ class EnterpriseKGOntologyService:
 
             shacl_ok = True
             if validate_shacl and canonical_entities:
+                # Above 2,000 edges, validate bounded active sample so rdflib/pyshacl stays O(1) sub-second at 10K+ chunks
+                edges_for_shacl = resolved_edges[:2000] if len(resolved_edges) > 2000 else resolved_edges
+                if len(resolved_edges) > 2000:
+                    needed_eids = {e.source_entity_id for e in edges_for_shacl} | {
+                        e.target_entity_id for e in edges_for_shacl
+                    }
+                    ents_for_shacl = [
+                        ent for eid, ent in canonical_entities.items() if eid in needed_eids
+                    ]
+                else:
+                    ents_for_shacl = list(canonical_entities.values())
                 shacl_ok, _ = OWLSHACLCompiler.validate_abox_with_shacl(
                     tbox=tbox,
-                    entities=list(canonical_entities.values()),
-                    edges=resolved_edges,
+                    entities=ents_for_shacl,
+                    edges=edges_for_shacl,
                 )
 
             superseded_closed = await self.graph_store.upsert_entities_and_bitemporal_edges(

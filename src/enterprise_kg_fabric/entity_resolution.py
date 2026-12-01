@@ -133,6 +133,19 @@ class CrossKBEntityResolver:
         )
         surface_to_entity_id: dict[str, str] = {}
         slug_to_entity_id: dict[str, str] = {}
+        # Token-inverted blocking index: `(ontology_class, token) -> list[entity_id]`
+        # Reduces candidate comparison from O(N^2) to O(N) while preserving 100% identical
+        # Jaccard >= 0.5 merges and sibling-collision guards!
+        class_token_to_eids: dict[tuple[str, str], list[str]] = {}
+        ent_tokens_cache: dict[str, set[str]] = {}
+
+        def _index_entity_tokens(eid: str, ent: KGEntityNode) -> None:
+            toks = self.token_set(ent.canonical_name)
+            ent_tokens_cache[eid] = toks
+            for tok in toks:
+                bucket = class_token_to_eids.setdefault((ent.ontology_class, tok), [])
+                if eid not in bucket:
+                    bucket.append(eid)
 
         for eid, ent in canonical_entities.items():
             slug_key = f"{ent.upper_category.value}::{self.normalize_entity_slug(ent.canonical_name)}"
@@ -140,6 +153,36 @@ class CrossKBEntityResolver:
             surface_to_entity_id[f"{ent.upper_category.value}::{ent.canonical_name.lower()}"] = eid
             for alias in ent.aliases:
                 surface_to_entity_id[f"{ent.upper_category.value}::{alias.lower()}"] = eid
+            _index_entity_tokens(eid, ent)
+
+        # Pre-compute batched embeddings for all unique `(canon_cls, surface_name)` mentions
+        unique_mention_keys: list[tuple[str, str]] = []
+        seen_mkeys: set[tuple[str, str]] = set()
+        for chunk_res in extractions:
+            for m in chunk_res.entities:
+                c_cls = tbox.resolve_class(m.proposed_class)
+                mk = (c_cls, m.surface_name)
+                if mk not in seen_mkeys:
+                    seen_mkeys.add(mk)
+                    unique_mention_keys.append(mk)
+            for tr in chunk_res.triples:
+                for p_cls, s_name in (
+                    (tr.subject_class, tr.subject_name),
+                    (tr.object_class, tr.object_name),
+                ):
+                    c_cls = tbox.resolve_class(p_cls)
+                    mk = (c_cls, s_name)
+                    if mk not in seen_mkeys:
+                        seen_mkeys.add(mk)
+                        unique_mention_keys.append(mk)
+
+        precomputed_vecs: dict[tuple[str, str], list[float]] = {}
+        if unique_mention_keys:
+            batch_vecs = self.embedding_provider.embed_batch(
+                [f"{c_cls} {s_name}" for c_cls, s_name in unique_mention_keys],
+                dim=self.canonical_embedding_dim,
+            )
+            precomputed_vecs = dict(zip(unique_mention_keys, batch_vecs))
 
         sibling_collisions_prevented = 0
 
@@ -185,20 +228,27 @@ class CrossKBEntityResolver:
                 else:
                     sibling_collisions_prevented += 1
 
-            # Check vector + token Jaccard similarity against existing entities of the same class
-            mention_vec = self.embedding_provider.embed_text(
+            mention_vec = precomputed_vecs.get((canon_cls, mention.surface_name)) or self.embedding_provider.embed_text(
                 f"{canon_cls} {mention.surface_name}", dim=self.canonical_embedding_dim
             )
             mention_tokens = self.token_set(mention.surface_name)
 
+            # Gather blocked candidate IDs sharing >=1 token in the same ontology class
+            candidate_eids: list[str] = []
+            seen_cands: set[str] = set()
+            for tok in mention_tokens:
+                for cand_eid in class_token_to_eids.get((canon_cls, tok), ()):
+                    if cand_eid not in seen_cands:
+                        seen_cands.add(cand_eid)
+                        candidate_eids.append(cand_eid)
+
             best_match: KGEntityNode | None = None
             best_score = 0.0
 
-            for existing_ent in canonical_entities.values():
-                if existing_ent.ontology_class != canon_cls:
-                    continue
+            for cand_eid in candidate_eids:
+                existing_ent = canonical_entities[cand_eid]
                 sim = cosine_similarity(mention_vec, existing_ent.embedding)
-                ex_tokens = self.token_set(existing_ent.canonical_name)
+                ex_tokens = ent_tokens_cache.get(cand_eid) or self.token_set(existing_ent.canonical_name)
                 union_len = len(mention_tokens | ex_tokens)
                 jaccard = len(mention_tokens & ex_tokens) / union_len if union_len > 0 else 0.0
                 combined_score = 0.55 * sim + 0.45 * jaccard
@@ -220,9 +270,7 @@ class CrossKBEntityResolver:
                 self._merge_provenance_into_entity(best_match, mention, kb_id, chunk_id, chunk_acls)
                 return best_match
 
-            # Create new canonical entity node (tenant-scoped ID prevents cross-tenant collisions)
             entity_id = f"ent::{tbox.tenant_id}::{canon_cls.lower()}::{slug}"
-            # Prefer clean hyphenated or canonical display form
             new_node = KGEntityNode(
                 entity_id=entity_id,
                 tenant_id=tbox.tenant_id,
@@ -243,6 +291,7 @@ class CrossKBEntityResolver:
             canonical_entities[entity_id] = new_node
             surface_to_entity_id[exact_key] = entity_id
             slug_to_entity_id[slug_key] = entity_id
+            _index_entity_tokens(entity_id, new_node)
             return new_node
 
         # Pass 1: Resolve all entity mentions across all extracted chunks

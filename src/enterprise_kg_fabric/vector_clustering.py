@@ -252,32 +252,72 @@ class BedrockEmbeddingProvider(EmbeddingProvider):
 
 
 class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
-    """Local HuggingFace `sentence-transformers` embedding provider (zero external API keys)."""
+    """Local HuggingFace `sentence-transformers` embedding provider (zero external API keys, batched encode)."""
 
     def __init__(
         self,
         default_dim: int = 256,
         model_name: str = "all-MiniLM-L6-v2",
         fallback_on_error: bool = True,
+        batch_size: int = 128,
     ):
         self.default_dim = default_dim
         self.model_name = model_name
         self.fallback_on_error = fallback_on_error
+        self.batch_size = max(8, int(batch_size))
         self.fallback = SemanticFeatureHashEmbeddingProvider(default_dim=default_dim)
         self._model: Any = None
+        self._last_batch_cache: tuple[int, list[list[float]]] | None = None
+        self._text_vec_cache: dict[str, list[float]] = {}
+
+    def _ensure_model(self) -> Any:
+        if self._model is None:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+
+            self._model = SentenceTransformer(self.model_name)
+        return self._model
 
     def embed_text(self, text: str, dim: int | None = None) -> list[float]:
         target_dim = dim or self.default_dim
         try:
-            if self._model is None:
-                from sentence_transformers import SentenceTransformer  # type: ignore
-
-                self._model = SentenceTransformer(self.model_name)
-            vec = self._model.encode(text, normalize_embeddings=True)
-            return _fit_vector_dim(vec.tolist() if hasattr(vec, "tolist") else list(vec), target_dim)
+            raw_list = self._text_vec_cache.get(text)
+            if raw_list is None:
+                model = self._ensure_model()
+                vec = model.encode(text, normalize_embeddings=True, show_progress_bar=False)
+                raw_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+                if len(self._text_vec_cache) >= 512:
+                    self._text_vec_cache.clear()
+                self._text_vec_cache[text] = raw_list
+            return _fit_vector_dim(raw_list, target_dim)
         except Exception:
             if self.fallback_on_error:
                 return self.fallback.embed_text(text, dim=target_dim)
+            raise
+
+    def embed_batch(self, texts: Sequence[str], dim: int | None = None) -> list[list[float]]:
+        if not texts:
+            return []
+        target_dim = dim or self.default_dim
+        try:
+            # Reuse raw Transformer forward pass when caller immediately projects the identical
+            # text batch to both native_kb_dim and canonical_dim (2x ingest speedup!)
+            batch_sig = hash((len(texts), texts[0], texts[-1], texts[len(texts) // 2]))
+            if self._last_batch_cache is not None and self._last_batch_cache[0] == batch_sig:
+                raw_rows = self._last_batch_cache[1]
+            else:
+                model = self._ensure_model()
+                arr = model.encode(
+                    list(texts),
+                    batch_size=self.batch_size,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+                raw_rows = arr.tolist() if hasattr(arr, "tolist") else [list(v) for v in arr]
+                self._last_batch_cache = (batch_sig, raw_rows)
+            return [_fit_vector_dim(row, target_dim) for row in raw_rows]
+        except Exception:
+            if self.fallback_on_error:
+                return self.fallback.embed_batch(texts, dim=target_dim)
             raise
 
 

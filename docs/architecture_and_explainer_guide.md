@@ -70,49 +70,44 @@ flowchart TD
 
 ## 3. Deep-Dive Into Each Component
 
-### 3.1 Stage 1: Multi-KB Federation & Raw Document Ingestion
-* **File**: [`src/enterprise_kg_fabric/models.py`](../src/enterprise_kg_fabric/models.py), [`src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py)
-* **Heterogeneous KB Registration (`VectorKBRegistration`)**:
-  Each of your 100s of existing `pgvector` stores is registered with its Postgres schema/table name, column mapping (`VectorKBColumnMapping`), domain tag (`sre_cloud`, `finops_economics`, `regulatory_compliance`, `secops_threat_intel`, etc.), and native embedding dimension (`384`, `768`, `1024`, `1536`).
-* **Raw Document Ingestion (`LlamaIndexHierarchicalNodeParser`)**:
-  Raw documents are scrubbed of credentials (`Bearer <JWT>`, `AKIA...`, SSNs, credit cards) by `PIIRedactor`, split by Markdown section hierarchy into LlamaIndex `TextNode` chunks with `parent_node_id`, `prev_node_id`, and `next_node_id` relationships, and persisted with both native KB embeddings and canonical embeddings.
+### 3.1 Stage 1: Multi-KB Federation, Contextual Chunking & PII Redaction
+* **Files**: [`src/enterprise_kg_fabric/models.py`](../src/enterprise_kg_fabric/models.py), [`src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py), [`src/enterprise_kg_fabric/pii_redaction.py`](../src/enterprise_kg_fabric/pii_redaction.py), [`src/enterprise_kg_fabric/multimodal_ingestor.py`](../src/enterprise_kg_fabric/multimodal_ingestor.py)
+* **Fail-Closed Legacy `pgvector` Overlay (`VectorKBRegistration`)**:
+  Existing `pgvector` tables (`384d`, `768d`, `1024d`, `1536d`) are registered with explicit `VectorKBColumnMapping` and optional `updated_at_column` cursors + multi-DB `KG_FABRIC_PG_DSN_ALIASES`. Legacy table access is **fail-closed by default**: operators must allowlist patterns via `KG_FABRIC_ALLOWED_LEGACY_TABLES`, register/modify legacy KBs as a global `platform_admin`, and system/internal tables (`pg_catalog`, `information_schema`, `unified_rag_chunks`, etc.) are unconditionally denied.
+* **Contextual Retrieval Chunking & Batched Neural Encoding (`LlamaIndexHierarchicalNodeParser`)**:
+  Raw documents (plus PDF/DOCX via IBM Docling and embedded Markdown/CSV table triples) pass through `PresidioPIIRedactor` (`REPLACE_TAG`, `HMAC_PSEUDONYMIZE`, or `MASK`, with technical entity allow-list guards for `CVE-*`, `PCI-DSS-*`, `CC-*`, `WAF-*`, cloud regions). Each chunk is prefixed with a deterministic `[Domain: <domain> | KB: <kb_id> | Section: <title > header>]` contextual header and encoded via batched `embed_batch` (`SentenceTransformer.encode(batch_size=128)` with forward-pass reuse across native & canonical dims).
 
-### 3.2 Stage 2: Sub-Linear Vector-Cluster Ontology Induction & Alignment
-* **File**: [`src/enterprise_kg_fabric/vector_clustering.py`](../src/enterprise_kg_fabric/vector_clustering.py), [`src/enterprise_kg_fabric/ontology_inducer.py`](../src/enterprise_kg_fabric/ontology_inducer.py)
+### 3.2 Stage 2: Sub-Linear Vector-Cluster Ontology Induction & Steward Governance (TBox)
+* **Files**: [`src/enterprise_kg_fabric/vector_clustering.py`](../src/enterprise_kg_fabric/vector_clustering.py), [`src/enterprise_kg_fabric/ontology_inducer.py`](../src/enterprise_kg_fabric/ontology_inducer.py), [`src/enterprise_kg_fabric/domain_packs.py`](../src/enterprise_kg_fabric/domain_packs.py)
 * **How `SubLinearVectorCentroidSampler` works**:
-  1. **MaxMin Diversity / K-Means++ Furthest-Point Seeding**: Operates directly on each KB's native vectors (`chk.native_embedding`) without re-embedding. Picks $K$ maximally separated seed vectors in cosine distance.
-  2. **Spherical Cluster Medoid Selection**: Assigns every chunk in the KB to its nearest seed, computes the L2-normalized cluster mean vector, and selects the real chunk closest to each cluster center (the **medoid**).
-  3. **High-Entropy Boundary Outlier Capture**: Selects $B$ chunks furthest from all selected medoids so rare emergent concepts (such as a single Zero-Day advisory or new post-quantum cryptography control) are never missed by centroid averaging.
-* **Cross-KB Synonym Alignment & Layer-0 Upper Ontology Anchoring**:
-  - Every discovered class is anchored to one of 7 Layer-0 `UpperOntologyCategory` roots (`p:ActorOrOrg`, `p:SystemOrAsset`, `p:ProcessOrEvent`, `p:PolicyOrStandard`, `p:DataOrArtifact`, `p:LocationOrRegion`, `p:MetricOrFinancial`).
-  - Vocabulary variations across divisions are automatically aligned:
-    - `Microservice`, `BackendService`, `ServiceComponent`, `Workload` $\rightarrow$ **`CloudService`**
-    - `StorageCluster`, `DataStore`, `LedgerDB` $\rightarrow$ **`DatabaseCluster`**
-    - `CALLS_UPSTREAM`, `REQUIRES_SERVICE`, `BACKED_BY_DB` $\rightarrow$ **`DEPENDS_ON`**
-    - `ALLOCATED_TO_COST_CENTER`, `FUNDED_BY_COST_CENTER` $\rightarrow$ **`OWNED_BY_PRIMARY`** (`is_functional=True`)
-* **Two-Bucket Governance & W3C OWL 2 / SHACL Export (`OWLSHACLCompiler`)**:
-  - Concepts corroborated across $\ge \text{min\_kb\_support}$ KBs are marked `OntologyStatus.APPROVED`.
-  - Novel single-KB concepts (e.g. `PostQuantumCipherVault` and `PROTECTED_BY_LATTICE_KEM`) are quarantined in `OntologyStatus.QUARANTINED_CANDIDATE` until corroborated or promoted via `promote_quarantined_ontology_concepts()`.
-  - `OWLSHACLCompiler.export_turtle(tbox)` compiles the TBox into a standard W3C OWL 2 + RDFS + SHACL `.ttl` file.
+  1. **MaxMin Diversity / K-Means++ Furthest-Point Seeding**: Operates directly on each KB's native vectors (`chk.native_embedding`) without re-embedding.
+  2. **Spherical Cluster Medoid Selection**: Selects the real chunk closest to each L2-normalized cluster mean.
+  3. **High-Entropy Boundary Outlier Capture**: Selects chunks furthest from all medoids so rare emergent concepts (e.g., Zero-Day advisories) are never missed.
+* **Two-Bucket Governance, Per-Concept Review & W3C OWL 2 / SHACL Export (`OWLSHACLCompiler`)**:
+  - Vocabulary variations across divisions align into Layer-0 anchored `EnterpriseCompiledTBox` classes (`CloudService`, `DatabaseCluster`, etc.) and functional/non-functional predicates (`DEPENDS_ON`, `DEPLOYED_IN_PRIMARY`, `OWNED_BY_PRIMARY`, `GOVERNED_BY`, `AFFECTS_ASSET`, `MITIGATED_BY_CONTROL`).
+  - Novel concepts land in `QUARANTINED_CANDIDATE`. Stewards can bulk-promote (`POST /v1/ontology/promote`) or run per-concept `approve` / `reject` / `merge` via `POST /v1/ontology/review` (or `/ui`), propagating renames/status updates to Neo4j/Neptune and recording an immutable `OntologyAuditEntry` trail (`GET /v1/ontology/audit`).
 
-### 3.3 Stage 3: LlamaIndex Property Graph Construction, Cross-KB ER & Bi-Temporal Edges
-* **File**: [`src/enterprise_kg_fabric/entity_resolution.py`](../src/enterprise_kg_fabric/entity_resolution.py), [`src/enterprise_kg_fabric/adapters/graph_stores.py`](../src/enterprise_kg_fabric/adapters/graph_stores.py)
-* **Cross-KB Entity Resolution (`CrossKBEntityResolver`)**:
-  - When SRE KB #001 mentions `payment-router-01` and FinOps KB #022 mentions `"Payment Router 01"`, they resolve to the same canonical vertex `ent::cloudservice::payment_router_01` with merged `source_kb_ids=["kb_001_sre_cloud", "kb_022_finops_economics", ...]` and `aliases=["payment-router-01", "Payment Router 01"]`.
-* **Sibling Collision Guard (`SiblingCollisionGuard`)**:
-  - Inspects normalized numeric sequences, cloud regions (`us-east-1` vs `eu-central-1`), environment tags (`prod` vs `staging`), and versions (`PCI-DSS-4.0` vs `PCI-DSS-3.2`).
-  - Prevents `payment-router-01` and `payment-router-02` from ever merging even though their vector cosine similarity exceeds `0.95`.
-* **Bi-Temporal Functional Edge Superseding (`t_valid`, `t_invalid`)**:
-  - Functional predicates (`is_functional=True`, such as `DEPLOYED_IN_PRIMARY` and `OWNED_BY_PRIMARY`) can only have one active target at any point in time.
-  - When KB #001 records `payment-router-01 --DEPLOYED_IN_PRIMARY--> us-east-1` (`t_valid = 2026-01-15`) and KB #014 later records a failover `payment-router-01 --DEPLOYED_IN_PRIMARY--> eu-central-1` (`t_valid = 2026-10-20`), the graph store automatically closes the older edge (`t_invalid = 2026-10-20T00:00:00Z`) and marks `eu-central-1` as `t_invalid = "ACTIVE"`.
-  - Current queries return `eu-central-1`, while historical point-in-time queries (`as_of_iso="2026-06-01T00:00:00Z"`) accurately return `us-east-1`!
+### 3.3 Stage 3: Concurrent Delta Extraction, `O(N)` Token-Blocked ER & Bi-Temporal Edges
+* **Files**: [`src/enterprise_kg_fabric/llm_extractor.py`](../src/enterprise_kg_fabric/llm_extractor.py), [`src/enterprise_kg_fabric/entity_resolution.py`](../src/enterprise_kg_fabric/entity_resolution.py), [`src/enterprise_kg_fabric/adapters/graph_stores.py`](../src/enterprise_kg_fabric/adapters/graph_stores.py)
+* **Incremental SHA-256 Watermark CDC + `count_kb_chunks` + Concurrent Extraction**:
+  Unchanged chunks are skipped without loading vectors into Python RAM. Delta chunks run through `extract_batch_async` (`asyncio.Semaphore` + non-blocking `asyncio.to_thread`) with per-chunk Dead-Letter Queue (`kg_dlq_chunks`) isolation. Modified chunks retract prior graph provenance **only after** new extraction succeeds so DLQ failures never drop live facts.
+* **Linear-Time `O(N)` Token-Blocked Entity Resolution (`CrossKBEntityResolver` + `SiblingCollisionGuard`)**:
+  Pre-batches unique mention embeddings via `embed_batch` and blocks candidates by `(ontology_class, core_token)` inverted index, reducing comparison complexity from `O(N^2)` to `O(N)` while keeping `SiblingCollisionGuard` 100% intact across numeric IDs, cloud regions, environments, and version numbers (`payment-router-01` vs `-02`, `PCI-DSS-3.2` vs `-4.0`).
+* **Bi-Temporal Functional Edges & Build-Time Leiden Communities**:
+  Functional predicates (`is_functional=True`) close superseded targets (`t_invalid = new_edge.t_valid`) while preserving historical `as_of_iso` time-travel. After graph upsert, `leidenalg` / `igraph` (or NetworkX Louvain) materializes and persists tenant community summaries into PostgreSQL `kg_community_summaries` so global queries run in `O(communities)`.
 
-### 3.4 Stage 4: LlamaIndex 4-Path Hybrid GraphRAG Engine
-* **File**: [`src/enterprise_kg_fabric/rag_engine.py`](../src/enterprise_kg_fabric/rag_engine.py)
-* When a user or agent queries `service.query_graph_rag(request)`:
-  1. **Path 1 (`pgvector` HNSW Dense Search)** + **Path 2 (`tsvector` GIN BM25 Lexical Search)** retrieve the top chunks across all KBs using Reciprocal Rank Fusion (RRF, $k=60$).
-  2. **Path 3 (Multi-Hop PropertyGraph Expansion)** resolves seed entities from the query and top chunks, traverses $1..K$ hops in Neo4j / Amazon Neptune, and flags **Cross-KB Bridge Entities** (`is_cross_kb_bridge=True`) where a multi-hop path connects facts originating from different KB divisions (e.g., `payment-router-01` [SRE KB #001] $\rightarrow$ `aurora-ledger-01` [SRE KB #001] $\rightarrow$ `PCI-DSS-4.0` [Compliance KB #045]).
-  3. **Path 4 (Ontology-Grounded Text-to-OpenCypher)** synthesizes and runs a parameterized OpenCypher query compatible with both Neo4j and AWS Neptune.
+### 3.4 Stage 4: Zero-Full-Scan Adaptive 5-Route Hybrid GraphRAG Engine
+* **Files**: [`src/enterprise_kg_fabric/adaptive_router.py`](../src/enterprise_kg_fabric/adaptive_router.py), [`src/enterprise_kg_fabric/rag_engine.py`](../src/enterprise_kg_fabric/rag_engine.py), [`src/enterprise_kg_fabric/graph_analytics.py`](../src/enterprise_kg_fabric/graph_analytics.py)
+* `AdaptiveQueryRouter` dispatches queries across **5 cost-aware routes** without ever scanning the full tenant graph:
+  1. **`FACTUAL_VECTOR`**: Fast multi-model native `pgvector` HNSW + disjunctive `GIN(tsv)` BM25 RRF + MMR reranking (skips graph traversal on simple lookups).
+  2. **`LOCAL_MULTIHOP_PPR` (HippoRAG 2 Bipartite Passage–Entity PPR)**:
+     - Resolves seeds via Neo4j `TEXT INDEX` (stopword-filtered `match_tier` ranking + ABAC before `LIMIT`) + `canonical_entity_embeddings` HNSW.
+     - Expands a bounded ego-subgraph using Neo4j's `O(1)` node-degree header **Hub-Fanout Frontier Gate** (`COUNT { (b)-[:KG_RELATION]-() } <= 30`) so edges into shared taxonomy hubs (`PCI-DSS-4.0`, `eu-central-1`) are recorded without bouncing out into hundreds of unrelated sibling services.
+     - Runs **HippoRAG 2 Bipartite Entity–Passage Personalized PageRank** (`networkx.pagerank` with `max_iter=150` + sparse fallback): connects entity nodes and `passage::<chunk_id>` provenance nodes weighted by inverse entity frequency ($0.65 / \sqrt{\text{df}(e)}$), seeds PPR with a **dense-sparse personalization vector** (matched entities + top initial hybrid RRF chunks), and fetches newly discovered multi-hop provenance passages via RLS/ABAC-enforced `fetch_chunks_by_ids` (recovering unextracted 3-hop runbook prose with zero direct lexical overlap!).
+     - Applies **Multi-Seed Coverage + Maximal Marginal Relevance (MMR, $\lambda=0.78$)** (or optional `CrossEncoder`) so comparative multi-entity queries never starve secondary entities.
+  3. **`STRUCTURED_AGGREGATION`**: Compiles TBox-validated `{predicate, entity_hint}` JSON plans into hardcoded `{tenant_id: $tenant_id}` OpenCypher templates (`WITH seed LIMIT 4`) + fail-closed `(source, predicate, target)` ABAC row filtering — never executing raw model-written Cypher.
+  4. **`GLOBAL_SENSEMAKING`**: Reads build-time persisted `kg_community_summaries` in `O(C)` and dynamically strips unauthorized member entities per `caller_acl_groups`.
+  5. **`HYBRID_DRIFT` (Microsoft GraphRAG DRIFT)**: When a query combines macro enterprise-wide themes with specific assets, primes with top ABAC-filtered Leiden community summaries AND drills down into concrete HippoRAG 2 local facts and provenance passages in one bounded pass.
 
 ---
 
@@ -120,13 +115,22 @@ flowchart TD
 
 | File Path | Key Classes | Responsibility |
 | :--- | :--- | :--- |
-| [`src/enterprise_kg_fabric/models.py`](../src/enterprise_kg_fabric/models.py) | `VectorKBRegistration`, `EnterpriseCompiledTBox`, `KGEntityNode`, `KGRelationEdge`, `GraphRAGQueryResponse` | Core Pydantic v2 schemas for KBs, TBox ontology, bi-temporal ABox graph, and GraphRAG responses |
-| [`src/enterprise_kg_fabric/vector_clustering.py`](../src/enterprise_kg_fabric/vector_clustering.py) | `SubLinearVectorCentroidSampler`, `SemanticFeatureHashEmbeddingProvider`, `GeminiOrFallbackEmbeddingProvider` | K-Means++ medoid & boundary outlier sampling in native `pgvector` space + multi-dim embedding providers |
-| [`src/enterprise_kg_fabric/ontology_inducer.py`](../src/enterprise_kg_fabric/ontology_inducer.py) | `AutomatedOntologyInducer`, `OWLSHACLCompiler` | Automated bottom-up ontology discovery, cross-KB synonym alignment, Two-Bucket gating, and OWL/SHACL `.ttl` export |
-| [`src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py) | `LlamaIndexHierarchicalNodeParser`, `LlamaIndexSchemaAndDynamicExtractor`, `PIIRedactor` | LlamaIndex hierarchical document chunking, PII scrubbing, and schema-guided + dynamic triple extraction |
-| [`src/enterprise_kg_fabric/entity_resolution.py`](../src/enterprise_kg_fabric/entity_resolution.py) | `CrossKBEntityResolver`, `SiblingCollisionGuard` | Cross-KB entity deduplication and strict sibling numeric/region/version collision prevention |
-| [`src/enterprise_kg_fabric/adapters/pgvector_store.py`](../src/enterprise_kg_fabric/adapters/pgvector_store.py) | `PostgresPgVectorStoreAdapter`, `InMemoryPgVectorStoreEmulator`, `get_production_pgvector_ddl` | Production `asyncpg` PostgreSQL + `pgvector` HNSW/GIN/RLS adapter, SHA-256 watermarks, and in-memory emulator |
-| [`src/enterprise_kg_fabric/adapters/graph_stores.py`](../src/enterprise_kg_fabric/adapters/graph_stores.py) | `Neo4jOpenCypherGraphAdapter`, `NeptuneOpenCypherGraphAdapter`, `InMemoryOpenCypherGraphEmulator` | Production Neo4j Bolt & AWS Neptune (`boto3` `neptunedata` `/openCypher`) adapters and in-memory OpenCypher engine |
-| [`src/enterprise_kg_fabric/rag_engine.py`](../src/enterprise_kg_fabric/rag_engine.py) | `EnterpriseHybridGraphRAGEngine` | LlamaIndex 4-Path Hybrid GraphRAG retriever with RRF fusion and OpenCypher synthesis |
-| [`src/enterprise_kg_fabric/service.py`](../src/enterprise_kg_fabric/service.py) | `EnterpriseKGOntologyService` | High-level enterprise orchestrator across all 4 stages |
-| [`src/enterprise_kg_fabric/api.py`](../src/enterprise_kg_fabric/api.py) | `create_kg_fabric_app` | FastAPI REST microservice (`/v1/kbs/*`, `/v1/documents/ingest`, `/v1/ontology/*`, `/v1/graph/build`, `/v1/rag/query`) |
+| [`src/enterprise_kg_fabric/models.py`](../src/enterprise_kg_fabric/models.py) | `VectorKBRegistration`, `EnterpriseCompiledTBox`, `KGEntityNode`, `KGRelationEdge`, `GraphRAGQueryResponse` | Core Pydantic v2 schemas for KBs, TBox ontology, bi-temporal ABox graph, async jobs, DLQ, and GraphRAG responses |
+| [`src/enterprise_kg_fabric/auth.py`](../src/enterprise_kg_fabric/auth.py) | `AuthConfig`, `AuthEnforcer`, `AuthPrincipal`, `BoundedApiRateLimiter` | Pure-ASGI JWT (`HS256` & OIDC/JWKS `RS256`/`ES256`), API-key, BYOA hooks, `is_platform_admin` separation, ABAC clamping, rate limiting |
+| [`src/enterprise_kg_fabric/vector_clustering.py`](../src/enterprise_kg_fabric/vector_clustering.py) | `SubLinearVectorCentroidSampler`, `FederatedEmbeddingModelRouter`, `SentenceTransformerEmbeddingProvider`, `GeminiOrFallbackEmbeddingProvider`, `OpenAIEmbeddingProvider`, `BedrockEmbeddingProvider` | K-Means++ medoid/outlier sampling, env-selected batched neural & cloud embedding providers, multi-model query routing |
+| [`src/enterprise_kg_fabric/pii_redaction.py`](../src/enterprise_kg_fabric/pii_redaction.py) | `PresidioPIIRedactor`, `PIIRedactionMode` | Microsoft Presidio + custom secret recognizers, technical KG entity allow-list guard, `REPLACE_TAG` / `HMAC_PSEUDONYMIZE` / `MASK` |
+| [`src/enterprise_kg_fabric/multimodal_ingestor.py`](../src/enterprise_kg_fabric/multimodal_ingestor.py) | `MultimodalDocumentIngestor` | IBM Docling PDF/DOCX parsing + Markdown/CSV table-to-triples extraction |
+| [`src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py) | `LlamaIndexHierarchicalNodeParser`, `LlamaIndexSchemaAndDynamicExtractor` | Contextual Retrieval chunking, batched embedding, and schema-guided + dynamic rule extraction |
+| [`src/enterprise_kg_fabric/llm_extractor.py`](../src/enterprise_kg_fabric/llm_extractor.py) | `StructuredLLMExtractorAdapter`, `AsyncCircuitBreaker` | Concurrent semaphore-bounded Gemini/OpenAI/Bedrock structured JSON extraction with circuit breaker & fallback |
+| [`src/enterprise_kg_fabric/ontology_inducer.py`](../src/enterprise_kg_fabric/ontology_inducer.py) | `AutomatedOntologyInducer`, `OWLSHACLCompiler` | Automated bottom-up ontology discovery, cross-KB synonym alignment, Two-Bucket gating, and OWL/SHACL `.ttl` + `pyshacl` validation |
+| [`src/enterprise_kg_fabric/domain_packs.py`](../src/enterprise_kg_fabric/domain_packs.py) | `DomainRulePack`, `CLOUD_SRE_PACK`, `GENERIC_DOMAIN_PACK` | Pluggable domain vocabulary & extraction rule packs |
+| [`src/enterprise_kg_fabric/entity_resolution.py`](../src/enterprise_kg_fabric/entity_resolution.py) | `CrossKBEntityResolver`, `SiblingCollisionGuard` | `O(N)` token-blocked cross-KB entity deduplication and strict sibling numeric/region/env/version collision prevention |
+| [`src/enterprise_kg_fabric/graph_analytics.py`](../src/enterprise_kg_fabric/graph_analytics.py) | `GraphAnalyticsEngine` | HippoRAG 2 bipartite entity–passage PPR (`networkx` + sparse fallback) and build-time Leiden/Louvain community summaries with ABAC entity stripping |
+| [`src/enterprise_kg_fabric/adaptive_router.py`](../src/enterprise_kg_fabric/adaptive_router.py) | `AdaptiveQueryRouter`, `PluggableCrossEncoderReranker` | 5-route query complexity router (`HYBRID_DRIFT`, `GLOBAL_SENSEMAKING`, `STRUCTURED_AGGREGATION`, `LOCAL_MULTIHOP_PPR`, `FACTUAL_VECTOR`) + Multi-Seed MMR / Cross-Encoder reranking |
+| [`src/enterprise_kg_fabric/rag_engine.py`](../src/enterprise_kg_fabric/rag_engine.py) | `EnterpriseHybridGraphRAGEngine` | Zero-full-scan Adaptive Hybrid GraphRAG orchestration, bipartite passage feedback, safe Cypher template compilation, and opt-in cited LLM synthesis |
+| [`src/enterprise_kg_fabric/quality_auditor.py`](../src/enterprise_kg_fabric/quality_auditor.py) | `KGQualityAuditor` | 4-dimension `0–100` Ontology & KG Quality Scorecard (SHACL, faithfulness, ER health, modularity/cross-KB bridges) |
+| [`src/enterprise_kg_fabric/eval_harness.py`](../src/enterprise_kg_fabric/eval_harness.py) | `GraphRAGEvaluationHarness` | Multi-hop recall, Vector-only baseline recall lift, ABAC zero-leakage, and citation groundedness harness |
+| [`src/enterprise_kg_fabric/adapters/pgvector_store.py`](../src/enterprise_kg_fabric/adapters/pgvector_store.py) | `PostgresPgVectorStoreAdapter`, `InMemoryPgVectorStoreEmulator`, `validate_legacy_table_access` | Production `asyncpg` PostgreSQL 16 `NOBYPASSRLS` (7 RLS tables), concurrent native-vector RRF, partial unique active-job index, `heartbeat_at` leases, and `fetch_chunks_by_ids` |
+| [`src/enterprise_kg_fabric/adapters/graph_stores.py`](../src/enterprise_kg_fabric/adapters/graph_stores.py) | `Neo4jOpenCypherGraphAdapter`, `NeptuneOpenCypherGraphAdapter`, `InMemoryOpenCypherGraphEmulator` | Neo4j 5 (`TEXT INDEX`, `READ_ACCESS`, Hub-Fanout Gate) & AWS Neptune SigV4 OpenCypher adapters with ACL narrowing on delete |
+| [`src/enterprise_kg_fabric/service.py`](../src/enterprise_kg_fabric/service.py) | `EnterpriseKGOntologyService` | High-level enterprise orchestrator, async job control plane, multi-replica `pg_try_advisory_lock` sync worker, and GDPR purge |
+| [`src/enterprise_kg_fabric/api.py`](../src/enterprise_kg_fabric/api.py) & [`mcp_server.py`](../src/enterprise_kg_fabric/mcp_server.py) & [`cli.py`](../src/enterprise_kg_fabric/cli.py) | `create_kg_fabric_app`, `KGFabricMcpServer`, `create_fastmcp_server`, `main` | Co-hosted FastAPI REST, 15-tool HTTP `/mcp` & `stdio` (`mcp` v2 `MCPServer` / v1 `FastMCP`), writable `/ui` console, Prometheus `/metrics`, and `kg-fabric` CLI |

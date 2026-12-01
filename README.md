@@ -8,12 +8,13 @@ An enterprise-grade **Python SDK, CLI (`kg-fabric`), and self-hostable FastAPI +
 
 ## Documentation Hub
 
-* **[Architecture, Algorithms & Explainer Guide](./docs/architecture_and_explainer_guide.md)** — Deep dive into Sub-Linear Vector Centroid Sampling, Cross-KB Synonym Alignment, `SiblingCollisionGuard`, Bi-Temporal Functional Edges, W3C OWL/SHACL Validation, and Hybrid GraphRAG.
-* **[Usage, Multi-Model Vector Federation, Presidio PII & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — End-to-end API/SDK usage, Multi-Model Vector Federation, Microsoft Presidio PII configuration, Amazon EKS manifests (`deploy/eks/`), and Enterprise Maturity Roadmap.
-* **[Live Docker v0.3.0 Adversarial & RLS Verification](./examples/live_docker_v03_full_verification.py)** — Full live-Docker verification against PostgreSQL 16 (`NOBYPASSRLS` role `kg_app_user`), Neo4j 5, and live Uvicorn HTTP (JWT, anti-smuggling, ABAC, legacy table auto-hydration, `pg_try_advisory_lock`, `KGQualityAuditor`, and cold-start hydration).
-* **[Live Docker Messy Cross-KB Benchmark](./examples/live_docker_messy_enterprise_test.py)** & **[Observed Results JSON](./live_docker_observation_report.json)** — Head-to-head synthetic cross-KB comparison against live Docker `pgvector` + Neo4j 5 (`9/9` recall vs. `3/9` Vector-Only RAG).
-* **[Live Internet Wikipedia 5-KB Benchmark](./examples/live_internet_wikipedia_kbs_e2e.py)** & **[Report JSON](./live_internet_kbs_report.json)** — 25 real Wikipedia articles across 5 heterogeneous KBs on live Docker `pgvector` + Neo4j 5.
-* **[120-KB Enterprise Scale Simulation](./examples/simulate_120_kbs_end_to_end.py)** & **[Benchmark Report JSON](./simulation_benchmark_report.json)**.
+* **[Interactive Design & Architecture Explorer (HTML)](./docs/design_and_architecture.html)** — Self-contained visual walkthrough of the 6-stage pipeline, SVG topology, Adaptive 5-Route Query Router simulator (`HYBRID_DRIFT`, HippoRAG 2 Bipartite PPR, Leiden Global, Safe Cypher, Fast Vector), Multi-Tenant Security & Concurrency matrix, and storage/REST/15-MCP catalog.
+* **[Architecture, Algorithms & Explainer Guide](./docs/architecture_and_explainer_guide.md)** — Deep dive into Sub-Linear Vector Centroid Sampling, Contextual Chunking, `O(N)` Token-Blocked Entity Resolution, `SiblingCollisionGuard`, Bi-Temporal Functional Edges, W3C OWL/SHACL Validation, HippoRAG 2 Bipartite Passage–Entity PPR, MMR Diversification, and `HYBRID_DRIFT`.
+* **[Usage, Multi-Model Vector Federation, Presidio PII & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — End-to-end CLI/SDK/REST/MCP usage, environment configuration matrix, Multi-Model Vector Federation, Microsoft Presidio PII modes, Amazon EKS manifests (`deploy/eks/`), and Hyperscale Architecture Notes.
+* **[10,000+ Chunk Volume & 3-Way SOTA Retrieval Ablation Benchmark](./examples/live_docker_10k_volume_and_retrieval_ablation.py)** — Live Docker PostgreSQL 16 (`NOBYPASSRLS`) + Neo4j 5 + real `all-MiniLM-L6-v2` embeddings benchmark across `10,104` chunks (31 Wikipedia articles across 8 heterogeneous legacy tables + 2,770 enterprise docs) comparing Vector+BM25 vs. Entity-Only GraphRAG vs. HippoRAG 2 Bipartite PPR + MMR + `HYBRID_DRIFT`.
+* **[Large-Scale All-Surface Verification (Real Embeddings + RS256 JWKS + Multi-Replica)](./examples/live_docker_large_scale_all_surfaces_e2e.py)** — Exercises all 6 surfaces live (CLI, `NOBYPASSRLS`, real `all-MiniLM-L6-v2`, 31 Wikipedia articles, RS256 OIDC/JWKS server, 2 Uvicorn pods with 10× job burst, 20-case eval lift, `88.26 (A-)` quality scorecard, and 15-tool HTTP + `stdio` MCP).
+* **[Live Docker v0.3.0 Adversarial & RLS Verification](./examples/live_docker_v03_full_verification.py)** — Full live-Docker security verification (JWT, anti-smuggling, ABAC, legacy allowlist, `pg_try_advisory_lock`, `KGQualityAuditor`, and cold-start hydration).
+* **[Live Docker Messy Cross-KB Benchmark](./examples/live_docker_messy_enterprise_test.py)** & **[120-KB Enterprise Scale Simulation](./examples/simulate_120_kbs_end_to_end.py)**.
 
 ---
 
@@ -23,15 +24,15 @@ Designed to **reuse proven industry libraries** when installed while providing d
 
 | Capability | Module / Surface | Library / Standard |
 | :--- | :--- | :--- |
-| **Structured-Output LLM Extraction + Circuit Breaker** | `llm_extractor.py` | `google-genai` (Gemini), `openai`, `boto3` (AWS Bedrock Converse), `AsyncCircuitBreaker` (falls back to pluggable `DomainRulePack` regex extractor when `KG_FABRIC_USE_LIVE_LLM=false`) |
-| **HippoRAG 2 Personalized PageRank (PPR) + Hub Damping** | `graph_analytics.py`, `POST /v1/search/ppr`, MCP `search_ppr_subgraph` | `networkx.pagerank` + inverse-degree hub damping (`ppr / sqrt(deg)`) |
-| **Microsoft GraphRAG Leiden/Louvain Global Sensemaking** | `graph_analytics.py`, `POST /v1/search/global`, MCP `query_global_communities` | `leidenalg` + `python-igraph` / `networkx.community.louvain_communities` |
-| **Adaptive-RAG Query Router + Cross-Encoder Reranker** | `adaptive_router.py`, `rag_engine.py` | `sentence-transformers` (`CrossEncoder`) / Bedrock Rerank |
-| **Multi-Tenant Auth, Fail-Closed RLS & ABAC Trimming** | `auth.py`, `adapters/pgvector_store.py`, `adapters/graph_stores.py` | Pure-ASGI JWT (`>=32B` secret), API Key, BYOA hooks, bounded rate limiter (`429`), PostgreSQL `NOBYPASSRLS` RLS policies, cross-tenant KB/chunk overwrite guards, Neo4j `READ_ACCESS` sessions, end-to-end `caller_acl_groups` |
-| **4-Dimension Ontology & KG Quality Scorecard** | `quality_auditor.py`, `GET /v1/quality/report`, MCP `audit_kg_quality` | W3C `pyshacl`, schema utilization, domain/range compliance, sampled faithfulness (deterministic or LLM-as-a-Judge), ER duplicate/over-merge detection, orphan/GCC/modularity metrics + Vector-vs-GraphRAG lift in `POST /v1/eval/run` |
-| **Multimodal & Tabular Document Ingestion** | `multimodal_ingestor.py` | **IBM Docling** (`DocumentConverter`) + Markdown/CSV table-to-triples parser |
-| **Persistent Multi-Pod TBox, Durable Jobs/DLQ & Sync Worker** | `adapters/pgvector_store.py`, `service.py` | PostgreSQL `enterprise_tbox_registry`, `kg_sync_jobs`, `kg_dlq_chunks`, multi-replica `pg_try_advisory_lock` sync worker, `DELETE` purge APIs |
-| **Co-Hosted FastAPI + MCP Server (`2025-11-25`)** | `mcp_server.py`, `POST /mcp`, `/mcp/http`, `/v1/mcp/call` | `mcp` FastMCP — **14 MCP Tools, 4 Resources, 2 Prompts**, `GET /metrics` (Prometheus), `GET /ui` Governance Console |
+| **Structured-Output LLM Extraction + Circuit Breaker** | `llm_extractor.py` | `google-genai` (Gemini), `openai`, `boto3` (AWS Bedrock Converse), `AsyncCircuitBreaker`, concurrent `extract_batch_async` (falls back to pluggable `DomainRulePack` regex extractor when `KG_FABRIC_USE_LIVE_LLM=false`) |
+| **HippoRAG 2 Bipartite Passage–Entity PPR + Hub-Fanout Gate** | `graph_analytics.py`, `rag_engine.py`, `POST /v1/search/ppr`, MCP `search_ppr_subgraph` | `networkx.pagerank` (`max_iter=150` + sparse fallback), bipartite entity–passage random walk with dense-sparse reset & `fetch_chunks_by_ids` provenance recovery, plus `O(1)` Neo4j degree-header Hub-Fanout Gate (`COUNT { (b)-[:KG_RELATION]-() } <= 30`) |
+| **Microsoft GraphRAG Leiden Global + `HYBRID_DRIFT` Search** | `graph_analytics.py`, `adaptive_router.py`, `POST /v1/search/global`, MCP `query_global_communities` | Build-time persisted `leidenalg` + `python-igraph` / `networkx` Louvain communities with ABAC entity stripping; `HYBRID_DRIFT` primes macro themes and drills down into local entities & passages |
+| **Adaptive 5-Route Router + Multi-Seed MMR & Cross-Encoder Reranker** | `adaptive_router.py`, `rag_engine.py`, `llama_index_bridge.py` | `sentence-transformers` (`CrossEncoder` + batched `encode`), Maximal Marginal Relevance ($\lambda=0.78$) + multi-entity seed coverage anti-starvation, and Contextual Retrieval `[Domain \| KB \| Section]` chunk headers |
+| **Multi-Tenant Auth, Fail-Closed RLS & ABAC Trimming** | `auth.py`, `adapters/pgvector_store.py`, `adapters/graph_stores.py` | Pure-ASGI JWT (`>=32B` HS256 or OIDC/JWKS RS256/ES256 requiring `iss`+`aud`), API Key, BYOA hooks, bounded rate limiter (`429`), PostgreSQL 16 `NOBYPASSRLS` RLS (7 tables), cross-tenant KB/chunk overwrite guards, Neo4j `READ_ACCESS` sessions, end-to-end `caller_acl_groups` |
+| **4-Dimension Ontology & KG Quality Scorecard** | `quality_auditor.py`, `GET /v1/quality/report`, MCP `audit_kg_quality` | W3C `pyshacl`, schema utilization, domain/range compliance, sampled faithfulness (deterministic or writer/admin-gated LLM-as-a-Judge), ER duplicate/over-merge detection, orphan/GCC/modularity metrics + Vector-vs-GraphRAG lift in `POST /v1/eval/run` |
+| **Multimodal, Tabular & Multi-DB Legacy Vector Federation** | `multimodal_ingestor.py`, `adapters/pgvector_store.py`, `vector_clustering.py` | **IBM Docling** (`DocumentConverter`), Markdown/CSV table-to-triples parser, batched neural encoding (`embed_batch`), `O(N)` token-blocked ER, concurrent native-vector RRF fan-out across allowlisted legacy tables & `KG_FABRIC_PG_DSN_ALIASES` |
+| **Persistent Multi-Pod TBox, Atomic Async Jobs/DLQ & Sync Worker** | `adapters/pgvector_store.py`, `service.py` | PostgreSQL `enterprise_tbox_registry`, `kg_sync_jobs` (partial unique active-tenant index + distributed `heartbeat_at` leases + `0ms` cancel), `kg_dlq_chunks`, multi-replica `pg_try_advisory_lock` sync worker, `DELETE` & GDPR purge APIs |
+| **Co-Hosted FastAPI + MCP Server (`2025-11-25`)** | `mcp_server.py`, `POST /mcp`, `/mcp/http`, `/v1/mcp/call` | `mcp` v2 (`MCPServer`) & v1 (`FastMCP`) — **15 MCP Tools (100% HTTP + `stdio` parity), 4 Resources, 2 Prompts**, `GET /metrics` (Prometheus), `GET /ui` writable Governance Console |
 
 ---
 
@@ -52,6 +53,15 @@ On a messy multi-division audit query (*"If VIP customer `Acme-Global-Bank` esca
 | **Incremental SHA-256 Watermark Sync (Pass 2)** | Re-extracts everything | **`100%` unchanged chunks skipped** (`0` delta) |
 | **Cold Process Restart Persistence (Zero RAM Cache)** | N/A | **Verified** directly from Postgres + Neo4j disk |
 | **W3C OWL 2 / SHACL Conformance (`pyshacl`)** | None | **Passed (`true`)** |
+
+#### 10,104-Chunk Live Volume & 3-Way Retrieval Ablation (Docker Postgres 16 `NOBYPASSRLS` + Neo4j 5 + `all-MiniLM-L6-v2`)
+On `10,104` real vector chunks (`31` live Wikipedia articles across `8` heterogeneous `384d–1536d` legacy tables + `2,770` multi-section enterprise documents across `40` KBs → `2,495` entities, `4,460` edges, `239,082` sibling collisions prevented; ingested at `89.1 chunks/sec`, cold KG built at `138.3 chunks/sec`):
+
+| Retrieval Mode (60 Stratified Queries) | Overall Recall | Q1 Direct Factual | Q3 Multi-Entity Comparative | Q4 Macro+Micro (`HYBRID_DRIFT`) | ABAC Zero-Leakage |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **1. Hybrid Vector + BM25 RRF Only** | `27.92%` | `70.00%` | `16.67%` | `25.00%` | `100%` |
+| **2. Entity-Only GraphRAG (HippoRAG 1)** | `64.72%` | `100.00%` | `88.89%` | `70.00%` | `100%` |
+| **3. SOTA HippoRAG 2 Bipartite PPR + MMR + `HYBRID_DRIFT`** | **`71.53%`** *(+43.61 pp vs Vec)* | **`100.00%`** | **`91.11%`** | **`95.00%`** | **`100%`** |
 
 ---
 
@@ -105,12 +115,14 @@ On a messy multi-division audit query (*"If VIP customer `Acme-Global-Bank` esca
                         +---------------------+---------------------+
                                               |
 +---------------------------------------------+-----------------------------------------+
-| 4. LLAMAINDEX 4-PATH HYBRID GraphRAG ENGINE (`EnterpriseHybridGraphRAGEngine`)        |
+| 4. ADAPTIVE 5-ROUTE HYBRID GraphRAG ENGINE (`EnterpriseHybridGraphRAGEngine`)         |
 |                                                                                       |
-|  Path 1: Multi-Model Native Vector Fan-Out (`FederatedEmbeddingModelRouter` + RRF)    |
-|  Path 2: PostgreSQL `tsvector` GIN BM25 Lexical Search                                |
-|  Path 3: K-Hop PropertyGraph Expansion + Cross-KB Bridges + `as_of_iso` Time-Travel   |
-|  Path 4: Ontology-Grounded Multi-Hop Text-to-OpenCypher Execution                     |
+|  Routes: FACTUAL_VECTOR | LOCAL_MULTIHOP_PPR | STRUCTURED_AGGREGATION |               |
+|          GLOBAL_SENSEMAKING (Cached Leiden) | HYBRID_DRIFT (Macro + Local Drilldown)  |
+|  - Path 1 & 2: Concurrent Multi-Model Native Vector RRF + Disjunctive GIN BM25        |
+|  - Path 3: Indexed Seeds + Hub-Gated Ego-Subgraph + HippoRAG 2 Bipartite Passage PPR  |
+|  - Path 4: TBox-Validated Safe Template OpenCypher + Fail-Closed ABAC Row Filter      |
+|  - Rerank: Multi-Seed Coverage + Maximal Marginal Relevance (MMR) / Cross-Encoder     |
 +---------------------------------------------------------------------------------------+
 ```
 
@@ -149,8 +161,8 @@ kg-fabric serve --host 127.0.0.1 --port 8080
 # 2. Or start standalone FastMCP over stdio for Claude Desktop / Cursor / Windsurf / ADK
 kg-fabric mcp --transport stdio
 
-# 3. Initialize PostgreSQL pgvector schema (registry, watermarks, persistent TBox, durable jobs & DLQ)
-kg-fabric init-db
+# 3. Initialize/migrate PostgreSQL pgvector schema & least-privilege NOBYPASSRLS role
+kg-fabric migrate-db --app-role kg_app_user
 ```
 
 ### Mode 2: Clone & Self-Host as a Full Service (Docker Compose / Amazon EKS)
@@ -164,9 +176,10 @@ docker compose --profile app up -d --build
 
 # Or start only Postgres + Neo4j for local benchmarks & tests:
 docker compose up -d --wait
-python examples/live_docker_messy_enterprise_test.py
+python examples/live_docker_large_scale_all_surfaces_e2e.py
+python examples/live_docker_10k_volume_and_retrieval_ablation.py
 
-# Run full offline pytest suite (23 tests, no Docker required) & ruff lint:
+# Run full offline pytest suite (25 tests, no Docker required) & ruff lint:
 pip install -e ".[dev,mcp,auth]"
 ruff check src tests
 pytest tests/ -v
