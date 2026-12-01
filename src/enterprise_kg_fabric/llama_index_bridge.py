@@ -346,8 +346,12 @@ class LlamaIndexSchemaAndDynamicExtractor:
             raw_cls: str,
             conf: float = 0.92,
             summary: str = "",
+            trust_explicit_class: bool = False,
         ) -> ExtractedEntityMention:
-            resolved_cls = self._infer_entity_class(surface, raw_cls, tbox)
+            if trust_explicit_class and raw_cls:
+                resolved_cls = tbox.resolve_class(raw_cls)
+            else:
+                resolved_cls = self._infer_entity_class(surface, raw_cls, tbox)
             is_novel = resolved_cls not in tbox.classes
             cls_def = tbox.classes.get(resolved_cls)
             upper_cat = (
@@ -374,15 +378,21 @@ class LlamaIndexSchemaAndDynamicExtractor:
                 if not isinstance(mt, dict):
                     continue
                 subj = str(mt.get("subject", "")).strip()
-                subj_cls = tbox.resolve_class(str(mt.get("subject_class", "CloudService")))
+                raw_subj_cls = str(mt.get("subject_class", "")).strip()
+                subj_cls = tbox.resolve_class(raw_subj_cls or "CloudService")
                 pred = tbox.resolve_predicate(str(mt.get("predicate", "DEPENDS_ON")))
                 obj = str(mt.get("object", "")).strip()
-                obj_cls = tbox.resolve_class(str(mt.get("object_class", "DatabaseCluster")))
+                raw_obj_cls = str(mt.get("object_class", "")).strip()
+                obj_cls = tbox.resolve_class(raw_obj_cls or "DatabaseCluster")
                 conf = float(mt.get("confidence", 0.94))
                 if not subj or not obj:
                     continue
-                s_ent = _register_entity(subj, subj_cls, conf=conf)
-                o_ent = _register_entity(obj, obj_cls, conf=conf)
+                s_ent = _register_entity(
+                    subj, subj_cls, conf=conf, trust_explicit_class=bool(raw_subj_cls)
+                )
+                o_ent = _register_entity(
+                    obj, obj_cls, conf=conf, trust_explicit_class=bool(raw_obj_cls)
+                )
                 is_novel_pred = pred not in tbox.relations
                 if is_novel_pred and not allow_dynamic_emergent:
                     continue
@@ -397,6 +407,9 @@ class LlamaIndexSchemaAndDynamicExtractor:
                         confidence=conf,
                         t_valid=str(mt.get("t_valid", t_valid_override)),
                         is_novel_predicate=is_novel_pred,
+                        qualifiers=dict(mt.get("qualifiers", {}))
+                        if isinstance(mt.get("qualifiers"), dict)
+                        else {},
                     )
                 )
 

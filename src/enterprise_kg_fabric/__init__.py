@@ -25,10 +25,20 @@ from .auth import (
     reset_current_principal,
     set_current_principal,
 )
+from .catalog_ingestor import (
+    CatalogColumnSpec,
+    CatalogForeignKeySpec,
+    CatalogIngestionReport,
+    CatalogIngestionRequest,
+    CatalogTableSpec,
+    DataPlatformCatalogIngestor,
+)
 from .domain_packs import (
     BUILTIN_DOMAIN_PACKS,
     CLOUD_SRE_DOMAIN_PACK,
+    DATA_CATALOG_DOMAIN_PACK,
     GENERIC_DOMAIN_PACK,
+    UNIFIED_ENTERPRISE_DOMAIN_PACK,
     DomainRulePack,
     resolve_domain_pack,
 )
@@ -132,9 +142,17 @@ __all__ = [
     "reset_current_principal",
     "DomainRulePack",
     "CLOUD_SRE_DOMAIN_PACK",
+    "DATA_CATALOG_DOMAIN_PACK",
+    "UNIFIED_ENTERPRISE_DOMAIN_PACK",
     "GENERIC_DOMAIN_PACK",
     "BUILTIN_DOMAIN_PACKS",
     "resolve_domain_pack",
+    "CatalogColumnSpec",
+    "CatalogForeignKeySpec",
+    "CatalogTableSpec",
+    "CatalogIngestionRequest",
+    "CatalogIngestionReport",
+    "DataPlatformCatalogIngestor",
     "create_kg_fabric_app_from_env",
     "AnswerabilityCheckRequest",
     "AnswerabilityCheckResponse",

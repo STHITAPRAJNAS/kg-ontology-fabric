@@ -366,9 +366,160 @@ GENERIC_DOMAIN_PACK = DomainRulePack(
 )
 
 
+DATA_CATALOG_DOMAIN_PACK = DomainRulePack(
+    name="data_catalog",
+    description=(
+        "Enterprise Data Platform & Semantic Layer pack for Databricks Unity Catalog, "
+        "Snowflake INFORMATION_SCHEMA / ACCOUNT_USAGE, and dbt models (schemas, tables, "
+        "columns, foreign-key joins, lineage, certified metrics, and business glossary terms)."
+    ),
+    class_discovery_rules=[
+        (
+            re.compile(r"\b(unity\s*catalog|data\s*catalog|snowflake\s*database|catalog)\b", re.I),
+            "DataCatalog",
+            UpperOntologyCategory.SYSTEM_OR_ASSET,
+            "Top-level data platform catalog or database container (Databricks Unity Catalog / Snowflake DB)",
+        ),
+        (
+            re.compile(r"\b(data\s*schema|database\s*schema|namespace|medallion\s*(?:bronze|silver|gold))\b", re.I),
+            "DataSchema",
+            UpperOntologyCategory.SYSTEM_OR_ASSET,
+            "Logical database or lakehouse schema grouping tables and views",
+        ),
+        (
+            re.compile(r"\b(delta\s*table|iceberg\s*table|data\s*table|materialized\s*view|dbt\s*model|fact\s*table|dimension\s*table)\b", re.I),
+            "DataTable",
+            UpperOntologyCategory.DATA_OR_ARTIFACT,
+            "Structured table, view, Delta/Iceberg asset, or dbt model in a data platform",
+        ),
+        (
+            re.compile(r"\b(data\s*column|table\s*column|primary\s*key|foreign\s*key|attribute\s*column)\b", re.I),
+            "DataColumn",
+            UpperOntologyCategory.DATA_OR_ARTIFACT,
+            "Typed column or field belonging to a structured DataTable",
+        ),
+        (
+            re.compile(r"\b(metric\s*definition|kpi|business\s*metric|revenue\s*metric|semantic\s*metric)\b", re.I),
+            "MetricDefinition",
+            UpperOntologyCategory.METRIC_OR_FINANCIAL,
+            "Certified analytical KPI or semantic-layer metric formula",
+        ),
+        (
+            re.compile(r"\b(business\s*term|glossary\s*term|canonical\s*concept|semantic\s*term)\b", re.I),
+            "BusinessTerm",
+            UpperOntologyCategory.DATA_OR_ARTIFACT,
+            "Certified enterprise business glossary concept mapped to SQL tables/columns",
+        ),
+        (
+            re.compile(r"\b(data\s*pipeline|etl\s*job|elt\s*pipeline|lakeflow\s*job|spark\s*job|dbt\s*run|snowflake\s*task)\b", re.I),
+            "DataPipeline",
+            UpperOntologyCategory.PROCESS_OR_EVENT,
+            "Automated data transformation pipeline, Lakeflow job, or dbt DAG",
+        ),
+    ],
+    text_relation_triggers=[
+        (
+            ("contains schema", "owns schema"),
+            "CONTAINS_SCHEMA",
+            "DataCatalog",
+            "DataSchema",
+            "Catalog-to-schema containment hierarchy",
+            False,
+            False,
+        ),
+        (
+            ("contains table", "holds table", "defines model"),
+            "CONTAINS_TABLE",
+            "DataSchema",
+            "DataTable",
+            "Schema-to-table containment hierarchy",
+            False,
+            False,
+        ),
+        (
+            ("has column", "includes column"),
+            "HAS_COLUMN",
+            "DataTable",
+            "DataColumn",
+            "Table-to-column schema membership",
+            False,
+            False,
+        ),
+        (
+            ("joins with", "foreign key", "references table"),
+            "JOINS_WITH",
+            "DataTable",
+            "DataTable",
+            "Verified SQL foreign-key or semantic join relationship between tables",
+            False,
+            False,
+        ),
+        (
+            ("derived from", "upstream table", "built from", "transforms from"),
+            "DERIVED_FROM",
+            "DataTable",
+            "DataTable",
+            "Transitive data lineage relationship from upstream source to downstream table",
+            False,
+            True,
+        ),
+        (
+            ("measures metric", "computes kpi", "defines metric"),
+            "MEASURES_METRIC",
+            "DataTable",
+            "MetricDefinition",
+            "Table or view computing a certified business metric",
+            False,
+            False,
+        ),
+        (
+            ("maps to term", "certified term", "glossary term"),
+            "MAPS_TO_TERM",
+            "DataColumn",
+            "BusinessTerm",
+            "Mapping from physical column/table to certified business glossary term",
+            False,
+            False,
+        ),
+        (
+            ("sourced from service", "written by service", "populated by"),
+            "SOURCED_FROM_SERVICE",
+            "DataTable",
+            "CloudService",
+            "Cross-plane bridge linking a warehouse table to its upstream operational microservice",
+            False,
+            False,
+        ),
+    ],
+)
+
+
+UNIFIED_ENTERPRISE_DOMAIN_PACK = DomainRulePack(
+    name="unified",
+    description=(
+        "One-stop enterprise pack unifying Cloud/SRE/SecOps/Compliance prose with "
+        "Databricks Unity Catalog, Snowflake, and dbt structured metadata."
+    ),
+    class_discovery_rules=[
+        *CLOUD_SRE_DOMAIN_PACK.class_discovery_rules,
+        *DATA_CATALOG_DOMAIN_PACK.class_discovery_rules,
+    ],
+    nl_relation_patterns=[
+        *CLOUD_SRE_DOMAIN_PACK.nl_relation_patterns,
+        *DATA_CATALOG_DOMAIN_PACK.nl_relation_patterns,
+    ],
+    text_relation_triggers=[
+        *CLOUD_SRE_DOMAIN_PACK.text_relation_triggers,
+        *DATA_CATALOG_DOMAIN_PACK.text_relation_triggers,
+    ],
+)
+
+
 BUILTIN_DOMAIN_PACKS: dict[str, DomainRulePack] = {
     "cloud_sre": CLOUD_SRE_DOMAIN_PACK,
     "generic": GENERIC_DOMAIN_PACK,
+    "data_catalog": DATA_CATALOG_DOMAIN_PACK,
+    "unified": UNIFIED_ENTERPRISE_DOMAIN_PACK,
 }
 
 

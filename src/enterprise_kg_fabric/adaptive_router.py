@@ -24,7 +24,8 @@ class AdaptiveQueryRouter:
         re.I,
     )
     _SPECIFIC_ASSET_CUE = re.compile(
-        r"\b([a-z0-9]+-[a-z0-9]+-\d{2,}|cve-\d{4}-\d+|cc-\d{2,}|pci-dss|iso-\d{4,}|gdpr-article)\b",
+        r"\b([a-z0-9]+-[a-z0-9]+-\d{2,}|cve-\d{4}-\d+|cc-\d{2,}|pci-dss|iso-\d{4,}|gdpr-article|"
+        r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)\b",
         re.I,
     )
     _AGG_PATTERNS = re.compile(
@@ -32,11 +33,13 @@ class AdaptiveQueryRouter:
         re.I,
     )
     _MULTIHOP_PATTERNS = re.compile(
-        r"\b(connected|blast\s+radius|downstream|upstream|depend|impact|chain|bridge|"
+        r"\b(connect(?:ed|s)?|blast\s+radius|downstream|upstream|depend|impact|chain|bridge|"
         r"path\s+between|compliance|governed|mitigated|mitigat|remediat|runbook|procedure|"
         r"cve-|failover|cost\s+center|allocated|maintained|squad|owner|waf|burst|rotate|"
         r"compare|versus|vs\.?|between|affect|how\s+(?:is|are|do|does)|linked|relationship|"
-        r"audit|as\s+of|june|historical|which\s+(?:database|service|region|standard|waf|team))\b",
+        r"lineage|joins?|foreign\s+key|derived\s+from|table|column|schema|catalog|metric|dbt|"
+        r"snowflake|databricks|audit|as\s+of|june|historical|"
+        r"which\s+(?:database|service|region|standard|waf|team|table|metric))\b",
         re.I,
     )
 

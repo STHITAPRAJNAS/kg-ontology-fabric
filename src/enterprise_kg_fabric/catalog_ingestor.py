@@ -1,0 +1,890 @@
+"""
+Unified Structured Data Platform Auto-Ontology Connector (`Databricks Unity Catalog`,
+`Snowflake INFORMATION_SCHEMA / ACCOUNT_USAGE`, and `dbt manifest.json`).
+
+Bridges structured warehouse metadata (catalogs, schemas, tables, typed columns, foreign-key
+joins, table lineage, certified metrics, and business glossary terms) directly into the same
+`EnterpriseCompiledTBox` (W3C OWL 2 / SHACL), PostgreSQL `pgvector` HNSW/GIN + RLS store,
+and Neo4j / Amazon Neptune bi-temporal Knowledge Graph alongside unstructured `pgvector` KBs!
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any, Sequence
+
+from pydantic import BaseModel, Field
+
+from .models import (
+    OntologyClassDef,
+    OntologyRelationDef,
+    OntologyStatus,
+    RawDocumentInput,
+    UpperOntologyCategory,
+)
+
+
+class CatalogColumnSpec(BaseModel):
+    name: str
+    data_type: str = "STRING"
+    nullable: bool = True
+    is_primary_key: bool = False
+    comment: str = ""
+    tags: dict[str, str] = Field(default_factory=dict)
+    sample_values: list[str] = Field(default_factory=list)
+
+
+class CatalogForeignKeySpec(BaseModel):
+    from_column: str
+    to_table: str = Field(..., description="Fully-qualified target table e.g. prod.payments.customers")
+    to_column: str = "id"
+    constraint_name: str = ""
+
+
+class CatalogTableSpec(BaseModel):
+    catalog_name: str = "main"
+    schema_name: str = "default"
+    table_name: str
+    table_type: str = "MANAGED"
+    comment: str = ""
+    owner: str = ""
+    acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    tags: dict[str, str] = Field(default_factory=dict)
+    columns: list[CatalogColumnSpec] = Field(default_factory=list)
+    foreign_keys: list[CatalogForeignKeySpec] = Field(default_factory=list)
+    upstream_tables: list[str] = Field(default_factory=list)
+    downstream_tables: list[str] = Field(default_factory=list)
+    business_terms: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    source_services: list[str] = Field(
+        default_factory=list,
+        description="Optional operational microservices/apps writing to this table (cross-plane bridge)",
+    )
+    compliance_tags: list[str] = Field(
+        default_factory=list,
+        description="Optional compliance frameworks governing this table e.g. ['PCI-DSS-4.0', 'GDPR-Article-32']",
+    )
+
+    @property
+    def fqn(self) -> str:
+        return f"{self.catalog_name}.{self.schema_name}.{self.table_name}"
+
+
+class CatalogIngestionRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_id: str = "kb_data_catalog"
+    platform: str = Field(
+        default="databricks",
+        description="Source data platform: 'databricks', 'snowflake', 'dbt', or 'generic_sql'",
+    )
+    tables: list[CatalogTableSpec] = Field(default_factory=list)
+    default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    auto_build_graph: bool = True
+    native_kb_dim: int = Field(default=384, ge=64, le=3072)
+
+
+class CatalogIngestionReport(BaseModel):
+    tenant_id: str
+    kb_id: str
+    platform: str
+    tables_ingested: int
+    columns_indexed: int
+    foreign_keys_linked: int
+    lineage_edges_linked: int
+    cross_plane_bridges_linked: int
+    documents_created: int
+    chunks_created: int
+    tbox_classes_added: int
+    tbox_relations_added: int
+    graph_entities_total: int = 0
+    graph_edges_total: int = 0
+
+
+_SAFE_SQL_IDENT = re.compile(r"^[A-Za-z0-9_.\-$]{1,128}$")
+
+
+class DataPlatformCatalogIngestor:
+    """
+    Converts structured metadata from Databricks Unity Catalog, Snowflake INFORMATION_SCHEMA /
+    ACCOUNT_USAGE, and dbt `manifest.json` into:
+      1. Canonical Layer-0 anchored TBox classes & predicates (`DataCatalog`, `DataSchema`,
+         `DataTable`, `DataColumn`, `MetricDefinition`, `BusinessTerm`, `JOINS_WITH`, `DERIVED_FROM`, ...)
+      2. Presidio-scrubbed, Contextual Retrieval `RawDocumentInput`s containing BOTH rich
+         natural-language descriptions (for semantic vector/BM25 search by Text-to-SQL & RAG agents)
+         AND deterministic `confidence=1.0` `structured_triples` with N-ary qualifiers (join keys,
+         data types, lineage, and cross-plane links to microservices & compliance standards).
+    """
+
+    @staticmethod
+    def get_catalog_tbox_definitions() -> tuple[dict[str, OntologyClassDef], dict[str, OntologyRelationDef]]:
+        classes = {
+            "DataCatalog": OntologyClassDef(
+                class_name="DataCatalog",
+                upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+                description="Top-level data platform catalog or warehouse database (Unity Catalog / Snowflake DB)",
+                synonyms=["UnityCatalog", "SnowflakeDatabase", "WarehouseCatalog"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "DataSchema": OntologyClassDef(
+                class_name="DataSchema",
+                upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+                description="Logical database or lakehouse schema grouping tables and views",
+                synonyms=["DatabaseSchema", "LakehouseSchema", "Namespace"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "DataTable": OntologyClassDef(
+                class_name="DataTable",
+                upper_category=UpperOntologyCategory.DATA_OR_ARTIFACT,
+                description="Structured table, Delta/Iceberg asset, materialized view, or dbt model",
+                synonyms=["DeltaTable", "SnowflakeTable", "DbtModel", "SqlView"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "DataColumn": OntologyClassDef(
+                class_name="DataColumn",
+                upper_category=UpperOntologyCategory.DATA_OR_ARTIFACT,
+                description="Typed column or attribute belonging to a DataTable",
+                synonyms=["TableColumn", "SqlColumn", "Field"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "MetricDefinition": OntologyClassDef(
+                class_name="MetricDefinition",
+                upper_category=UpperOntologyCategory.METRIC_OR_FINANCIAL,
+                description="Certified analytical KPI or semantic-layer metric definition",
+                synonyms=["BusinessMetric", "KPI", "SemanticMetric"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "BusinessTerm": OntologyClassDef(
+                class_name="BusinessTerm",
+                upper_category=UpperOntologyCategory.DATA_OR_ARTIFACT,
+                description="Certified enterprise business glossary concept mapped to SQL assets",
+                synonyms=["GlossaryTerm", "SemanticTerm"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "Microservice": OntologyClassDef(
+                class_name="Microservice",
+                upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+                description="Operational microservice or application writing to or consuming warehouse tables",
+                synonyms=["CloudService", "BackendService", "ApplicationService"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "ComplianceStandard": OntologyClassDef(
+                class_name="ComplianceStandard",
+                upper_category=UpperOntologyCategory.POLICY_OR_STANDARD,
+                description="Regulatory compliance mandate or data governance classification",
+                synonyms=["RegulatoryPolicy", "GovernanceTag"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "EngineeringTeam": OntologyClassDef(
+                class_name="EngineeringTeam",
+                upper_category=UpperOntologyCategory.ACTOR_OR_ORG,
+                description="Data steward, platform owner, or engineering squad",
+                synonyms=["DataOwner", "StewardTeam", "OwnerGroup"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+        }
+
+        relations = {
+            "CONTAINS_SCHEMA": OntologyRelationDef(
+                predicate="CONTAINS_SCHEMA",
+                domain_class="DataCatalog",
+                range_class="DataSchema",
+                description="Catalog-to-schema containment hierarchy",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "CONTAINS_TABLE": OntologyRelationDef(
+                predicate="CONTAINS_TABLE",
+                domain_class="DataSchema",
+                range_class="DataTable",
+                description="Schema-to-table containment hierarchy",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "HAS_COLUMN": OntologyRelationDef(
+                predicate="HAS_COLUMN",
+                domain_class="DataTable",
+                range_class="DataColumn",
+                description="Table-to-column schema definition",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "JOINS_WITH": OntologyRelationDef(
+                predicate="JOINS_WITH",
+                domain_class="DataTable",
+                range_class="DataTable",
+                description="Verified SQL foreign-key or semantic join path between tables",
+                synonyms=["REFERENCES_TABLE", "FOREIGN_KEY_TO"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "DERIVED_FROM": OntologyRelationDef(
+                predicate="DERIVED_FROM",
+                domain_class="DataTable",
+                range_class="DataTable",
+                description="Transitive table/view/dbt data lineage dependency",
+                synonyms=["UPSTREAM_OF", "TRANSFORMS_FROM"],
+                is_transitive=True,
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "MEASURES_METRIC": OntologyRelationDef(
+                predicate="MEASURES_METRIC",
+                domain_class="DataTable",
+                range_class="MetricDefinition",
+                description="Structured table or semantic model computing a certified KPI",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "MAPS_TO_TERM": OntologyRelationDef(
+                predicate="MAPS_TO_TERM",
+                domain_class="DataTable",
+                range_class="BusinessTerm",
+                description="Mapping from physical data asset to certified business glossary term",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "SOURCED_FROM_SERVICE": OntologyRelationDef(
+                predicate="SOURCED_FROM_SERVICE",
+                domain_class="DataTable",
+                range_class="Microservice",
+                description="Cross-plane link from warehouse table to upstream operational microservice",
+                synonyms=["WRITTEN_BY_SERVICE", "INGESTED_FROM"],
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "GOVERNED_BY": OntologyRelationDef(
+                predicate="GOVERNED_BY",
+                domain_class="DataTable",
+                range_class="ComplianceStandard",
+                description="Regulatory or data governance policy governing a data asset",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+            "MAINTAINED_BY_TEAM": OntologyRelationDef(
+                predicate="MAINTAINED_BY_TEAM",
+                domain_class="DataTable",
+                range_class="EngineeringTeam",
+                description="Data steward or engineering team owning a data asset",
+                status=OntologyStatus.APPROVED,
+                confidence=1.0,
+            ),
+        }
+        return classes, relations
+
+    @staticmethod
+    def compile_catalog_to_raw_documents(
+        request: CatalogIngestionRequest,
+    ) -> tuple[list[RawDocumentInput], dict[str, int]]:
+        """
+        Compiles canonical `CatalogTableSpec` objects into `RawDocumentInput` records with
+        rich natural-language prose (for vector/BM25 semantic search) AND deterministic
+        `confidence=1.0` `structured_triples` (for exact Neo4j/Neptune graph edges + qualifiers).
+        """
+        docs: list[RawDocumentInput] = []
+        counts = {
+            "tables": len(request.tables),
+            "columns": 0,
+            "foreign_keys": 0,
+            "lineage_edges": 0,
+            "cross_plane_bridges": 0,
+        }
+
+        for tbl in request.tables:
+            fqn = tbl.fqn
+            schema_fqn = f"{tbl.catalog_name}.{tbl.schema_name}"
+            acls = list(tbl.acl_groups or request.default_acl_groups or ["public"])
+            triples: list[dict[str, Any]] = [
+                {
+                    "subject": tbl.catalog_name,
+                    "subject_class": "DataCatalog",
+                    "predicate": "CONTAINS_SCHEMA",
+                    "object": schema_fqn,
+                    "object_class": "DataSchema",
+                    "confidence": 1.0,
+                    "qualifiers": {"platform": request.platform},
+                },
+                {
+                    "subject": schema_fqn,
+                    "subject_class": "DataSchema",
+                    "predicate": "CONTAINS_TABLE",
+                    "object": fqn,
+                    "object_class": "DataTable",
+                    "confidence": 1.0,
+                    "qualifiers": {"table_type": tbl.table_type, "platform": request.platform},
+                },
+            ]
+
+            col_lines: list[str] = []
+            for col in tbl.columns:
+                counts["columns"] += 1
+                col_fqn = f"{fqn}.{col.name}"
+                pk_flag = " [PK]" if col.is_primary_key else ""
+                tag_str = f" tags={col.tags}" if col.tags else ""
+                col_lines.append(
+                    f"- `{col.name}` (`{col.data_type}`{pk_flag}): {col.comment or 'No description'}{tag_str}"
+                )
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "HAS_COLUMN",
+                        "object": col_fqn,
+                        "object_class": "DataColumn",
+                        "confidence": 1.0,
+                        "qualifiers": {
+                            "data_type": col.data_type,
+                            "nullable": col.nullable,
+                            "is_primary_key": col.is_primary_key,
+                            **col.tags,
+                        },
+                    }
+                )
+
+            fk_lines: list[str] = []
+            for fk in tbl.foreign_keys:
+                counts["foreign_keys"] += 1
+                fk_lines.append(f"- `{fqn}.{fk.from_column}` -> `{fk.to_table}.{fk.to_column}`")
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "JOINS_WITH",
+                        "object": fk.to_table,
+                        "object_class": "DataTable",
+                        "confidence": 1.0,
+                        "qualifiers": {
+                            "from_column": fk.from_column,
+                            "to_column": fk.to_column,
+                            "constraint_name": fk.constraint_name,
+                        },
+                    }
+                )
+
+            lineage_lines: list[str] = []
+            for up in tbl.upstream_tables:
+                counts["lineage_edges"] += 1
+                lineage_lines.append(f"- Derived from upstream table `{up}`")
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "DERIVED_FROM",
+                        "object": up,
+                        "object_class": "DataTable",
+                        "confidence": 1.0,
+                        "qualifiers": {"platform": request.platform},
+                    }
+                )
+            for down in tbl.downstream_tables:
+                counts["lineage_edges"] += 1
+                lineage_lines.append(f"- Feeds downstream table `{down}`")
+                triples.append(
+                    {
+                        "subject": down,
+                        "subject_class": "DataTable",
+                        "predicate": "DERIVED_FROM",
+                        "object": fqn,
+                        "object_class": "DataTable",
+                        "confidence": 1.0,
+                        "qualifiers": {"platform": request.platform},
+                    }
+                )
+
+            for metric in tbl.metrics:
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "MEASURES_METRIC",
+                        "object": metric,
+                        "object_class": "MetricDefinition",
+                        "confidence": 1.0,
+                    }
+                )
+            for term in tbl.business_terms:
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "MAPS_TO_TERM",
+                        "object": term,
+                        "object_class": "BusinessTerm",
+                        "confidence": 1.0,
+                    }
+                )
+            for svc_name in tbl.source_services:
+                counts["cross_plane_bridges"] += 1
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "SOURCED_FROM_SERVICE",
+                        "object": svc_name,
+                        "object_class": "Microservice",
+                        "confidence": 1.0,
+                    }
+                )
+            for comp in tbl.compliance_tags:
+                counts["cross_plane_bridges"] += 1
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "GOVERNED_BY",
+                        "object": comp,
+                        "object_class": "ComplianceStandard",
+                        "confidence": 1.0,
+                    }
+                )
+            if tbl.owner:
+                triples.append(
+                    {
+                        "subject": fqn,
+                        "subject_class": "DataTable",
+                        "predicate": "MAINTAINED_BY_TEAM",
+                        "object": tbl.owner,
+                        "object_class": "EngineeringTeam",
+                        "confidence": 1.0,
+                    }
+                )
+
+            sections = [
+                (
+                    f"# {request.platform.upper()} Table `{fqn}` ({tbl.table_type})\n"
+                    f"Description: {tbl.comment or 'Enterprise structured table'}.\n"
+                    f"Owner: {tbl.owner or 'unassigned'} | Compliance: {', '.join(tbl.compliance_tags) or 'none'} | "
+                    f"Source Services: {', '.join(tbl.source_services) or 'none'} | "
+                    f"Metrics: {', '.join(tbl.metrics) or 'none'} | Business Terms: {', '.join(tbl.business_terms) or 'none'}."
+                )
+            ]
+            if col_lines:
+                sections.append("# Columns & Types\n" + "\n".join(col_lines))
+            if fk_lines or lineage_lines:
+                sections.append("# Joins & Data Lineage\n" + "\n".join(fk_lines + lineage_lines))
+
+            docs.append(
+                RawDocumentInput(
+                    doc_id=f"cat_{request.platform}_{fqn.replace('.', '_')}",
+                    kb_id=request.kb_id,
+                    tenant_id=request.tenant_id,
+                    domain_tag="data_catalog",
+                    title=f"{request.platform.title()} Table {fqn}",
+                    source_uri=f"{request.platform}://{fqn}",
+                    acl_groups=acls,
+                    content="\n\n".join(sections),
+                    metadata={
+                        "platform": request.platform,
+                        "table_fqn": fqn,
+                        "table_type": tbl.table_type,
+                        "tags": tbl.tags,
+                        "structured_triples": triples,
+                    },
+                )
+            )
+        return docs, counts
+
+    # -------------------------------------------------------------------------
+    # Platform Parsers (Databricks Unity Catalog, Snowflake, dbt manifest.json)
+    # -------------------------------------------------------------------------
+
+    @classmethod
+    def from_databricks_unity_catalog_payload(
+        cls,
+        tables_payload: Sequence[dict[str, Any]],
+        lineage_payload: Sequence[dict[str, Any]] | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Parses Databricks Unity Catalog REST API `/api/2.1/unity-catalog/tables` JSON objects
+        plus optional `system.access.table_lineage` rows into canonical `CatalogTableSpec`s.
+        """
+        upstream_map: dict[str, list[str]] = {}
+        for lin in lineage_payload or []:
+            src = str(lin.get("source_table_full_name") or "").strip()
+            tgt = str(lin.get("target_table_full_name") or "").strip()
+            if src and tgt and src != tgt:
+                upstream_map.setdefault(tgt, [])
+                if src not in upstream_map[tgt]:
+                    upstream_map[tgt].append(src)
+
+        specs: list[CatalogTableSpec] = []
+        for raw in tables_payload:
+            cat = str(raw.get("catalog_name") or "main").strip()
+            sch = str(raw.get("schema_name") or "default").strip()
+            name = str(raw.get("name") or raw.get("table_name") or "").strip()
+            if not name:
+                continue
+            fqn = f"{cat}.{sch}.{name}"
+            props = raw.get("properties") if isinstance(raw.get("properties"), dict) else {}
+            cols: list[CatalogColumnSpec] = []
+            for c in raw.get("columns") or []:
+                if not isinstance(c, dict) or not c.get("name"):
+                    continue
+                cols.append(
+                    CatalogColumnSpec(
+                        name=str(c["name"]),
+                        data_type=str(c.get("type_text") or c.get("type_name") or "STRING"),
+                        nullable=bool(c.get("nullable", True)),
+                        comment=str(c.get("comment") or ""),
+                    )
+                )
+            fks: list[CatalogForeignKeySpec] = []
+            for con in raw.get("table_constraints") or []:
+                fk_def = con.get("foreign_key_constraint") if isinstance(con, dict) else None
+                if isinstance(fk_def, dict):
+                    child_cols = fk_def.get("child_columns") or []
+                    parent_cols = fk_def.get("parent_columns") or []
+                    parent_tbl = str(fk_def.get("parent_table") or "").strip()
+                    if child_cols and parent_tbl:
+                        fks.append(
+                            CatalogForeignKeySpec(
+                                from_column=str(child_cols[0]),
+                                to_table=parent_tbl,
+                                to_column=str(parent_cols[0]) if parent_cols else "id",
+                                constraint_name=str(fk_def.get("name") or ""),
+                            )
+                        )
+            comp_tags = [
+                t.strip()
+                for t in str(props.get("compliance") or props.get("compliance_tags") or "").split(",")
+                if t.strip()
+            ]
+            src_svcs = [
+                s.strip()
+                for s in str(props.get("source_service") or props.get("source_services") or "").split(",")
+                if s.strip()
+            ]
+            metrics = [
+                m.strip()
+                for m in str(props.get("metrics") or "").split(",")
+                if m.strip()
+            ]
+            terms = [
+                t.strip()
+                for t in str(props.get("business_terms") or "").split(",")
+                if t.strip()
+            ]
+            acls = (
+                [g.strip() for g in str(props["acl_groups"]).split(",") if g.strip()]
+                if props.get("acl_groups")
+                else list(default_acl_groups or ["public"])
+            )
+            specs.append(
+                CatalogTableSpec(
+                    catalog_name=cat,
+                    schema_name=sch,
+                    table_name=name,
+                    table_type=str(raw.get("table_type") or "MANAGED"),
+                    comment=str(raw.get("comment") or ""),
+                    owner=str(raw.get("owner") or ""),
+                    acl_groups=acls,
+                    tags={str(k): str(v) for k, v in props.items()},
+                    columns=cols,
+                    foreign_keys=fks,
+                    upstream_tables=upstream_map.get(fqn, []),
+                    business_terms=terms,
+                    metrics=metrics,
+                    source_services=src_svcs,
+                    compliance_tags=comp_tags,
+                )
+            )
+        return specs
+
+    @classmethod
+    def from_snowflake_information_schema(
+        cls,
+        tables_rows: Sequence[dict[str, Any]],
+        columns_rows: Sequence[dict[str, Any]] | None = None,
+        fk_rows: Sequence[dict[str, Any]] | None = None,
+        lineage_rows: Sequence[dict[str, Any]] | None = None,
+        tag_rows: Sequence[dict[str, Any]] | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Parses Snowflake `INFORMATION_SCHEMA` / `SNOWFLAKE.ACCOUNT_USAGE` query result dicts
+        (case-insensitive column keys) into canonical `CatalogTableSpec`s.
+        """
+        def _g(row: dict[str, Any], key: str, default: Any = "") -> Any:
+            return row.get(key) if key in row else row.get(key.lower(), row.get(key.upper(), default))
+
+        cols_by_fqn: dict[str, list[CatalogColumnSpec]] = {}
+        for cr in columns_rows or []:
+            fqn = f"{_g(cr, 'TABLE_CATALOG', 'DB')}.{_g(cr, 'TABLE_SCHEMA', 'PUBLIC')}.{_g(cr, 'TABLE_NAME', '')}"
+            col_name = str(_g(cr, "COLUMN_NAME", "")).strip()
+            if not col_name:
+                continue
+            cols_by_fqn.setdefault(fqn, []).append(
+                CatalogColumnSpec(
+                    name=col_name,
+                    data_type=str(_g(cr, "DATA_TYPE", "VARCHAR")),
+                    nullable=str(_g(cr, "IS_NULLABLE", "YES")).upper() == "YES",
+                    comment=str(_g(cr, "COMMENT", "") or ""),
+                )
+            )
+
+        fks_by_fqn: dict[str, list[CatalogForeignKeySpec]] = {}
+        for fr in fk_rows or []:
+            src_fqn = str(_g(fr, "FROM_TABLE", "")).strip()
+            tgt_fqn = str(_g(fr, "TO_TABLE", "")).strip()
+            if src_fqn and tgt_fqn:
+                fks_by_fqn.setdefault(src_fqn, []).append(
+                    CatalogForeignKeySpec(
+                        from_column=str(_g(fr, "FROM_COLUMN", "")),
+                        to_table=tgt_fqn,
+                        to_column=str(_g(fr, "TO_COLUMN", "id")),
+                        constraint_name=str(_g(fr, "CONSTRAINT_NAME", "")),
+                    )
+                )
+
+        up_by_fqn: dict[str, list[str]] = {}
+        for lr in lineage_rows or []:
+            src = str(_g(lr, "SOURCE_TABLE", "")).strip()
+            tgt = str(_g(lr, "TARGET_TABLE", "")).strip()
+            if src and tgt and src != tgt:
+                up_by_fqn.setdefault(tgt, [])
+                if src not in up_by_fqn[tgt]:
+                    up_by_fqn[tgt].append(src)
+
+        tags_by_fqn: dict[str, dict[str, str]] = {}
+        for tr in tag_rows or []:
+            fqn = str(_g(tr, "OBJECT_FQN", "")).strip()
+            t_name = str(_g(tr, "TAG_NAME", "")).strip()
+            t_val = str(_g(tr, "TAG_VALUE", "")).strip()
+            if fqn and t_name:
+                tags_by_fqn.setdefault(fqn, {})[t_name] = t_val
+
+        specs: list[CatalogTableSpec] = []
+        for tr in tables_rows:
+            cat = str(_g(tr, "TABLE_CATALOG", "SNOWFLAKE_DB")).strip()
+            sch = str(_g(tr, "TABLE_SCHEMA", "PUBLIC")).strip()
+            name = str(_g(tr, "TABLE_NAME", "")).strip()
+            if not name:
+                continue
+            fqn = f"{cat}.{sch}.{name}"
+            t_tags = tags_by_fqn.get(fqn, {})
+            comp = [c.strip() for c in t_tags.get("COMPLIANCE", t_tags.get("compliance", "")).split(",") if c.strip()]
+            svcs = [s.strip() for s in t_tags.get("SOURCE_SERVICE", t_tags.get("source_service", "")).split(",") if s.strip()]
+            acls = (
+                [a.strip() for a in t_tags["ACL_GROUPS"].split(",") if a.strip()]
+                if "ACL_GROUPS" in t_tags
+                else list(default_acl_groups or ["public"])
+            )
+            specs.append(
+                CatalogTableSpec(
+                    catalog_name=cat,
+                    schema_name=sch,
+                    table_name=name,
+                    table_type=str(_g(tr, "TABLE_TYPE", "BASE TABLE")),
+                    comment=str(_g(tr, "COMMENT", "") or ""),
+                    owner=str(_g(tr, "TABLE_OWNER", "") or ""),
+                    acl_groups=acls,
+                    tags=t_tags,
+                    columns=cols_by_fqn.get(fqn, []),
+                    foreign_keys=fks_by_fqn.get(fqn, []),
+                    upstream_tables=up_by_fqn.get(fqn, []),
+                    source_services=svcs,
+                    compliance_tags=comp,
+                )
+            )
+        return specs
+
+    @classmethod
+    def from_dbt_manifest(
+        cls,
+        manifest: dict[str, Any],
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Parses a standard dbt `manifest.json` (`nodes`, `sources`, `metrics`) into canonical
+        `CatalogTableSpec`s — works identically across Databricks and Snowflake dbt projects!
+        """
+        all_items: dict[str, dict[str, Any]] = {}
+        for section in ("sources", "nodes"):
+            sec_map = manifest.get(section)
+            if isinstance(sec_map, dict):
+                for uid, item in sec_map.items():
+                    if not isinstance(item, dict):
+                        continue
+                    rtype = item.get("resource_type") or ("source" if section == "sources" else "")
+                    if rtype in ("model", "source", "seed", "snapshot"):
+                        all_items[uid] = item
+
+        uid_to_fqn: dict[str, str] = {}
+        for uid, item in all_items.items():
+            db = str(item.get("database") or "analytics").strip()
+            sch = str(item.get("schema") or "public").strip()
+            alias = str(item.get("alias") or item.get("identifier") or item.get("name") or uid).strip()
+            uid_to_fqn[uid] = f"{db}.{sch}.{alias}"
+
+        metrics_by_uid: dict[str, list[str]] = {}
+        raw_metrics = manifest.get("metrics")
+        if isinstance(raw_metrics, dict):
+            for m_item in raw_metrics.values():
+                if not isinstance(m_item, dict):
+                    continue
+                m_name = str(m_item.get("name") or "").strip()
+                dep_nodes = (m_item.get("depends_on") or {}).get("nodes") or []
+                for dep in dep_nodes:
+                    if m_name and dep in uid_to_fqn:
+                        metrics_by_uid.setdefault(dep, []).append(m_name)
+
+        specs: list[CatalogTableSpec] = []
+        for uid, item in all_items.items():
+            fqn = uid_to_fqn[uid]
+            cat, sch, name = fqn.split(".", 2)
+            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            cols: list[CatalogColumnSpec] = []
+            raw_cols = item.get("columns") if isinstance(item.get("columns"), dict) else {}
+            for col_name, cdef in raw_cols.items():
+                if not isinstance(cdef, dict):
+                    continue
+                c_meta = cdef.get("meta") if isinstance(cdef.get("meta"), dict) else {}
+                cols.append(
+                    CatalogColumnSpec(
+                        name=str(col_name),
+                        data_type=str(cdef.get("data_type") or "STRING"),
+                        comment=str(cdef.get("description") or ""),
+                        tags={str(k): str(v) for k, v in c_meta.items()},
+                    )
+                )
+            dep_nodes = (item.get("depends_on") or {}).get("nodes") or []
+            upstreams = [uid_to_fqn[d] for d in dep_nodes if d in uid_to_fqn and uid_to_fqn[d] != fqn]
+            comp = list(meta.get("compliance_tags") or []) if isinstance(meta.get("compliance_tags"), list) else []
+            svcs = list(meta.get("source_services") or []) if isinstance(meta.get("source_services"), list) else []
+            terms = list(meta.get("business_terms") or []) if isinstance(meta.get("business_terms"), list) else []
+            acls = (
+                list(meta["acl_groups"])
+                if isinstance(meta.get("acl_groups"), list) and meta["acl_groups"]
+                else list(default_acl_groups or ["public"])
+            )
+            specs.append(
+                CatalogTableSpec(
+                    catalog_name=cat,
+                    schema_name=sch,
+                    table_name=name,
+                    table_type=str(item.get("resource_type") or "model").upper(),
+                    comment=str(item.get("description") or ""),
+                    owner=str(meta.get("owner") or ""),
+                    acl_groups=acls,
+                    tags={str(k): str(v) for k, v in meta.items() if isinstance(v, (str, int, float, bool))},
+                    columns=cols,
+                    upstream_tables=upstreams,
+                    business_terms=[str(t) for t in terms],
+                    metrics=metrics_by_uid.get(uid, []),
+                    source_services=[str(s) for s in svcs],
+                    compliance_tags=[str(c) for c in comp],
+                )
+            )
+        return specs
+
+    # -------------------------------------------------------------------------
+    # Live Read-Only Remote Platform Fetchers (Databricks REST & Snowflake SQL)
+    # -------------------------------------------------------------------------
+
+    @classmethod
+    async def fetch_databricks_unity_catalog(
+        cls,
+        host: str,
+        token: str,
+        catalog_name: str,
+        schema_names: Sequence[str] | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """Read-only HTTPS client crawling Databricks Unity Catalog schemas & tables."""
+        import httpx
+
+        base = host.strip().rstrip("/")
+        if not base.startswith("https://"):
+            raise ValueError("Databricks host URL must use https://")
+        headers = {"Authorization": f"Bearer {token.strip()}"}
+        tables_raw: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
+            if schema_names:
+                target_schemas = list(schema_names)
+            else:
+                s_resp = await client.get(
+                    f"{base}/api/2.1/unity-catalog/schemas",
+                    params={"catalog_name": catalog_name},
+                )
+                s_resp.raise_for_status()
+                target_schemas = [
+                    str(s["name"])
+                    for s in (s_resp.json().get("schemas") or [])
+                    if isinstance(s, dict) and s.get("name") and str(s["name"]) != "information_schema"
+                ]
+            for sch in target_schemas:
+                t_resp = await client.get(
+                    f"{base}/api/2.1/unity-catalog/tables",
+                    params={"catalog_name": catalog_name, "schema_name": sch},
+                )
+                t_resp.raise_for_status()
+                tables_raw.extend(t_resp.json().get("tables") or [])
+        return cls.from_databricks_unity_catalog_payload(
+            tables_raw, default_acl_groups=default_acl_groups
+        )
+
+    @classmethod
+    async def fetch_snowflake_catalog(
+        cls,
+        account: str,
+        user: str,
+        password: str,
+        database: str,
+        warehouse: str = "COMPUTE_WH",
+        schema_name: str | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """Read-only Snowflake INFORMATION_SCHEMA crawler (requires optional `snowflake-connector-python`)."""
+        if not _SAFE_SQL_IDENT.match(database):
+            raise ValueError(f"Invalid Snowflake database identifier: {database}")
+        if schema_name and not _SAFE_SQL_IDENT.match(schema_name):
+            raise ValueError(f"Invalid Snowflake schema identifier: {schema_name}")
+
+        def _sync_fetch() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            import snowflake.connector  # type: ignore[import-not-found]
+
+            conn = snowflake.connector.connect(
+                account=account,
+                user=user,
+                password=password,
+                database=database,
+                warehouse=warehouse,
+            )
+            try:
+                cur = conn.cursor(snowflake.connector.DictCursor)
+                try:
+                    sch_clause = "AND TABLE_SCHEMA = %s" if schema_name else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
+                    params = (schema_name,) if schema_name else ()
+                    cur.execute(
+                        f"SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COMMENT, TABLE_OWNER "
+                        f"FROM {database}.INFORMATION_SCHEMA.TABLES WHERE 1=1 {sch_clause}",
+                        params,
+                    )
+                    t_rows = list(cur.fetchall())
+                    cur.execute(
+                        f"SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COMMENT "
+                        f"FROM {database}.INFORMATION_SCHEMA.COLUMNS WHERE 1=1 {sch_clause}",
+                        params,
+                    )
+                    c_rows = list(cur.fetchall())
+                    return t_rows, c_rows
+                finally:
+                    cur.close()
+            finally:
+                conn.close()
+
+        t_rows, c_rows = await asyncio.to_thread(_sync_fetch)
+        return cls.from_snowflake_information_schema(
+            tables_rows=t_rows,
+            columns_rows=c_rows,
+            default_acl_groups=default_acl_groups,
+        )

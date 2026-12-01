@@ -126,7 +126,7 @@ export KG_FABRIC_AUTH_MODE="api_key"                        # none (loopback onl
 export KG_FABRIC_API_KEYS="local_dev_api_key_change_me"
 kg-fabric serve --host 127.0.0.1 --port 8080 --enable-sync-worker
 
-# 4. Or launch standalone stdio MCP (15 tools, mcp v2 MCPServer & v1 FastMCP compatible)
+# 4. Or launch standalone stdio MCP (16 tools, mcp v2 MCPServer & v1 FastMCP compatible)
 kg-fabric mcp --transport stdio
 ```
 
@@ -191,7 +191,25 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
     "enable_mmr_diversity": true
   }'
 
-# 6. Quality scorecard (0-100), Prometheus metrics, Governance UI, and GDPR tenant purge
+# 6. Ingest Databricks Unity Catalog / Snowflake / dbt manifest.json structured metadata
+curl -X POST http://127.0.0.1:8080/v1/catalog/ingest \
+  -H "X-API-Key: local_dev_api_key_change_me" -H "Content-Type: application/json" \
+  -d '{
+    "tenant_id": "acme",
+    "kb_id": "kb_databricks_uc",
+    "platform": "databricks",
+    "tables": [{
+      "catalog_name": "prod",
+      "schema_name": "payments",
+      "table_name": "ledger_txns",
+      "columns": [{"name": "customer_id", "data_type": "STRING", "nullable": false}],
+      "foreign_keys": [{"from_column": "customer_id", "to_table": "prod.payments.customers", "to_column": "customer_id"}],
+      "source_services": ["payment-router-01"],
+      "compliance_tags": ["PCI-DSS-4.0"]
+    }]
+  }'
+
+# 7. Quality scorecard (0-100), Prometheus metrics, Governance UI, and GDPR tenant purge
 curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/v1/quality/report?tenant_id=acme"
 curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/metrics"
 # Open Governance Console in browser: http://127.0.0.1:8080/ui

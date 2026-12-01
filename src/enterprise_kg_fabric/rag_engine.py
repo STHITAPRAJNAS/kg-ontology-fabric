@@ -372,7 +372,15 @@ class EnterpriseHybridGraphRAGEngine:
         )
         for ent in indexed_matches:
             names_to_check = [ent.canonical_name] + list(ent.aliases)
-            if any(n.lower() in q_lower or n.lower() in q_tokens for n in names_to_check if len(n) >= 3):
+            # Also match unqualified table/column tails for dotted warehouse FQNs (e.g. prod.payments.ledger_txns -> ledger_txns)
+            expanded_names: list[str] = []
+            for n in names_to_check:
+                expanded_names.append(n)
+                if "." in n:
+                    tail = n.rsplit(".", 1)[-1]
+                    if len(tail) >= 4:
+                        expanded_names.append(tail)
+            if any(n.lower() in q_lower or n.lower() in q_tokens for n in expanded_names if len(n) >= 3):
                 if ent.entity_id not in seed_entity_ids:
                     seed_entity_ids.append(ent.entity_id)
                     seed_entities.append(ent)

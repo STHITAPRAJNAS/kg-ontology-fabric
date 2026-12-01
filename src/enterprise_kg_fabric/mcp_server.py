@@ -8,6 +8,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
 from .auth import AuthEnforcer, get_current_principal
+from .catalog_ingestor import CatalogIngestionRequest
 from .models import (
     AnswerabilityCheckRequest,
     ChunkSearchRequest,
@@ -34,7 +35,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 14 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 16 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -43,6 +44,7 @@ class KGFabricMcpServer:
         "register_vector_kb",
         "ingest_raw_documents",
         "ingest_raw_document",
+        "ingest_data_platform_catalog",
         "induce_and_align_ontology",
         "build_or_update_knowledge_graph",
     }
@@ -320,6 +322,33 @@ class KGFabricMcpServer:
                     "required": ["concept_kind", "concept_name", "action"],
                 },
             },
+            {
+                "name": "ingest_data_platform_catalog",
+                "title": "Ingest Structured Data Platform Catalog (Databricks / Snowflake / dbt)",
+                "description": (
+                    "Compiles Databricks Unity Catalog, Snowflake INFORMATION_SCHEMA, or dbt table/column/FK/lineage "
+                    "metadata into Layer-0 TBox concepts, pgvector semantic chunks, and Neo4j/Neptune bi-temporal edges "
+                    "with N-ary join qualifiers and cross-plane links to operational services & compliance frameworks."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "kb_id": {"type": "string", "default": "kb_data_catalog"},
+                        "platform": {"type": "string", "default": "databricks"},
+                        "tables": {"type": "array", "items": {"type": "object"}},
+                        "default_acl_groups": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "default": ["public"],
+                        },
+                        "auto_build_graph": {"type": "boolean", "default": True},
+                        "native_kb_dim": {"type": "integer", "default": 384},
+                    },
+                    "required": ["tables"],
+                },
+            },
         ]
 
     @staticmethod
@@ -520,6 +549,12 @@ class KGFabricMcpServer:
             return await self.service.review_ontology_concept(
                 OntologyConceptReviewRequest(**args)
             )
+
+        if tool_name == "ingest_data_platform_catalog":
+            report = await self.service.ingest_data_platform_catalog(
+                CatalogIngestionRequest.model_validate(args)
+            )
+            return report.model_dump()
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
@@ -928,6 +963,30 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "action": action,
                 "target_name": target_name,
                 "reason": reason,
+            },
+        )
+
+    @fastmcp.tool()
+    async def ingest_data_platform_catalog(
+        tables: list[dict[str, Any]],
+        tenant_id: str = "enterprise_default",
+        kb_id: str = "kb_data_catalog",
+        platform: str = "databricks",
+        default_acl_groups: list[str] | None = None,
+        auto_build_graph: bool = True,
+        native_kb_dim: int = 384,
+    ) -> dict[str, Any]:
+        """Ingests Databricks Unity Catalog, Snowflake, or dbt metadata into the unified TBox & Knowledge Graph."""
+        return await mcp_engine.call_tool(
+            "ingest_data_platform_catalog",
+            {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "platform": platform,
+                "tables": tables,
+                "default_acl_groups": default_acl_groups or ["public"],
+                "auto_build_graph": auto_build_graph,
+                "native_kb_dim": native_kb_dim,
             },
         )
 

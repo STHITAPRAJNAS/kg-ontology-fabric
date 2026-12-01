@@ -19,6 +19,7 @@ from .auth import (
     reset_current_principal,
     set_current_principal,
 )
+from .catalog_ingestor import CatalogIngestionReport, CatalogIngestionRequest
 from .mcp_server import KGFabricMcpServer
 from .models import (
     AnswerabilityCheckRequest,
@@ -98,6 +99,14 @@ class McpToolCallRestRequest(BaseModel):
 class RunEvalSuiteRequest(BaseModel):
     tenant_id: str = "enterprise_default"
     cases: list[EvalTestCase]
+
+
+class DbtManifestIngestionRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_id: str = "kb_dbt_catalog"
+    manifest: dict[str, Any]
+    default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    auto_build_graph: bool = True
 
 
 def _unwrap_principal(value: Any) -> AuthPrincipal | None:
@@ -440,6 +449,32 @@ def create_kg_fabric_app(
             "chunks_created": len(chunks),
             "chunk_ids": [c.chunk_id for c in chunks],
         }
+
+    @app.post("/v1/catalog/ingest", response_model=CatalogIngestionReport)
+    async def ingest_data_platform_catalog(
+        req: CatalogIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> CatalogIngestionReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.ingest_data_platform_catalog(req)
+
+    @app.post("/v1/catalog/dbt-manifest", response_model=CatalogIngestionReport)
+    async def ingest_dbt_manifest(
+        req: DbtManifestIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> CatalogIngestionReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.ingest_dbt_manifest(
+            tenant_id=tenant,
+            kb_id=req.kb_id,
+            manifest=req.manifest,
+            default_acl_groups=req.default_acl_groups,
+            auto_build_graph=req.auto_build_graph,
+        )
 
     @app.post("/v1/ontology/induce", response_model=OntologyInductionReport)
     async def induce_ontology(

@@ -863,7 +863,7 @@ async def main() -> None:
 
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
-            assert len(stdio_tools) == 15
+            assert len(stdio_tools) == 16
 
             # 5j. GDPR Full Purge of 3rd Tenant (`t_ephemeral_purge`) -> Zero Residue while Tenants 1 & 2 Untouched!
             purge_hdr = {"Authorization": f"Bearer {mint_rs256_jwt('ret_admin', 't_ephemeral_purge', ['public'], ['admin'])}"}

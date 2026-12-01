@@ -24,6 +24,11 @@ from .adapters.pgvector_store import (
 )
 from .adaptive_router import PluggableCrossEncoderReranker
 from .auth import AuthEnforcer, get_current_principal
+from .catalog_ingestor import (
+    CatalogIngestionReport,
+    CatalogIngestionRequest,
+    DataPlatformCatalogIngestor,
+)
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .entity_resolution import CrossKBEntityResolver
 from .eval_harness import GraphRAGEvaluationHarness
@@ -694,6 +699,98 @@ class EnterpriseKGOntologyService:
             for fp in file_paths
         ]
         return await self.ingest_raw_documents(docs, native_kb_dim=native_kb_dim)
+
+    async def ingest_data_platform_catalog(
+        self,
+        request: CatalogIngestionRequest,
+    ) -> CatalogIngestionReport:
+        """
+        Ingests structured data platform metadata (Databricks Unity Catalog, Snowflake
+        INFORMATION_SCHEMA / ACCOUNT_USAGE, dbt manifest.json, or generic SQL catalogs)
+        directly into the unified enterprise TBox, PostgreSQL pgvector HNSW/GIN + RLS store,
+        and Neo4j / Amazon Neptune bi-temporal Knowledge Graph.
+        """
+        with _otel_span("kg_fabric.ingest_data_platform_catalog"):
+            safe_tenant, _ = self._enforce_service_principal(
+                request.tenant_id, required_role="writer"
+            )
+            scoped_req = request.model_copy(update={"tenant_id": safe_tenant})
+
+            # 1. Merge Layer-0 anchored Data Catalog TBox classes & predicates without clobbering steward edits
+            tbox = await self.load_or_get_tbox(safe_tenant)
+            cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
+            tbox_classes_added = 0
+            tbox_relations_added = 0
+            for cls_name, cls_def in cat_classes.items():
+                if cls_name not in tbox.classes:
+                    tbox.classes[cls_name] = cls_def
+                    tbox_classes_added += 1
+            for rel_name, rel_def in cat_relations.items():
+                if rel_name not in tbox.relations:
+                    tbox.relations[rel_name] = rel_def
+                    tbox_relations_added += 1
+            if tbox_classes_added or tbox_relations_added:
+                self._tboxes[safe_tenant] = tbox
+                await self.vector_store.save_tbox(tbox)
+                await self.graph_store.persist_ontology_tbox(tbox)
+
+            # 2. Compile catalog metadata into Presidio-scrubbable Contextual Retrieval docs + deterministic triples
+            docs, counts = DataPlatformCatalogIngestor.compile_catalog_to_raw_documents(scoped_req)
+            created_chunks = await self.ingest_raw_documents(
+                docs, native_kb_dim=scoped_req.native_kb_dim
+            )
+
+            # 3. Optionally trigger incremental KG build so tables, columns, joins, lineage, and cross-plane links
+            #    are immediately queryable via GraphRAG, PPR, Cypher, and MCP
+            graph_entities_total = 0
+            graph_edges_total = 0
+            if scoped_req.auto_build_graph and created_chunks:
+                build_rep = await self.build_or_update_knowledge_graph(
+                    tenant_id=safe_tenant,
+                    incremental=True,
+                )
+                graph_entities_total = build_rep.canonical_entities_after_er
+                graph_edges_total = build_rep.active_edges_upserted
+
+            return CatalogIngestionReport(
+                tenant_id=safe_tenant,
+                kb_id=scoped_req.kb_id,
+                platform=scoped_req.platform,
+                tables_ingested=counts["tables"],
+                columns_indexed=counts["columns"],
+                foreign_keys_linked=counts["foreign_keys"],
+                lineage_edges_linked=counts["lineage_edges"],
+                cross_plane_bridges_linked=counts["cross_plane_bridges"],
+                documents_created=len(docs),
+                chunks_created=len(created_chunks),
+                tbox_classes_added=tbox_classes_added,
+                tbox_relations_added=tbox_relations_added,
+                graph_entities_total=graph_entities_total,
+                graph_edges_total=graph_edges_total,
+            )
+
+    async def ingest_dbt_manifest(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        manifest: dict[str, Any],
+        default_acl_groups: list[str] | None = None,
+        auto_build_graph: bool = True,
+    ) -> CatalogIngestionReport:
+        """Parses a dbt `manifest.json` payload and ingests models, columns, and DAG lineage."""
+        tables = DataPlatformCatalogIngestor.from_dbt_manifest(
+            manifest=manifest,
+            default_acl_groups=default_acl_groups,
+        )
+        req = CatalogIngestionRequest(
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            platform="dbt",
+            tables=tables,
+            default_acl_groups=list(default_acl_groups or ["public"]),
+            auto_build_graph=auto_build_graph,
+        )
+        return await self.ingest_data_platform_catalog(req)
 
     async def load_or_get_tbox(self, tenant_id: str = "enterprise_default") -> EnterpriseCompiledTBox:
         """

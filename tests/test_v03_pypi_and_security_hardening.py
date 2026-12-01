@@ -1816,9 +1816,9 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
         assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
         assert "aurora-secret-merger" not in str(ent_detail)
 
-        # 6. stdio FastMCP server 15-tool parity with HTTP KGFabricMcpServer
+        # 6. stdio FastMCP server 16-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 15
+        assert len(http_tool_names) == 16
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
@@ -2484,7 +2484,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 15
+        assert len(tools) == 16
         await svc.close()
 
     asyncio.run(_run())
@@ -2606,6 +2606,347 @@ def test_sota_hipporag2_bipartite_ppr_hybrid_drift_mmr_and_token_er() -> None:
         )
         cmp_blob = " ".join(c.text for c in resp_cmp.chunk_contexts)
         assert "payments-svc-01" in cmp_blob and "trading-svc-02" in cmp_blob
+        await svc.close()
+
+    asyncio.run(_run())
+
+
+def test_databricks_snowflake_dbt_auto_ontology_and_cross_plane_bridge() -> None:
+    """
+    End-to-end verification of the unified Structured Data Platform Auto-Ontology Connector:
+      1. Databricks Unity Catalog payload (`from_databricks_unity_catalog_payload`) via `POST /v1/catalog/ingest`.
+      2. Snowflake `INFORMATION_SCHEMA` payload (`from_snowflake_information_schema`) via MCP `ingest_data_platform_catalog`.
+      3. dbt `manifest.json` lineage DAG (`from_dbt_manifest`) via `POST /v1/catalog/dbt-manifest`.
+      4. RBAC & tenant isolation: `reader` gets 403 and cross-tenant `writer` gets 403 on `/v1/catalog/ingest`.
+      5. Cross-Plane Bridge: connects unstructured SRE KB (`payments-svc-01`) <-> Databricks table
+         (`prod.payments.ledger_txns`) <-> dbt/Snowflake Gold metric table (`gold.finance.daily_revenue`)
+         <-> unstructured Compliance KB (`PCI-DSS-4.0`), preserving N-ary FK join qualifiers (`from_column`, `to_column`).
+      6. ABAC security trimming on a restricted Snowflake table (`finance_secret`) prevents leakage to `public` callers.
+      7. W3C OWL 2 / SHACL Turtle export (`GET /v1/ontology/export.ttl`) includes `DataTable`, `DataColumn`,
+         `MetricDefinition`, `JOINS_WITH`, and `DERIVED_FROM`.
+    """
+    import asyncio
+    from enterprise_kg_fabric import (
+        CatalogIngestionRequest,
+        DataPlatformCatalogIngestor,
+        GraphRAGQueryRequest,
+        RawDocumentInput,
+        resolve_domain_pack,
+    )
+
+    assert any(r[1] == "DataTable" for r in resolve_domain_pack("data_catalog").class_discovery_rules)
+    assert any(r[1] == "DataTable" for r in resolve_domain_pack("unified").class_discovery_rules)
+    assert any(r[1] == "Microservice" for r in resolve_domain_pack("unified").class_discovery_rules)
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+            domain_pack="unified",
+        )
+        jwt_secret = "catalog-auto-ontology-jwt-secret-key-at-least-32-bytes"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        exp = int(time.time()) + 3600
+        writer_jwt = create_hs256_jwt(
+            {
+                "sub": "data_eng",
+                "tenant_id": "t_unified",
+                "acl_groups": ["public", "finance_secret"],
+                "roles": ["reader", "writer"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        public_reader_jwt = create_hs256_jwt(
+            {
+                "sub": "analyst_pub",
+                "tenant_id": "t_unified",
+                "acl_groups": ["public"],
+                "roles": ["reader"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        other_tenant_writer_jwt = create_hs256_jwt(
+            {
+                "sub": "other_eng",
+                "tenant_id": "t_other",
+                "acl_groups": ["public"],
+                "roles": ["reader", "writer"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        hdr_w = {"Authorization": f"Bearer {writer_jwt}"}
+        hdr_r = {"Authorization": f"Bearer {public_reader_jwt}"}
+        hdr_other = {"Authorization": f"Bearer {other_tenant_writer_jwt}"}
+
+        # 1. Ingest unstructured SRE + Compliance docs into separate pgvector KBs
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/documents/ingest",
+            headers=hdr_w,
+            json_body={
+                "documents": [
+                    RawDocumentInput(
+                        doc_id="doc_sre_pay",
+                        kb_id="kb_sre_unstructured",
+                        tenant_id="t_unified",
+                        domain_tag="sre",
+                        title="Payments SRE Runbook",
+                        acl_groups=["public"],
+                        content=(
+                            "Microservice payments-svc-01 depends on aurora-pay-01 and streams settlement "
+                            "records into Databricks prod.payments.ledger_txns."
+                        ),
+                    ).model_dump(),
+                    RawDocumentInput(
+                        doc_id="doc_comp_pci",
+                        kb_id="kb_compliance_unstructured",
+                        tenant_id="t_unified",
+                        domain_tag="compliance",
+                        title="PCI Compliance Policy",
+                        acl_groups=["public"],
+                        content=(
+                            "Compliance standard PCI-DSS-4.0 requires strict tokenization on cardholder "
+                            "ledgers and mandates quarterly audit controls."
+                        ),
+                    ).model_dump(),
+                ]
+            },
+        )
+        assert code == 200
+
+        # 2. Build Databricks Unity Catalog payload and test RBAC + cross-tenant guards
+        dbx_tables = DataPlatformCatalogIngestor.from_databricks_unity_catalog_payload(
+            tables_payload=[
+                {
+                    "catalog_name": "prod",
+                    "schema_name": "payments",
+                    "name": "ledger_txns",
+                    "table_type": "MANAGED",
+                    "comment": "Core settlement ledger written by payments-svc-01",
+                    "owner": "payments-data-team",
+                    "columns": [
+                        {"name": "txn_id", "type_text": "BIGINT", "nullable": False, "comment": "Primary txn key"},
+                        {"name": "customer_id", "type_text": "STRING", "nullable": False, "comment": "FK to customers"},
+                        {"name": "amount_usd", "type_text": "DECIMAL(18,2)", "nullable": False},
+                    ],
+                    "table_constraints": [
+                        {
+                            "primary_key_constraint": {"child_columns": ["txn_id"]},
+                        },
+                        {
+                            "foreign_key_constraint": {
+                                "name": "fk_ledger_customer",
+                                "child_columns": ["customer_id"],
+                                "parent_table": "prod.payments.customers",
+                                "parent_columns": ["customer_id"],
+                            }
+                        },
+                    ],
+                    "properties": {
+                        "source_services": "payments-svc-01",
+                        "compliance_tags": "PCI-DSS-4.0",
+                        "metrics": "GrossPaymentVolume",
+                        "business_terms": "SettledPayment",
+                    },
+                }
+            ],
+            lineage_payload=[
+                {
+                    "source_table_full_name": "raw.payments.events_cdc",
+                    "target_table_full_name": "prod.payments.ledger_txns",
+                }
+            ],
+        )
+        dbx_req = CatalogIngestionRequest(
+            tenant_id="t_unified",
+            kb_id="kb_databricks_uc",
+            platform="databricks",
+            tables=dbx_tables,
+            auto_build_graph=True,
+        )
+
+        # Reader blocked (403)
+        code_r, _ = await _asgi_request(
+            app, "POST", "/v1/catalog/ingest", headers=hdr_r, json_body=dbx_req.model_dump()
+        )
+        assert code_r == 403
+
+        # Cross-tenant writer blocked (403)
+        code_other, _ = await _asgi_request(
+            app, "POST", "/v1/catalog/ingest", headers=hdr_other, json_body=dbx_req.model_dump()
+        )
+        assert code_other == 403
+
+        # Authorized writer succeeds (200)
+        code_dbx, dbx_rep = await _asgi_request(
+            app, "POST", "/v1/catalog/ingest", headers=hdr_w, json_body=dbx_req.model_dump()
+        )
+        assert code_dbx == 200
+        assert dbx_rep["tables_ingested"] == 1
+        assert dbx_rep["columns_indexed"] == 3
+        assert dbx_rep["foreign_keys_linked"] == 1
+        assert dbx_rep["lineage_edges_linked"] == 1
+        assert dbx_rep["cross_plane_bridges_linked"] == 2
+        assert dbx_rep["tbox_classes_added"] >= 6
+        assert dbx_rep["tbox_relations_added"] >= 6
+
+        # 3. Ingest Snowflake INFORMATION_SCHEMA payload via MCP `ingest_data_platform_catalog`
+        #    (includes an ABAC-restricted `finance_secret` table!)
+        sf_tables = DataPlatformCatalogIngestor.from_snowflake_information_schema(
+            tables_rows=[
+                {
+                    "TABLE_CATALOG": "SNOW_PROD",
+                    "TABLE_SCHEMA": "FINANCE",
+                    "TABLE_NAME": "EXEC_COMP_LEDGER",
+                    "TABLE_TYPE": "BASE TABLE",
+                    "COMMENT": "Confidential board executive compensation table with bonus_pool_secret_991.",
+                    "TABLE_OWNER": "finops-admin",
+                }
+            ],
+            columns_rows=[
+                {
+                    "TABLE_CATALOG": "SNOW_PROD",
+                    "TABLE_SCHEMA": "FINANCE",
+                    "TABLE_NAME": "EXEC_COMP_LEDGER",
+                    "COLUMN_NAME": "EXEC_ID",
+                    "DATA_TYPE": "VARCHAR",
+                    "IS_NULLABLE": "NO",
+                }
+            ],
+            default_acl_groups=["finance_secret"],
+        )
+        sf_req = CatalogIngestionRequest(
+            tenant_id="t_unified",
+            kb_id="kb_snowflake_wh",
+            platform="snowflake",
+            tables=sf_tables,
+            default_acl_groups=["finance_secret"],
+            auto_build_graph=True,
+        )
+        code_mcp, mcp_rep = await _asgi_request(
+            app,
+            "POST",
+            "/v1/mcp/call",
+            headers=hdr_w,
+            json_body={
+                "tool_name": "ingest_data_platform_catalog",
+                "arguments": sf_req.model_dump(),
+            },
+        )
+        assert code_mcp == 200
+        assert mcp_rep["result"]["tables_ingested"] == 1
+        assert mcp_rep["result"]["platform"] == "snowflake"
+
+        # 4. Ingest dbt manifest.json via `POST /v1/catalog/dbt-manifest`
+        dbt_manifest = {
+            "nodes": {
+                "model.finance.daily_revenue": {
+                    "resource_type": "model",
+                    "database": "gold",
+                    "schema": "finance",
+                    "alias": "daily_revenue",
+                    "description": "Certified daily revenue rollup derived from prod.payments.ledger_txns.",
+                    "depends_on": {"nodes": ["source.payments.ledger_txns"]},
+                    "columns": {
+                        "rev_date": {"data_type": "DATE", "description": "Settlement date"},
+                        "net_revenue_usd": {"data_type": "DECIMAL(18,2)", "description": "Net USD revenue"},
+                    },
+                    "meta": {
+                        "owner": "analytics-eng",
+                        "metrics": ["DailyNetRevenue"],
+                        "compliance_tags": ["PCI-DSS-4.0"],
+                    },
+                }
+            },
+            "sources": {
+                "source.payments.ledger_txns": {
+                    "database": "prod",
+                    "schema": "payments",
+                    "identifier": "ledger_txns",
+                }
+            },
+        }
+        code_dbt, dbt_rep = await _asgi_request(
+            app,
+            "POST",
+            "/v1/catalog/dbt-manifest",
+            headers=hdr_w,
+            json_body={
+                "tenant_id": "t_unified",
+                "kb_id": "kb_dbt_models",
+                "manifest": dbt_manifest,
+                "default_acl_groups": ["public"],
+                "auto_build_graph": True,
+            },
+        )
+        assert code_dbt == 200
+        assert dbt_rep["tables_ingested"] == 2
+        assert dbt_rep["lineage_edges_linked"] >= 1
+
+        # 5. Verify N-ary FK join qualifiers & cross-plane edges exist in the Knowledge Graph
+        all_edges = await svc.graph_store.get_all_edges("t_unified", active_only=True)
+        fk_edges = [e for e in all_edges if e.predicate == "JOINS_WITH"]
+        assert len(fk_edges) >= 1
+        assert fk_edges[0].qualifiers.get("from_column") == "customer_id"
+        assert fk_edges[0].qualifiers.get("to_column") == "customer_id"
+        assert any(e.predicate == "SOURCED_FROM_SERVICE" for e in all_edges)
+        assert any(e.predicate == "DERIVED_FROM" for e in all_edges)
+
+        # 6. Cross-Plane GraphRAG Query bridges SRE + Databricks + dbt + Compliance!
+        rag = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_unified",
+                query="Which tables, metrics, and compliance standards connect to payments-svc-01 and ledger_txns?",
+                caller_acl_groups=["public"],
+                max_graph_hops=3,
+                use_adaptive_routing=True,
+            )
+        )
+        facts_blob = " ".join(
+            f"{f.source_name} {f.predicate} {f.target_name}" for f in rag.graph_facts
+        )
+        assert "prod.payments.ledger_txns" in facts_blob
+        assert "PCI-DSS-4.0" in facts_blob or "payments-svc-01" in facts_blob
+
+        # 7. ABAC zero-leakage: public reader MUST NOT see `EXEC_COMP_LEDGER` / `bonus_pool_secret_991`
+        code_pub_q, pub_q = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            headers=hdr_r,
+            json_body={
+                "tenant_id": "t_unified",
+                "query": "What is in SNOW_PROD.FINANCE.EXEC_COMP_LEDGER bonus_pool_secret_991?",
+            },
+        )
+        assert code_pub_q == 200
+        pub_evidence = (
+            str(pub_q.get("synthesized_answer", ""))
+            + str(pub_q.get("chunk_contexts", []))
+            + str(pub_q.get("graph_facts", []))
+        )
+        assert "bonus_pool_secret_991" not in pub_evidence
+        assert "EXEC_COMP_LEDGER" not in pub_evidence
+
+        # 8. W3C OWL 2 / SHACL Turtle export includes Data Catalog TBox classes & predicates
+        code_ttl, ttl_text = await _asgi_request(
+            app,
+            "GET",
+            "/v1/ontology/export.ttl",
+            params={"tenant_id": "t_unified"},
+            headers=hdr_r,
+        )
+        assert code_ttl == 200
+        for sym in ("DataTable", "DataColumn", "MetricDefinition", "JOINS_WITH", "DERIVED_FROM"):
+            assert sym in ttl_text
+
         await svc.close()
 
     asyncio.run(_run())
