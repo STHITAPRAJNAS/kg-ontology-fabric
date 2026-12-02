@@ -102,6 +102,15 @@ class PropertyGraphStorePort(ABC):
         """Returns the total entity count for a tenant (used to gate inline vs external Leiden)."""
         return len(await self.get_all_entities(tenant_id))
 
+    async def replace_chunk_clusters(
+        self, tenant_id: str, kb_id: str, clusters: Sequence[Any]
+    ) -> int:
+        """Replaces every chunk cluster of `kb_id` (an empty list removes them)."""
+        raise NotImplementedError("Chunk clusters are not supported on this graph backend yet.")
+
+    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
+        return []
+
     async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
         """Drops copied text snippets from edges sourced by `kb_id` (reference-mode KBs keep only chunk ids)."""
         return 0
@@ -275,6 +284,16 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         self._tboxes: dict[str, EnterpriseCompiledTBox] = {}
         self._entities: dict[str, dict[str, KGEntityNode]] = {}
         self._edges: dict[str, dict[str, KGRelationEdge]] = {}
+        self._chunk_clusters: dict[tuple[str, str], list[Any]] = {}
+
+    async def replace_chunk_clusters(
+        self, tenant_id: str, kb_id: str, clusters: Sequence[Any]
+    ) -> int:
+        self._chunk_clusters[(tenant_id, kb_id)] = list(clusters)
+        return len(clusters)
+
+    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
+        return [c for (tid, _), cs in self._chunk_clusters.items() if tid == tenant_id for c in cs]
 
     async def persist_ontology_tbox(self, tbox: EnterpriseCompiledTBox) -> None:
         self._tboxes[tbox.tenant_id] = tbox
@@ -1440,6 +1459,74 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
             r = await res.single()
             return int(r["cnt"]) if r else 0
+
+    async def replace_chunk_clusters(
+        self, tenant_id: str, kb_id: str, clusters: Sequence[Any]
+    ) -> int:
+        """
+        (:ChunkCluster) nodes hold a centroid, the id of the most central chunk and the ids of the
+        member chunks: references only. [:NEAR] links similar clusters, [:MENTIONS] links a cluster
+        to entities extracted from its chunks.
+        """
+        driver = self._get_driver()
+        rows = [c.model_dump() for c in clusters]
+        async with driver.session() as session:
+            await session.run(
+                "CREATE INDEX idx_chunk_cluster IF NOT EXISTS FOR (c:ChunkCluster) ON (c.tenant_id, c.cluster_id)"
+            )
+            await session.run(
+                "MATCH (c:ChunkCluster {tenant_id: $tenant_id, kb_id: $kb_id}) DETACH DELETE c",
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+            )
+            for i in range(0, len(rows), 200):
+                await session.run(
+                    """
+                    UNWIND $rows AS r
+                    CREATE (c:ChunkCluster)
+                    SET c = r
+                    """,
+                    rows=rows[i : i + 200],
+                )
+            for i in range(0, len(rows), 200):
+                batch = [
+                    {"id": r["cluster_id"], "near": r["neighbor_cluster_ids"], "ents": r["top_entity_ids"]}
+                    for r in rows[i : i + 200]
+                ]
+                await session.run(
+                    """
+                    UNWIND $rows AS r
+                    MATCH (a:ChunkCluster {tenant_id: $tenant_id, cluster_id: r.id})
+                    UNWIND r.near AS nid
+                    MATCH (b:ChunkCluster {tenant_id: $tenant_id, cluster_id: nid})
+                    MERGE (a)-[:NEAR]->(b)
+                    """,
+                    rows=batch,
+                    tenant_id=tenant_id,
+                )
+                await session.run(
+                    """
+                    UNWIND $rows AS r
+                    MATCH (a:ChunkCluster {tenant_id: $tenant_id, cluster_id: r.id})
+                    UNWIND r.ents AS eid
+                    MATCH (e:Entity {tenant_id: $tenant_id, entity_id: eid})
+                    MERGE (a)-[:MENTIONS]->(e)
+                    """,
+                    rows=batch,
+                    tenant_id=tenant_id,
+                )
+        return len(rows)
+
+    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
+        from ..chunk_clusters import ChunkClusterRecord
+
+        driver = self._get_driver()
+        async with driver.session() as session:
+            res = await session.run(
+                "MATCH (c:ChunkCluster {tenant_id: $tenant_id}) RETURN properties(c) AS p",
+                tenant_id=tenant_id,
+            )
+            return [ChunkClusterRecord.model_validate(dict(r["p"])) async for r in res]
 
     async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
         driver = self._get_driver()

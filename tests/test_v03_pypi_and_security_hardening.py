@@ -3933,3 +3933,67 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     assert StructuredLLMExtractorAdapter(provider="auto", use_live_llm=True).active_backend == (
         "deterministic_llamaindex_extractor"
     )
+
+
+async def test_chunk_cluster_layer_stores_references_and_respects_acls() -> None:
+    """Clusters of similar chunks are stored as references, never mix ACLs, and are searchable."""
+    pytest.importorskip("numpy")
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+    import contextlib
+
+    from enterprise_kg_fabric.auth import AuthPrincipal, reset_current_principal, set_current_principal
+
+    @contextlib.contextmanager
+    def principal_context(principal: AuthPrincipal):
+        token = set_current_principal(principal)
+        try:
+            yield
+        finally:
+            reset_current_principal(token)
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    topics = {
+        "pay": "payment router settlement ledger reconciliation card network chargeback",
+        "k8s": "kubernetes pod autoscaling node pool ingress controller helm chart",
+    }
+    docs = [
+        RawDocumentInput(
+            doc_id=f"{t}{i}", kb_id="kb1", tenant_id="t_cl", domain_tag="sre", title=f"{t}{i}",
+            content=f"{words} note {i}.", acl_groups=["public"],
+        )
+        for t, words in topics.items()
+        for i in range(12)
+    ] + [
+        RawDocumentInput(
+            doc_id=f"sec{i}", kb_id="kb1", tenant_id="t_cl", domain_tag="sre", title=f"sec{i}",
+            content=f"payment router settlement ledger merger secret plan {i}.", acl_groups=["finance"],
+        )
+        for i in range(6)
+    ]
+    chunks = await svc.ingest_raw_documents(docs)
+    report = await svc.rebuild_chunk_clusters("t_cl", target_cluster_size=6)
+    assert report.chunks_clustered == len(chunks) and report.clusters_built >= 3
+    assert report.llm_summary_calls == 0, "no LLM is needed to build the layer"
+
+    clusters = await svc.graph_store.list_chunk_clusters("t_cl")
+    all_ids = {c.chunk_id for c in chunks}
+    acl_of = {c.chunk_id: tuple(sorted(c.acl_groups)) for c in chunks}
+    assert sum(c.size for c in clusters) == len(chunks)
+    for c in clusters:
+        assert set(c.member_chunk_ids) <= all_ids and c.medoid_chunk_id == c.member_chunk_ids[0]
+        assert {acl_of[m] for m in c.member_chunk_ids} == {tuple(sorted(c.acl_groups))}, "ACLs mixed"
+        assert c.label and c.centroid
+
+    reader = AuthPrincipal(subject="u", tenant_id="t_cl", roles=["reader"], acl_groups=["public"])
+    with principal_context(reader):
+        hits = await svc.search_chunk_clusters("t_cl", "kubernetes autoscaling", top_k=3, include_chunks=2)
+        assert any(w in hits[0]["label"] for w in ("kubernetes", "helm", "ingress", "autoscaling"))
+        assert "centroid" not in hits[0]
+        assert hits[0]["chunks"] and "kubernetes" in hits[0]["chunks"][0]["text"]
+        seen = await svc.search_chunk_clusters("t_cl", "merger secret plan", top_k=20, include_chunks=5)
+        assert all(h["acl_groups"] == ["public"] for h in seen)
+        assert "merger" not in str(seen), "restricted cluster leaked to a public-only reader"
+    finance = AuthPrincipal(subject="f", tenant_id="t_cl", roles=["reader"], acl_groups=["public", "finance"])
+    with principal_context(finance):
+        seen = await svc.search_chunk_clusters("t_cl", "merger secret plan", top_k=20)
+        assert any(h["acl_groups"] == ["finance"] for h in seen)

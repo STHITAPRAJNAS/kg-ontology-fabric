@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import random
 import re
+import time
 import uuid
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,6 +27,16 @@ from .adapters.pgvector_store import (
 )
 from .adaptive_router import PluggableCrossEncoderReranker
 from .auth import AuthEnforcer, get_current_principal
+from .chunk_clusters import (
+    ChunkClusterBuildReport,
+    ChunkClusterRecord,
+    assign_to_centroids,
+    choose_k,
+    nearest_neighbors,
+    normalize_rows,
+    top_terms,
+    train_centroids,
+)
 from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
@@ -154,6 +167,7 @@ class EnterpriseKGOntologyService:
         # and a crash or restart loses at most one batch (0 = one unbounded pass, the old behaviour).
         self.build_batch_chunks = max(0, int(os.getenv("KG_FABRIC_BUILD_BATCH_CHUNKS", "2000")))
         self.induction_sample_pool_per_kb = 2000
+        self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any]]] = {}
         self.job_heartbeat_interval_sec = max(0.2, float(job_heartbeat_interval_sec))
         self.job_stale_timeout_sec = max(2.0, float(job_stale_timeout_sec))
         self._job_submit_lock = asyncio.Lock()
@@ -2318,6 +2332,198 @@ class EnterpriseKGOntologyService:
     # -------------------------------------------------------------------------
     # Granular Agentic Search Primitives + HippoRAG PPR + Leiden Global Search
     # -------------------------------------------------------------------------
+
+    async def rebuild_chunk_clusters(
+        self,
+        tenant_id: str = "enterprise_default",
+        kb_ids: list[str] | None = None,
+        target_cluster_size: int = 50,
+        summarize_with_llm: bool = False,
+        sample_size: int = 100_000,
+    ) -> ChunkClusterBuildReport:
+        """
+        Groups similar chunks of each KB using the vectors the KB already holds, and stores each
+        cluster in the graph as references: centroid, most central chunk id, member chunk ids,
+        label, summary. No chunk text or chunk vectors are copied. CPU only; no LLM unless
+        `summarize_with_llm` (then one call per cluster, never one per chunk).
+
+        Two streaming passes per KB keep memory bounded: a reservoir sample to train centroids,
+        then nearest-centroid assignment. Chunks with different ACLs never share a cluster.
+        """
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+        t_all = time.perf_counter()
+        report = ChunkClusterBuildReport(tenant_id=safe_tenant)
+        kbs = [
+            kb
+            for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+            if not kb_ids or kb.kb_id in kb_ids
+        ]
+        built: dict[str, list[ChunkClusterRecord]] = {}
+        chunk_to_cluster: dict[str, str] = {}
+        for kb in kbs:
+            t0 = time.perf_counter()
+            rng = random.Random(7)
+            sample: list[list[float]] = []
+            seen = 0
+            async for _ids, vecs, _acls in self.vector_store.iter_kb_vectors(kb):
+                for vec in vecs:
+                    seen += 1
+                    if len(sample) < sample_size:
+                        sample.append(vec)
+                    elif (j := rng.randrange(seen)) < sample_size:
+                        sample[j] = vec
+            if not seen:
+                continue
+            centroids = train_centroids(normalize_rows(sample), choose_k(seen, target_cluster_size))
+            del sample
+            report.seconds_training += time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            members: dict[tuple[str, int], list[tuple[float, str]]] = {}
+            async for ids, vecs, acls in self.vector_store.iter_kb_vectors(kb):
+                idx, sim = assign_to_centroids(normalize_rows(vecs), centroids)
+                for cid, i, s, acl in zip(ids, idx.tolist(), sim.tolist(), acls):
+                    sig = ",".join(sorted({str(g).lower() for g in acl})) or "public"
+                    members.setdefault((sig, i), []).append((s, cid))
+            near = nearest_neighbors(centroids)
+
+            def _cid(sig: str, i: int, kb_id: str = kb.kb_id) -> str:
+                return f"cl::{kb_id}::{i}::{hashlib.sha1(sig.encode()).hexdigest()[:6]}"
+
+            records: list[ChunkClusterRecord] = []
+            for (sig, i), rows in members.items():
+                rows.sort(reverse=True)
+                rec = ChunkClusterRecord(
+                    cluster_id=_cid(sig, i),
+                    tenant_id=safe_tenant,
+                    kb_id=kb.kb_id,
+                    embedding_model_id=kb.embedding_model_id,
+                    embedding_dim=int(centroids.shape[1]),
+                    size=len(rows),
+                    medoid_chunk_id=rows[0][1],
+                    member_chunk_ids=[cid for _, cid in rows],
+                    centroid=[round(float(x), 5) for x in centroids[i]],
+                    acl_groups=sig.split(","),
+                    neighbor_cluster_ids=[_cid(sig, j) for j in near[i] if (sig, j) in members],
+                )
+                records.append(rec)
+                for _, cid in rows:
+                    chunk_to_cluster[cid] = rec.cluster_id
+            report.seconds_assigning += time.perf_counter() - t0
+            built[kb.kb_id] = records
+            report.per_kb[kb.kb_id] = {"chunks": seen, "clusters": len(records)}
+            report.chunks_clustered += seen
+            report.clusters_built += len(records)
+
+        # Labels (and optional summaries) from the few most central chunks of each cluster.
+        t0 = time.perf_counter()
+        llm_gen = getattr(self.kg_extractor, "generate_text_sync", None)
+        use_llm = bool(summarize_with_llm and llm_gen and getattr(self.kg_extractor, "use_live_llm", False))
+        sem = asyncio.Semaphore(self.llm_concurrency)
+
+        async def _summarize(rec: ChunkClusterRecord, texts: list[str]) -> None:
+            rec.label = ", ".join(top_terms(texts, 5))
+            rec.summary = f"{rec.size} similar passages about: {rec.label}"
+            if use_llm and texts:
+                async with sem:
+                    out = await asyncio.to_thread(
+                        llm_gen,
+                        "In at most two sentences, say what these passages have in common. "
+                        "Describe the topic; do not quote the passages.\n"
+                        + "\n".join(f"- {t[:400]}" for t in texts),
+                        "You label clusters of related enterprise knowledge-base passages.",
+                    )
+                report.llm_summary_calls += 1
+                if out:
+                    rec.summary = out.strip()[:600]
+
+        all_records = [r for recs in built.values() for r in recs]
+        for start in range(0, len(all_records), 50):
+            batch = all_records[start : start + 50]
+            wanted = [cid for r in batch for cid in r.member_chunk_ids[:6]]
+            texts_by_id = {
+                c.chunk_id: c.text
+                for c in await self.vector_store.fetch_chunks_by_ids(safe_tenant, wanted)
+            }
+            await asyncio.gather(
+                *[
+                    _summarize(r, [texts_by_id[c] for c in r.member_chunk_ids[:6] if texts_by_id.get(c)])
+                    for r in batch
+                ]
+            )
+        report.seconds_labeling = time.perf_counter() - t0
+
+        # Tie clusters to the typed graph where one exists.
+        if chunk_to_cluster and await self.graph_store.count_entities(safe_tenant):
+            counts: dict[str, Counter[str]] = {}
+            for ent in (await self.graph_store.get_all_entities(safe_tenant)).values():
+                for cid in ent.source_chunk_ids:
+                    if (cl := chunk_to_cluster.get(cid)) is not None:
+                        counts.setdefault(cl, Counter())[ent.entity_id] += 1
+            for rec in all_records:
+                rec.top_entity_ids = [e for e, _ in counts.get(rec.cluster_id, Counter()).most_common(10)]
+
+        for kb_id, records in built.items():
+            await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, records)
+        self._cluster_cache.pop(safe_tenant, None)
+        report.kbs_clustered = len(built)
+        report.seconds_total = round(time.perf_counter() - t_all, 2)
+        return report
+
+    async def _load_chunk_clusters(self, tenant_id: str) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:
+        cached = self._cluster_cache.get(tenant_id)
+        if cached and (time.monotonic() - cached[0]) < 300:
+            return cached[1], cached[2]
+        clusters = await self.graph_store.list_chunk_clusters(tenant_id)
+        groups: dict[Any, Any] = {}
+        by_space: dict[tuple[str, int], list[int]] = {}
+        for i, c in enumerate(clusters):
+            by_space.setdefault((c.embedding_model_id, c.embedding_dim), []).append(i)
+        for space, idxs in by_space.items():
+            groups[space] = (idxs, normalize_rows([clusters[i].centroid for i in idxs]))
+        self._cluster_cache[tenant_id] = (time.monotonic(), clusters, groups)
+        return clusters, groups
+
+    async def search_chunk_clusters(
+        self,
+        tenant_id: str,
+        query: str,
+        top_k: int = 5,
+        kb_filter: list[str] | None = None,
+        caller_acl_groups: list[str] | None = None,
+        include_chunks: int = 0,
+    ) -> list[dict[str, Any]]:
+        """
+        Finds the clusters whose centroid is closest to the query and returns their label, summary
+        and chunk references; `include_chunks` also returns the text of that many of each cluster's
+        most central chunks (read from the source KB, under the caller's ACLs).
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, caller_acl_groups)
+        clusters, groups = await self._load_chunk_clusters(safe_tenant)
+        scored: list[tuple[float, int]] = []
+        for (model_id, dim), (idxs, matrix) in groups.items():
+            q = normalize_rows([self.model_router.embed_query_for_model(query, model_id, dim)])[0]
+            scored.extend(zip((matrix @ q).tolist(), idxs))
+        scored.sort(reverse=True)
+        out: list[dict[str, Any]] = []
+        for score, i in scored:
+            c = clusters[i]
+            if (kb_filter and c.kb_id not in kb_filter) or not _is_acl_allowed(c.acl_groups, safe_acls):
+                continue
+            item = c.model_dump(exclude={"centroid", "member_chunk_ids"})
+            item["score"] = round(float(score), 4)
+            item["member_chunk_ids"] = c.member_chunk_ids[:20]
+            if include_chunks > 0:
+                item["chunks"] = [
+                    {"chunk_id": ch.chunk_id, "kb_id": ch.kb_id, "doc_id": ch.doc_id, "text": ch.text}
+                    for ch in await self.vector_store.fetch_chunks_by_ids(
+                        safe_tenant, c.member_chunk_ids[:include_chunks], caller_acl_groups=safe_acls
+                    )
+                ]
+            out.append(item)
+            if len(out) >= top_k:
+                break
+        return out
 
     async def search_vector_chunks(
         self, request: ChunkSearchRequest

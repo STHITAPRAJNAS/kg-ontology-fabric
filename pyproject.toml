@@ -69,6 +69,7 @@ llm = [
     "anthropic>=1.0.0",
 ]
 graph-analytics = [
+    "numpy>=1.26",
     "networkx>=3.3",
     "leidenalg>=0.10.2",
     "python-igraph>=0.11.5",
@@ -117,6 +118,7 @@ all = [
     "sqlglot>=25.0.0",
 ]
 dev = [
+    "numpy>=1.26",
     "pytest>=8.2.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=5.0.0",
