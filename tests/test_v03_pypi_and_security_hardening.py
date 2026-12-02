@@ -3817,3 +3817,51 @@ async def test_expert_seeds_and_decisions_survive_reinduction() -> None:
         await svc.seed_ontology(
             "t_sme", relations=[OntologyRelationDef(predicate="X", domain_classes=["NoSuchClass"])]
         )
+
+
+async def test_background_hydration_is_batched_and_resumes_after_a_crash() -> None:
+    """First-time graph hydration runs in batches; a crash loses one batch, and the next job resumes."""
+    import asyncio
+
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+    from enterprise_kg_fabric.models import SyncJobStatus
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    svc.build_batch_chunks = 2
+    docs = [
+        RawDocumentInput(
+            doc_id=f"d{i}", kb_id="kb1", tenant_id="t_batch", domain_tag="sre", title=f"t{i}",
+            content=f"payment-router-{i:02d} depends on ledger-db-{i:02d}.",
+        )
+        for i in range(5)
+    ]
+    total = len(await svc.ingest_raw_documents(docs))
+    assert total == 5
+
+    async def wait(job_id: str):
+        for _ in range(200):
+            job = await svc.get_sync_job_async(job_id)
+            if job.status not in (SyncJobStatus.QUEUED, SyncJobStatus.RUNNING):
+                return job
+            await asyncio.sleep(0.02)
+        raise AssertionError("job did not finish")
+
+    real_build = svc.build_or_update_knowledge_graph
+    calls = {"n": 0}
+
+    async def crash_on_second_batch(*args: Any, **kwargs: Any):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated pod crash")
+        return await real_build(*args, **kwargs)
+
+    svc.build_or_update_knowledge_graph = crash_on_second_batch  # type: ignore[method-assign]
+    crashed = await wait((await svc.submit_async_build_job(tenant_id="t_batch")).job_id)
+    assert crashed.status == SyncJobStatus.FAILED and crashed.chunks_done == 2, "first batch must be kept"
+
+    svc.build_or_update_knowledge_graph = real_build  # type: ignore[method-assign]
+    resumed = await wait((await svc.submit_async_build_job(tenant_id="t_batch")).job_id)
+    assert resumed.status == SyncJobStatus.COMPLETED
+    assert resumed.chunks_done == total - 2, "the resumed job must not redo the finished batch"
+    assert resumed.batches_done == 2
+    assert len(await svc.graph_store.get_all_edges("t_batch", active_only=True)) == 5

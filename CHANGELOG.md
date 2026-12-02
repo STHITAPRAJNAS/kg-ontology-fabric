@@ -3,6 +3,14 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Changed — Scale Fixes from the 1M-Passage Test (2026-12-02)
+- **Background graph hydration is batched and resumable.** `POST /v1/jobs/build` now processes `KG_FABRIC_BUILD_BATCH_CHUNKS` (default 2000) chunks per batch, saving watermarks and progress (`chunks_done`, `batches_done`) after each one, and refreshes communities once at the end. A crash or restart loses at most one batch; the next job resumes.
+- **A build with nothing to do is cheap again.** When induction had found no classes, every build re-ran it. Induction now runs once. No-change build at 100,000 chunks: 96 s -> 0.4 s.
+- **Ontology induction no longer reads every chunk.** Representatives are chosen from a bounded, stable pool of 2,000 chunks per KB, and source text is fetched only for that pool. Induction at 100,000 chunks: 107 s -> 4 s.
+- **Search is faster and closer to the raw vectors.** Only returned results are PII-scrubbed (200 texts were scrubbed to return 10), fewer candidates are fetched per KB, and the default reranker's word-overlap bonus is now a tie-breaker instead of a re-sort. On 1,000,000 MS MARCO passages: 107 ms -> 50 ms median, MRR@10 0.30 -> 0.32 (direct query on the same vectors: 0.35).
+- Cold build at 100,000 chunks: 919 s -> 500 s (200 chunks/s, rule-based extraction).
+- Regression note: on the synthetic 10k harness the vector-only baseline mode dropped from 0.40 to 0.38 recall; the GraphRAG modes are unchanged (0.66 / 0.77).
+
 ### Fixed — Cross-KB Result Merging (found by the 1M-passage scale test, 2026-12-02)
 - Hits from existing KBs that share an embedding model are now ranked together by actual vector distance. Each KB used to be ranked separately, so every KB's best hit got the same score and a 10-KB estate returned roughly one passage per KB. On 1,000,000 real MS MARCO passages across 10 KBs: MRR@10 0.20 -> 0.30, recall@10 0.41 -> 0.66 (a direct query on the same vectors gives MRR@10 0.35).
 
