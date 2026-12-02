@@ -2329,7 +2329,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         ) as lconn:
                             lrows = await lconn.fetch(
                                 f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
-                                f'"{cm.text_column}" AS txt, "{cm.metadata_column}" AS meta '
+                                f'"{cm.text_column}" AS txt, "{cm.metadata_column}" AS meta, '
+                                f'"{cm.embedding_column}" <=> $1::vector AS dist '
                                 f'FROM "{kb.schema_name}"."{kb.table_name}" '
                                 f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
                                 n_vec_str,
@@ -2357,12 +2358,28 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             native_cids,
                         )
                     }
+                # KBs sharing an embedding model have comparable distances: rank their hits together.
+                # Ranking each KB separately would give every KB's best hit the same score, so a
+                # 10-KB estate returned one passage per KB instead of the 10 closest passages.
+                by_model: dict[tuple[str, int], list[tuple[float, str]]] = {}
+                for outcome in leg_outcomes:
+                    if isinstance(outcome, BaseException):
+                        continue
+                    for lr in outcome[1]:
+                        by_model.setdefault(
+                            (outcome[0].embedding_model_id, outcome[0].embedding_dim), []
+                        ).append((float(lr["dist"]), f"{tenant_id}::{outcome[0].kb_id}::{lr['cid']}"))
+                model_rank = {
+                    cid: pos
+                    for hits in by_model.values()
+                    for pos, (_, cid) in enumerate(sorted(hits), start=1)
+                }
                 for outcome in leg_outcomes:
                     if isinstance(outcome, BaseException):
                         continue
                     kb, lrows = outcome
                     chan_name = f"pgvector_native_{kb.embedding_model_id}({kb.embedding_dim}d)"
-                    for rank, lr in enumerate(lrows, start=1):
+                    for lr in lrows:
                         cid = f"{tenant_id}::{kb.kb_id}::{lr['cid']}"
                         # Only rows the fabric has synced are served, under the fabric's own ACLs
                         # (so POST /v1/acls/sync also governs source-table hits).
@@ -2373,7 +2390,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             l_set = {str(g).lower() for g in l_acls}
                             if "public" not in l_set and not caller_acls.intersection(l_set):
                                 continue
-                        boost = 1.0 / (60.0 + rank)
+                        boost = 1.0 / (60.0 + model_rank[cid])
                         if cid in fused_map:
                             fused_map[cid].rrf_score = round(fused_map[cid].rrf_score + boost, 5)
                             if chan_name not in fused_map[cid].retrieval_channels:

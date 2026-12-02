@@ -3,6 +3,9 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Fixed — Cross-KB Result Merging (found by the 1M-passage scale test, 2026-12-02)
+- Hits from existing KBs that share an embedding model are now ranked together by actual vector distance. Each KB used to be ranked separately, so every KB's best hit got the same score and a 10-KB estate returned roughly one passage per KB. On 1,000,000 real MS MARCO passages across 10 KBs: MRR@10 0.20 -> 0.30, recall@10 0.41 -> 0.66 (a direct query on the same vectors gives MRR@10 0.35).
+
 ### Changed — Reference-Only Storage for Existing KBs & Expert Ontology Input (2026-12-02)
 - **Existing pgvector KBs are no longer copied.** The fabric keeps one pointer row per chunk (id, content hash, ACL) plus the graph triplets that reference it. Text and native vectors stay in the source table: text is read by primary key for extraction and results (PII-scrubbed on every read), and search runs on the KB's own vectors. Edges from these KBs carry chunk references, not text snippets. `KG_FABRIC_EXISTING_KB_STORAGE=copy` restores the old behaviour; KBs copied earlier are stripped on their next sync.
 - Source-table hits are now governed by the fabric's own ACLs (so `POST /v1/acls/sync` applies to them) and row-level `acl_groups` in source metadata are honoured at sync. Before, native-vector hits returned unscrubbed text and ignored synced grants.
