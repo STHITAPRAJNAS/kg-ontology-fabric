@@ -244,7 +244,8 @@ class RelationalSchemaOntologyInducer:
             return w[:-3] + "y"
         if w.endswith(("xes", "ches", "shes", "zes")) and len(w) > 4:
             return w[:-2]
-        if w.endswith("ves") and len(w) > 4:
+        # only "-lves" is reliably f-plural (shelves, halves); "archives", "drives" just drop the s
+        if w.endswith("lves") and len(w) > 4:
             return w[:-3] + "f"
         if w.endswith("s") and not w.endswith(("ss", "us", "is")):
             return w[:-1]

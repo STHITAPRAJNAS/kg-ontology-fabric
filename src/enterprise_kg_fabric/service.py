@@ -32,6 +32,7 @@ from .catalog_ingestor import (
     SqlQueryMiningReport,
     SqlQueryMiningRequest,
     WarehouseConnectorConfig,
+    validate_connector_secret_refs,
 )
 from .schema_ontology_inducer import (
     RelationalSchemaOntologyInducer,
@@ -956,7 +957,12 @@ class EnterpriseKGOntologyService:
         config: WarehouseConnectorConfig,
     ) -> WarehouseConnectorConfig:
         safe_tenant, _ = self._enforce_service_principal(config.tenant_id, required_role="writer")
+        # Connectors reference server-side secrets and server-local files, so (like legacy
+        # physical tables) only a platform admin may define them; tenant writers can still sync.
+        if get_current_principal() is not None:
+            self._principal_enforcer.require_platform_admin(get_current_principal())
         scoped = config.model_copy(update={"tenant_id": safe_tenant})
+        validate_connector_secret_refs(scoped)
         if scoped.platform == "sqlite" and scoped.sqlite_path:
             from pathlib import Path as _P
 

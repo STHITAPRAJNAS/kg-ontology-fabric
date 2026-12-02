@@ -1314,7 +1314,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         acls_json = json.dumps(normalized)
         async with self._scoped_conn(tenant_id) as conn:
             clauses = ["tenant_id = $1", "kb_id = $2"]
-            params: list[Any] = [tenant_id, kb_id, normalized, acls_json]
+            params: list[Any] = [tenant_id, kb_id, acls_json]
             if doc_id is not None:
                 params.append(doc_id)
                 clauses.append(f"doc_id = ${len(params)}")
@@ -1325,8 +1325,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             rows = await conn.fetch(
                 f"""
                 UPDATE unified_rag_chunks
-                SET acl_groups = $3::text[],
-                    metadata = jsonb_set(coalesce(metadata, '{{}}'::jsonb), '{{acl_groups}}', $4::jsonb, true)
+                SET acl_groups = $3::jsonb,
+                    metadata = jsonb_set(coalesce(metadata, '{{}}'::jsonb), '{{acl_groups}}', $3::jsonb, true)
                 WHERE {where_sql}
                 RETURNING chunk_id
                 """,

@@ -3441,8 +3441,32 @@ def test_schema_to_domain_ontology_auto_hydration_and_schema_drift_sync(tmp_path
             induce_domain_ontology=True,
             include_staging_tables=False,
         )
-        code_reg, _ = await _asgi_request(
+        # Connectors name server-side secrets/files: a tenant writer must NOT be able to define one
+        code_reg_w, _ = await _asgi_request(
             app, "POST", "/v1/catalog/connectors", headers=hdr_w, json_body=conn_cfg.model_dump()
+        )
+        assert code_reg_w == 403
+        platform_admin_jwt = create_hs256_jwt(
+            {"sub": "platform_ops", "tenant_id": "*", "acl_groups": ["public"], "roles": ["admin"], "exp": exp},
+            jwt_secret,
+        )
+        hdr_pa = {"Authorization": f"Bearer {platform_admin_jwt}"}
+        # ...and even a platform admin cannot point a connector at the service's own secrets
+        code_env, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/catalog/connectors",
+            headers=hdr_pa,
+            json_body={
+                **conn_cfg.model_dump(),
+                "connector_id": "evil_pg",
+                "platform": "postgres",
+                "host_or_dsn_env": "PGVECTOR_DSN",
+            },
+        )
+        assert code_env == 400
+        code_reg, _ = await _asgi_request(
+            app, "POST", "/v1/catalog/connectors", headers=hdr_pa, json_body=conn_cfg.model_dump()
         )
         assert code_reg == 200
 
@@ -3576,3 +3600,53 @@ def test_schema_to_domain_ontology_auto_hydration_and_schema_drift_sync(tmp_path
         await svc.close()
 
     asyncio.run(_run())
+
+
+def test_sql_mining_skips_ctes_and_singularizer_keeps_ves_words() -> None:
+    from enterprise_kg_fabric.catalog_ingestor import (
+        DataPlatformCatalogIngestor,
+        SqlQueryHistoryRecord,
+        SqlQueryMiningRequest,
+        WarehouseConnectorConfig,
+        validate_connector_secret_refs,
+    )
+    from enterprise_kg_fabric.schema_ontology_inducer import RelationalSchemaOntologyInducer
+
+    docs = DataPlatformCatalogIngestor.mine_sql_query_history(
+        SqlQueryMiningRequest(
+            tenant_id="t",
+            queries=[
+                SqlQueryHistoryRecord(
+                    query_text=(
+                        "WITH recent AS (SELECT * FROM p.s.orders WHERE d > 1) "
+                        "SELECT * FROM recent r JOIN p.s.customers c ON r.customer_id = c.customer_id"
+                    )
+                ),
+                # real BIRD query shape: recursive CTE with a column list
+                SqlQueryHistoryRecord(
+                    query_text=(
+                        "WITH RECURSIVE split(item, rest) AS (SELECT '', x.d FROM p.s.expense x "
+                        "UNION ALL SELECT rest, rest FROM split WHERE rest <> '') "
+                        "SELECT s.item FROM split s JOIN p.s.budget b ON s.item = b.budget_id"
+                    )
+                ),
+            ],
+        )
+    )
+    assert ".recent" not in str(docs), "CTE alias must not become a physical table"
+    assert ".split" not in str(docs), "recursive CTE alias must not become a physical table"
+
+    assert RelationalSchemaOntologyInducer._singularize_word("archives") == "archive"
+    assert RelationalSchemaOntologyInducer._singularize_word("shelves") == "shelf"
+
+    validate_connector_secret_refs(
+        WarehouseConnectorConfig(connector_id="ok", host_or_dsn_env="KG_FABRIC_CONN_ERP_DSN")
+    )
+    for bad in ("PGVECTOR_DSN", "KG_FABRIC_JWT_SECRET", "kg_fabric_conn_lower"):
+        try:
+            validate_connector_secret_refs(
+                WarehouseConnectorConfig(connector_id="bad", token_or_password_env=bad)
+            )
+        except ValueError:
+            continue
+        raise AssertionError(f"env var name {bad!r} should be rejected")

@@ -3,6 +3,14 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Fixed — Sixth Security & Correctness Review (2026-12-02)
+- **Warehouse connectors could read the service's own secrets and any server file**: `POST /v1/catalog/connectors` now requires a platform admin (tenant writers can still sync), and connector `*_env` fields must name `KG_FABRIC_CONN_*` env vars (`validate_connector_secret_refs`, enforced at registration and at crawl). Previously a tenant writer could name `PGVECTOR_DSN` and crawl other tenants' physical tables, or point a SQLite connector at any absolute path.
+- **`POST /v1/acls/sync` failed on PostgreSQL** (`acl_groups` is `jsonb`; the update cast to `text[]`). Live grant sync now works on Postgres + Neo4j.
+- Connector crawl failures return `502` with a generic message (no driver/DSN text); a non-SQLite file returns `400`.
+- SQL query-history mining no longer turns CTE names into phantom tables (sqlglot and regex paths); `sqlglot` is now declared (`[sql]` / `[all]` extras).
+- Schema-ontology singularizer no longer maps `archives` to `archif`.
+- `examples/live_docker_10k_volume_and_retrieval_ablation.py`: fixed a loop variable that overwrote the service object.
+
 ### Added — PyPI Release Readiness, `adk-memory-platform` Hardening Parity & Live-Docker RLS Verification
 - **CLI Entrypoint (`kg-fabric`)**: Added `[project.scripts]` CLI (`kg-fabric serve`, `kg-fabric mcp`, `kg-fabric init-db`, `kg-fabric migrate-db --app-role kg_app_user`, `kg-fabric version`) with a strict non-loopback (`0.0.0.0`) unauthenticated bind guard and env-only secrets (no CLI secret flags).
 - **Hardened Authentication, BYOA, Rate Limiting & Service-Layer `contextvars` Enforcement (`auth.py`, `api.py`, `service.py`, `mcp_server.py`)**:

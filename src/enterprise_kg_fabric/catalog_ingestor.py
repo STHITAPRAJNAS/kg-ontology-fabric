@@ -185,6 +185,25 @@ class WarehouseConnectorConfig(BaseModel):
     last_schema_snapshot: dict[str, list[str]] = Field(default_factory=dict)
 
 
+CONNECTOR_ENV_PREFIX = "KG_FABRIC_CONN_"
+_CONNECTOR_ENV_NAME = re.compile(r"^KG_FABRIC_CONN_[A-Z0-9_]{1,100}$")
+
+
+def validate_connector_secret_refs(connector: WarehouseConnectorConfig) -> None:
+    """
+    A connector may only name env vars the operator set aside for connectors
+    (`KG_FABRIC_CONN_*`). Without this, a caller could point a connector at the service's own
+    secrets (`PGVECTOR_DSN`, `KG_FABRIC_JWT_SECRET`, LLM keys) and crawl or leak them.
+    """
+    for field_name in ("host_or_dsn_env", "token_or_password_env", "client_id_env", "client_secret_env"):
+        env_name = getattr(connector, field_name)
+        if env_name and not _CONNECTOR_ENV_NAME.match(env_name):
+            raise ValueError(
+                f"Connector field '{field_name}' must name an env var starting with "
+                f"'{CONNECTOR_ENV_PREFIX}' (got '{env_name}')."
+            )
+
+
 class ConnectorSyncReport(BaseModel):
     connector_id: str
     tenant_id: str
@@ -979,7 +998,11 @@ class DataPlatformCatalogIngestor:
                     dialect = "snowflake" if request.platform == "snowflake" else "databricks"
                     ast = sqlglot.parse_one(sql_text, read=dialect)
                     alias_to_fqn: dict[str, str] = {}
+                    # CTE names are query-local aliases, not physical tables
+                    cte_names = {c.alias.lower() for c in ast.find_all(sql_exp.CTE) if c.alias}
                     for tbl_node in ast.find_all(sql_exp.Table):
+                        if not tbl_node.db and tbl_node.name.lower() in cte_names:
+                            continue
                         raw_t = ".".join(p for p in (tbl_node.catalog, tbl_node.db, tbl_node.name) if p)
                         fqn = cls._qualify_table_name(raw_t, rec.default_catalog, rec.default_schema)
                         if not fqn:
@@ -1012,9 +1035,20 @@ class DataPlatformCatalogIngestor:
 
             if not parsed_by_ast:
                 alias_to_fqn = {}
+                # CTE names are query-local aliases, not physical tables
+                cte_names = {
+                    n.lower()
+                    for n in re.findall(
+                        r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s+(\w+)\s*(?:\([^)]*\))?\s+AS\s*\(",
+                        sql_text,
+                        re.I,
+                    )
+                }
                 for m in _from_join_re.finditer(sql_text):
                     raw_tbl = m.group(1)
                     raw_alias = m.group(2)
+                    if raw_tbl.lower() in cte_names:
+                        continue
                     fqn = cls._qualify_table_name(raw_tbl, rec.default_catalog, rec.default_schema)
                     if not fqn:
                         continue
@@ -1512,10 +1546,13 @@ class DataPlatformCatalogIngestor:
             conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
             try:
                 cur = conn.cursor()
-                cur.execute(
-                    "SELECT name, type FROM sqlite_master "
-                    "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
-                )
+                try:
+                    cur.execute(
+                        "SELECT name, type FROM sqlite_master "
+                        "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    )
+                except sqlite3.DatabaseError as exc:
+                    raise ValueError("sqlite_path is not a readable SQLite database.") from exc
                 tables = cur.fetchall()
                 out: list[CatalogTableSpec] = []
                 for tname, ttype in tables:
@@ -1568,7 +1605,8 @@ class DataPlatformCatalogIngestor:
     @classmethod
     async def crawl_connector(cls, connector: WarehouseConnectorConfig) -> list[CatalogTableSpec]:
         """Dispatches a saved `WarehouseConnectorConfig` to its platform crawler using env-var secrets."""
-        host_or_dsn = os.getenv(connector.host_or_dsn_env, "").strip() if connector.host_or_dsn_env else ""
+        validate_connector_secret_refs(connector)
+        host_or_dsn =os.getenv(connector.host_or_dsn_env, "").strip() if connector.host_or_dsn_env else ""
         secret = os.getenv(connector.token_or_password_env, "").strip() if connector.token_or_password_env else ""
         cid = os.getenv(connector.client_id_env, "").strip() if connector.client_id_env else ""
         csec = os.getenv(connector.client_secret_env, "").strip() if connector.client_secret_env else ""
