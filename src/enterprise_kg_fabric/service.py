@@ -331,7 +331,8 @@ class EnterpriseKGOntologyService:
             "yes",
         }
         llm_provider = os.getenv("KG_FABRIC_LLM_PROVIDER", "gemini").strip().lower()
-        llm_model = os.getenv("KG_FABRIC_LLM_MODEL", "gemini-2.5-flash").strip()
+        # unset -> the adapter picks the provider's own default model
+        llm_model = os.getenv("KG_FABRIC_LLM_MODEL", "").strip() or None
         llm_extractor = StructuredLLMExtractorAdapter(
             provider=llm_provider,
             model_name=llm_model,

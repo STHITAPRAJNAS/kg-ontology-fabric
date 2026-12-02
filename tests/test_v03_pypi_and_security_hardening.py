@@ -3865,3 +3865,71 @@ async def test_background_hydration_is_batched_and_resumes_after_a_crash() -> No
     assert resumed.chunks_done == total - 2, "the resumed job must not redo the finished batch"
     assert resumed.batches_done == 2
     assert len(await svc.graph_store.get_all_edges("t_batch", active_only=True)) == 5
+
+
+def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Anthropic provider path, against a stub client (no network, no key)."""
+    from types import SimpleNamespace
+
+    from enterprise_kg_fabric.llm_extractor import (
+        StructuredLLMExtractorAdapter,
+        _LLMStructuredExtractionPayload,
+        _LLMStructuredTriple,
+    )
+    from enterprise_kg_fabric.models import (
+        EnterpriseCompiledTBox,
+        OntologyClassDef,
+        OntologyRelationDef,
+        UpperOntologyCategory,
+        VectorChunkRecord,
+    )
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("KG_FABRIC_LLM_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    seen: dict[str, Any] = {}
+
+    class _Messages:
+        def parse(self, **kwargs: Any) -> Any:
+            seen.update(kwargs)
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=700, output_tokens=150),
+                parsed_output=_LLMStructuredExtractionPayload(
+                    triples=[
+                        _LLMStructuredTriple(
+                            subject="payment-router-01", subject_class="Service",
+                            predicate="DEPENDS_ON", object="ledger-db-01", object_class="Database",
+                        )
+                    ]
+                ),
+            )
+
+    llm = StructuredLLMExtractorAdapter(provider="anthropic", use_live_llm=True)
+    llm._anthropic = SimpleNamespace(messages=_Messages())
+    assert llm.active_backend == "anthropic:claude-haiku-5-5"
+
+    tbox = EnterpriseCompiledTBox(
+        tenant_id="t",
+        classes={
+            n: OntologyClassDef(class_name=n, upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET)
+            for n in ("Service", "Database")
+        },
+        relations={"DEPENDS_ON": OntologyRelationDef(predicate="DEPENDS_ON")},
+    )
+    res = llm.extract_from_chunk(
+        VectorChunkRecord(chunk_id="c1", kb_id="kb", doc_id="d", text="payment-router-01 depends on ledger-db-01."),
+        tbox,
+    )
+    assert [(t.subject_name, t.predicate, t.object_name) for t in res.triples] == [
+        ("payment-router-01", "DEPENDS_ON", "ledger-db-01")
+    ]
+    assert seen["model"] == "claude-haiku-5-5" and "temperature" not in seen
+    assert "Allowed Classes" in seen["system"] and seen["messages"][0]["content"].startswith("Text:")
+    assert llm.llm_usage == {"calls": 1, "input_tokens": 700, "output_tokens": 150}
+
+    # "auto" must never pick Anthropic just because a key is present in the environment
+    assert StructuredLLMExtractorAdapter(provider="auto", use_live_llm=True).active_backend == (
+        "deterministic_llamaindex_extractor"
+    )

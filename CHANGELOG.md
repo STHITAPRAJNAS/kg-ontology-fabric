@@ -3,6 +3,11 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Added — Anthropic (Claude) LLM Provider (2026-12-02)
+- `KG_FABRIC_LLM_PROVIDER=anthropic` (default model `claude-haiku-5-5`, extra `[llm]`) for LLM ontology induction, triple extraction and answer synthesis, using the official SDK with schema-constrained output. Keys that are not scoped to one workspace also need `ANTHROPIC_WORKSPACE_ID`. `auto` never selects Anthropic from a key that merely happens to be set.
+- Token usage is tracked on the extractor (`llm_usage`).
+- Live result on 1,000 real MS MARCO passages (reference mode): 14 classes, 11 relations, 719 entities and 561 facts where the rule packs found none; 239 s at concurrency 8; $0.22 per 1,000 chunks.
+
 ### Changed — Scale Fixes from the 1M-Passage Test (2026-12-02)
 - **Background graph hydration is batched and resumable.** `POST /v1/jobs/build` now processes `KG_FABRIC_BUILD_BATCH_CHUNKS` (default 2000) chunks per batch, saving watermarks and progress (`chunks_done`, `batches_done`) after each one, and refreshes communities once at the end. A crash or restart loses at most one batch; the next job resumes.
 - **A build with nothing to do is cheap again.** When induction had found no classes, every build re-ran it. Induction now runs once. No-change build at 100,000 chunks: 96 s -> 0.4 s.

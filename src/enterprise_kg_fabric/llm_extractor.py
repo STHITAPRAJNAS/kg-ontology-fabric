@@ -81,15 +81,21 @@ class StructuredLLMExtractorAdapter:
 
     def __init__(
         self,
-        provider: str = "auto",  # "gemini" | "bedrock" | "openai" | "offline" | "auto"
+        provider: str = "auto",  # "gemini" | "openai" | "anthropic" | "bedrock" | "offline" | "auto"
         model_name: str | None = None,
         use_live_llm: bool = False,
         fallback_extractor: LlamaIndexSchemaAndDynamicExtractor | None = None,
     ):
         self.provider = provider
-        self.model_name = model_name or os.environ.get("KG_FABRIC_LLM_MODEL", "gemini-2.5-flash")
+        default_model = "claude-haiku-5-5" if provider == "anthropic" else "gemini-2.5-flash"
+        self.model_name = model_name or os.environ.get("KG_FABRIC_LLM_MODEL", default_model)
         self.api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
         self.openai_key = os.environ.get("OPENAI_API_KEY")
+        # Anthropic is used only when asked for by name, so an ANTHROPIC_API_KEY that happens to be
+        # in the environment never silently changes which model an "auto" deployment calls.
+        self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+        self._anthropic: Any = None
+        self.llm_usage: dict[str, int] = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
         self.use_live_llm = use_live_llm
         self.fallback = fallback_extractor or LlamaIndexSchemaAndDynamicExtractor()
         self.circuit_breaker = AsyncCircuitBreaker(failure_threshold=4, recovery_timeout_sec=30.0)
@@ -102,6 +108,8 @@ class StructuredLLMExtractorAdapter:
             return f"google_genai:{self.model_name}"
         if self.provider in ("openai", "auto") and self.openai_key:
             return f"openai:{self.model_name}"
+        if self.provider == "anthropic" and self.anthropic_key:
+            return f"anthropic:{self.model_name}"
         if self.provider == "bedrock":
             return f"aws_bedrock:{self.model_name}"
         return "deterministic_llamaindex_extractor"
@@ -171,6 +179,45 @@ class StructuredLLMExtractorAdapter:
         raw = resp.choices[0].message.content or "{}"
         return _LLMStructuredExtractionPayload.model_validate_json(raw)
 
+    def _anthropic_client(self) -> Any:
+        if self._anthropic is None:
+            import anthropic
+
+            # A key that is not scoped to one workspace must name the workspace on every request.
+            workspace = os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip()
+            self._anthropic = anthropic.Anthropic(
+                default_headers={"anthropic-workspace-id": workspace} if workspace else None
+            )
+        return self._anthropic
+
+    def _record_anthropic_usage(self, response: Any) -> None:
+        self.llm_usage["calls"] += 1
+        self.llm_usage["input_tokens"] += int(response.usage.input_tokens or 0)
+        self.llm_usage["output_tokens"] += int(response.usage.output_tokens or 0)
+
+    def _call_anthropic_structured(
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
+    ) -> _LLMStructuredExtractionPayload:
+        # The ontology (stable across chunks) goes in the system prompt, the chunk in the user turn.
+        response = self._anthropic_client().messages.parse(
+            model=self.model_name,
+            max_tokens=4096,
+            system=(
+                "Extract factual knowledge graph triples with optional N-ary qualifiers "
+                "(condition, approved_by) strictly using these ontology classes and predicates. "
+                "Return no triples when the text states no such fact.\n"
+                f"Allowed Classes: {sorted(tbox.classes.keys())}\n"
+                f"Allowed Predicates: {sorted(tbox.relations.keys())}"
+            ),
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": f"Text:\n{chunk.text}"}],
+            output_format=_LLMStructuredExtractionPayload,
+        )
+        self._record_anthropic_usage(response)
+        if response.stop_reason in ("refusal", "max_tokens") or response.parsed_output is None:
+            raise RuntimeError(f"Anthropic extraction did not complete (stop_reason={response.stop_reason}).")
+        return response.parsed_output
+
     def _call_bedrock_structured(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
     ) -> _LLMStructuredExtractionPayload:
@@ -210,6 +257,8 @@ class StructuredLLMExtractorAdapter:
                 live_caller = self._call_gemini_structured
             elif self.provider in ("openai", "auto") and self.openai_key:
                 live_caller = self._call_openai_structured
+            elif self.provider == "anthropic" and self.anthropic_key:
+                live_caller = self._call_anthropic_structured
             elif self.provider == "bedrock":
                 live_caller = self._call_bedrock_structured
 
@@ -310,6 +359,19 @@ class StructuredLLMExtractorAdapter:
                 )
                 self.circuit_breaker.record_success()
                 return (resp.choices[0].message.content or "").strip() or None
+            if self.provider == "anthropic" and self.anthropic_key:
+                kwargs: dict[str, Any] = {"system": system_prompt} if system_prompt else {}
+                response = self._anthropic_client().messages.create(
+                    model=self.model_name,
+                    max_tokens=8000,
+                    messages=[{"role": "user", "content": prompt}],
+                    **kwargs,
+                )
+                self._record_anthropic_usage(response)
+                self.circuit_breaker.record_success()
+                if response.stop_reason == "refusal":
+                    return None
+                return "".join(b.text for b in response.content if b.type == "text").strip() or None
             if self.provider == "bedrock":
                 import boto3
 
