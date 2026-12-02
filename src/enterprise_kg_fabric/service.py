@@ -65,8 +65,10 @@ from .models import (
     KGGraphBuildReport,
     KGQualityScorecardReport,
     OntologyAuditEntry,
+    OntologyClassDef,
     OntologyConceptReviewRequest,
     OntologyInductionReport,
+    OntologyRelationDef,
     OntologyStatus,
     PPRSearchRequest,
     PPRSearchResponse,
@@ -162,6 +164,10 @@ class EnterpriseKGOntologyService:
             canonical_dim=canonical_embedding_dim,
             model_router=self.model_router,
         )
+        if hasattr(self.vector_store, "reference_text_scrubber"):
+            self.vector_store.reference_text_scrubber = (
+                lambda text: self.pii_redactor.analyze_and_redact(text).scrubbed_text
+            )
         self.graph_store = graph_store or InMemoryOpenCypherGraphEmulator()
 
         self.node_parser = LlamaIndexHierarchicalNodeParser(
@@ -610,11 +616,15 @@ class EnterpriseKGOntologyService:
         registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
         target_ids = set(kb_ids) if kb_ids else None
         hydrated_total = 0
+        reference_mode = getattr(self.vector_store, "existing_kb_storage", "copy") == "reference"
         for kb in registered_kbs:
             if kb.source_type != KBSourceType.EXISTING_PGVECTOR_KB:
                 continue
             if target_ids is not None and kb.kb_id not in target_ids:
                 continue
+            if reference_mode and await self.vector_store.convert_kb_to_reference(tenant_id, kb.kb_id):
+                # upgrade from copy mode: copied text, vectors and edge snippets are dropped
+                await self.graph_store.clear_kb_evidence_snippets(tenant_id, kb.kb_id)
             try:
                 cursor = (
                     await self.vector_store.get_legacy_sync_cursor(kb.kb_id)
@@ -622,7 +632,10 @@ class EnterpriseKGOntologyService:
                     else None
                 )
                 legacy_chunks = await self.vector_store.reverse_hydrate_from_legacy_pgvector_table(
-                    kb, enforce_allowlist=True, since_updated_at=cursor
+                    kb,
+                    enforce_allowlist=True,
+                    since_updated_at=cursor,
+                    compute_canonical=not reference_mode,
                 )
             except (PermissionError, Exception):
                 continue
@@ -635,7 +648,17 @@ class EnterpriseKGOntologyService:
                 for chk in legacy_chunks
                 if existing_hashes.get(chk.chunk_id) != chk.content_sha256
             ]
-            if delta_legacy:
+            if reference_mode:
+                # Pointer rows only: id, content hash, ACL. Text and vectors stay in the source KB.
+                for chk in delta_legacy:
+                    chk.metadata = {
+                        **chk.metadata,
+                        "storage": "reference",
+                        "acl_groups": chk.metadata.get("acl_groups", list(chk.acl_groups)),
+                    }
+                if delta_legacy:
+                    hydrated_total += await self.vector_store.upsert_kb_chunks(kb.kb_id, delta_legacy)
+            elif delta_legacy:
                 hydrated_total += await self.hydrate_existing_kb_chunks(kb.kb_id, delta_legacy)
             if kb.column_mapping.updated_at_column:
                 max_ts = max(
@@ -1127,7 +1150,10 @@ class EnterpriseKGOntologyService:
                 if kb.kb_id not in target_kb_ids:
                     continue
                 chks = await self.vector_store.fetch_kb_chunks(
-                    kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
+                    kb.kb_id,
+                    only_unindexed_or_changed=False,
+                    tenant_id=safe_tenant,
+                    resolve_reference_text=True,
                 )
                 if chks:
                     chunks_by_kb[kb.kb_id] = chks
@@ -1137,10 +1163,108 @@ class EnterpriseKGOntologyService:
                 tenant_id=safe_tenant,
                 tbox_version=tbox_version,
             )
+            self._carry_over_prior_tbox(tbox, await self.load_or_get_tbox(safe_tenant))
             self._tboxes[safe_tenant] = tbox
             await self.vector_store.save_tbox(tbox)
             await self.graph_store.persist_ontology_tbox(tbox)
             return tbox, report
+
+    @staticmethod
+    def _carry_over_prior_tbox(new: EnterpriseCompiledTBox, prior: EnterpriseCompiledTBox | None) -> None:
+        """
+        Re-induction only ADDS knowledge. Concepts the samples did not reproduce (expert seeds,
+        schema/catalog classes) are kept, and every recorded expert decision is re-applied, so a
+        scheduled induction can never undo an approve / reject / merge / seed.
+        """
+        if prior is None:
+            return
+        for name, cls_def in prior.classes.items():
+            new.classes.setdefault(name, cls_def)
+        for name, rel_def in prior.relations.items():
+            new.relations.setdefault(name, rel_def)
+        for alias, canon in prior.class_alias_to_canonical.items():
+            new.class_alias_to_canonical.setdefault(alias, canon)
+        for alias, canon in prior.relation_alias_to_canonical.items():
+            new.relation_alias_to_canonical.setdefault(alias, canon)
+        new.audit_trail = list(prior.audit_trail)
+        status_for = {"APPROVE": OntologyStatus.APPROVED, "SEED": OntologyStatus.APPROVED, "REJECT": OntologyStatus.DEPRECATED}
+        for entry in prior.audit_trail:  # oldest first: the latest decision wins
+            concepts: dict[str, Any] = new.classes if entry.concept_kind == "CLASS" else new.relations
+            aliases = (
+                new.class_alias_to_canonical if entry.concept_kind == "CLASS" else new.relation_alias_to_canonical
+            )
+            if entry.action in status_for and entry.concept_name in concepts:
+                concepts[entry.concept_name].status = status_for[entry.action]
+            elif entry.action == "MERGE" and entry.target_name in concepts:
+                concepts.pop(entry.concept_name, None)
+                for alias, canon in list(aliases.items()):
+                    if canon == entry.concept_name:
+                        aliases[alias] = entry.target_name
+
+    async def seed_ontology(
+        self,
+        tenant_id: str,
+        classes: Sequence[OntologyClassDef] = (),
+        relations: Sequence[OntologyRelationDef] = (),
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """
+        Expert (SME) ontology input: adds or overrides classes and relations as APPROVED, with
+        their synonyms registered for alignment, an audit entry per concept, and a version bump.
+        Seeds survive later automatic induction (see `_carry_over_prior_tbox`).
+        """
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="admin")
+        if not classes and not relations:
+            raise ValueError("Provide at least one class or relation to seed.")
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_admin"
+        parts = tbox.version.split(".")
+        if len(parts) == 3 and parts[1].isdigit():
+            tbox.version = f"{parts[0]}.{int(parts[1]) + 1}.0"
+
+        def _audit(kind: str, name: str) -> None:
+            tbox.audit_trail.append(
+                OntologyAuditEntry(
+                    entry_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    tenant_id=safe_tenant,
+                    action="SEED",
+                    concept_kind=kind,
+                    concept_name=name,
+                    actor=actor,
+                    reason=reason,
+                    tbox_version=tbox.version,
+                )
+            )
+
+        for cls_def in classes:
+            seeded = cls_def.model_copy(update={"status": OntologyStatus.APPROVED, "confidence": 1.0})
+            tbox.classes[seeded.class_name] = seeded
+            for syn in [seeded.class_name, *seeded.synonyms]:
+                norm = syn.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+                tbox.class_alias_to_canonical[norm] = seeded.class_name
+            _audit("CLASS", seeded.class_name)
+        for rel_def in relations:
+            unknown = [c for c in [*rel_def.domain_classes, *rel_def.range_classes] if c not in tbox.classes]
+            if unknown:
+                raise ValueError(f"Relation '{rel_def.predicate}' references unknown classes: {unknown}")
+            seeded_rel = rel_def.model_copy(update={"status": OntologyStatus.APPROVED, "confidence": 1.0})
+            tbox.relations[seeded_rel.predicate] = seeded_rel
+            for syn in [seeded_rel.predicate, *seeded_rel.synonyms]:
+                norm = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                tbox.relation_alias_to_canonical[norm] = seeded_rel.predicate
+            _audit("RELATION", seeded_rel.predicate)
+
+        tbox.updated_at = utc_now_iso()
+        self._tboxes[safe_tenant] = tbox
+        await self.vector_store.save_tbox(tbox)
+        await self.graph_store.persist_ontology_tbox(tbox)
+        return {
+            "tenant_id": safe_tenant,
+            "new_tbox_version": tbox.version,
+            "classes_seeded": [c.class_name for c in classes],
+            "relations_seeded": [r.predicate for r in relations],
+        }
 
     async def _fetch_hnsw_er_candidates(
         self,
@@ -1228,13 +1352,17 @@ class EnterpriseKGOntologyService:
                         only_unindexed_or_changed=True,
                         target_tbox_version=tbox.version,
                         tenant_id=safe_tenant,
+                        resolve_reference_text=True,
                     )
                     delta_chunks_to_extract.extend(delta)
                     for chk in delta:
                         modified_chunk_ids.append(chk.chunk_id)
                 else:
                     all_kb_chunks = await self.vector_store.fetch_kb_chunks(
-                        kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
+                        kb.kb_id,
+                        only_unindexed_or_changed=False,
+                        tenant_id=safe_tenant,
+                        resolve_reference_text=True,
                     )
                     total_chunks_inspected += len(all_kb_chunks)
                     delta_chunks_to_extract.extend(all_kb_chunks)
@@ -1267,6 +1395,9 @@ class EnterpriseKGOntologyService:
                     self._dlq_records.append(dlq_rec)
                     await self.vector_store.append_dlq_record(dlq_rec)
                 else:
+                    if chk.metadata.get("storage") == "reference":
+                        for triple in outcome.triples:
+                            triple.evidence_snippet = ""
                     raw_entity_mentions += len(outcome.entities) + (2 * len(outcome.triples))
                     extractions.append(outcome)
                     succeeded_chunks.append(chk)

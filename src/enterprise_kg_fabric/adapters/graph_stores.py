@@ -102,6 +102,10 @@ class PropertyGraphStorePort(ABC):
         """Returns the total entity count for a tenant (used to gate inline vs external Leiden)."""
         return len(await self.get_all_entities(tenant_id))
 
+    async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
+        """Drops copied text snippets from edges sourced by `kb_id` (reference-mode KBs keep only chunk ids)."""
+        return 0
+
     async def update_provenance_acls(
         self,
         tenant_id: str,
@@ -1436,6 +1440,22 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
             r = await res.single()
             return int(r["cnt"]) if r else 0
+
+    async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
+        driver = self._get_driver()
+        async with driver.session() as session:
+            res = await session.run(
+                """
+                MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity {tenant_id: $tenant_id})
+                WHERE $kb_id IN coalesce(rel.source_kb_ids, []) AND size(coalesce(rel.evidence_snippets, [])) > 0
+                SET rel.evidence_snippets = []
+                RETURN count(rel) AS cnt
+                """,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+            )
+            rec = await res.single()
+            return int(rec["cnt"]) if rec else 0
 
     async def update_provenance_acls(
         self,

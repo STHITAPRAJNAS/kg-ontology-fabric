@@ -3760,3 +3760,60 @@ async def test_snowflake_crawler_reads_primary_and_foreign_keys(monkeypatch: pyt
     assert {c.name for c in specs["ORDERS"].columns if c.is_primary_key} == {"ORDER_ID"}
     fk = specs["ORDERS"].foreign_keys[0]
     assert (fk.from_column, fk.to_table, fk.to_column) == ("CUSTOMER_ID", "DW.SALES.CUSTOMERS", "CUSTOMER_ID")
+
+
+async def test_expert_seeds_and_decisions_survive_reinduction() -> None:
+    """An SME's seed and reject must not be undone when automatic induction runs again."""
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+    from enterprise_kg_fabric.models import (
+        OntologyClassDef,
+        OntologyConceptReviewRequest,
+        OntologyRelationDef,
+        OntologyStatus,
+        UpperOntologyCategory,
+    )
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    await svc.ingest_raw_documents(
+        [
+            RawDocumentInput(
+                doc_id="d1", kb_id="kb1", tenant_id="t_sme", domain_tag="sre", title="t",
+                content="payment-router-01 depends on ledger-db-01. payment-router-01 is deployed in primary us-east-1.",
+            )
+        ]
+    )
+    tbox, _ = await svc.induce_and_align_ontology(tenant_id="t_sme")
+    induced_relation = next(iter(tbox.relations))
+
+    seeded = await svc.seed_ontology(
+        "t_sme",
+        classes=[
+            OntologyClassDef(
+                class_name="ChargebackDispute",
+                upper_category=UpperOntologyCategory.PROCESS_OR_EVENT,
+                synonyms=["chargeback", "card dispute"],
+            )
+        ],
+        relations=[
+            OntologyRelationDef(predicate="ESCALATES_TO", domain_classes=["ChargebackDispute"], range_classes=["ChargebackDispute"])
+        ],
+        reason="Payments SME workshop",
+    )
+    assert seeded["classes_seeded"] == ["ChargebackDispute"]
+    await svc.review_ontology_concept(
+        OntologyConceptReviewRequest(
+            tenant_id="t_sme", concept_kind="RELATION", concept_name=induced_relation, action="reject"
+        )
+    )
+
+    tbox2, _ = await svc.induce_and_align_ontology(tenant_id="t_sme")  # e.g. the nightly re-induction
+    assert tbox2.classes["ChargebackDispute"].status == OntologyStatus.APPROVED
+    assert tbox2.resolve_class("card dispute") == "ChargebackDispute"
+    assert "ESCALATES_TO" in tbox2.relations
+    assert tbox2.relations[induced_relation].status == OntologyStatus.DEPRECATED, "expert reject was undone"
+    assert [e.action for e in tbox2.audit_trail].count("SEED") == 2
+
+    with pytest.raises(ValueError):
+        await svc.seed_ontology(
+            "t_sme", relations=[OntologyRelationDef(predicate="X", domain_classes=["NoSuchClass"])]
+        )
