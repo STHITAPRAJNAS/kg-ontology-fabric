@@ -446,6 +446,17 @@ class PgVectorStorePort(ABC):
     async def fetch_tenant_chunk_acl_map(self, tenant_id: str) -> dict[str, list[str]]:
         return {}
 
+    async def update_chunks_acls(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        acl_groups: Sequence[str],
+        doc_id: str | None = None,
+        table_fqn: str | None = None,
+    ) -> list[str]:
+        """Updates `acl_groups` in-place on matching chunks without re-embedding; returns affected chunk_ids."""
+        return []
+
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         return {}
 
@@ -721,6 +732,28 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 if chk.tenant_id == tenant_id:
                     acl_map[cid] = list(chk.acl_groups or ["public"])
         return acl_map
+
+    async def update_chunks_acls(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        acl_groups: Sequence[str],
+        doc_id: str | None = None,
+        table_fqn: str | None = None,
+    ) -> list[str]:
+        normalized = sorted({str(g).strip() for g in acl_groups if str(g).strip()}) or ["public"]
+        affected: list[str] = []
+        for cid, chk in self._kb_tables.get(kb_id, {}).items():
+            if chk.tenant_id != tenant_id:
+                continue
+            if doc_id is not None and chk.doc_id != doc_id:
+                continue
+            if table_fqn is not None and chk.metadata.get("table_fqn") != table_fqn:
+                continue
+            chk.acl_groups = list(normalized)
+            chk.metadata["acl_groups"] = list(normalized)
+            affected.append(cid)
+        return affected
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         kb_ids = [kid for kid, reg in self._kb_registry.items() if reg.tenant_id == tenant_id]
@@ -1268,6 +1301,38 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     parsed = ["public"]
                 acl_map[str(r["chunk_id"])] = [str(g) for g in parsed] if parsed else ["public"]
             return acl_map
+
+    async def update_chunks_acls(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        acl_groups: Sequence[str],
+        doc_id: str | None = None,
+        table_fqn: str | None = None,
+    ) -> list[str]:
+        normalized = sorted({str(g).strip() for g in acl_groups if str(g).strip()}) or ["public"]
+        acls_json = json.dumps(normalized)
+        async with self._scoped_conn(tenant_id) as conn:
+            clauses = ["tenant_id = $1", "kb_id = $2"]
+            params: list[Any] = [tenant_id, kb_id, normalized, acls_json]
+            if doc_id is not None:
+                params.append(doc_id)
+                clauses.append(f"doc_id = ${len(params)}")
+            if table_fqn is not None:
+                params.append(table_fqn)
+                clauses.append(f"metadata->>'table_fqn' = ${len(params)}")
+            where_sql = " AND ".join(clauses)
+            rows = await conn.fetch(
+                f"""
+                UPDATE unified_rag_chunks
+                SET acl_groups = $3::text[],
+                    metadata = jsonb_set(coalesce(metadata, '{{}}'::jsonb), '{{acl_groups}}', $4::jsonb, true)
+                WHERE {where_sql}
+                RETURNING chunk_id
+                """,
+                *params,
+            )
+            return [str(r["chunk_id"]) for r in rows]
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         async with self._scoped_conn(tenant_id) as conn:

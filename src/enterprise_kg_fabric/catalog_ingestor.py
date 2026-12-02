@@ -10,8 +10,11 @@ and Neo4j / Amazon Neptune bi-temporal Knowledge Graph alongside unstructured `p
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import re
-from typing import Any, Sequence
+import time
+from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -81,6 +84,14 @@ class CatalogIngestionRequest(BaseModel):
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
     native_kb_dim: int = Field(default=384, ge=64, le=3072)
+    column_graph_mode: Literal["all", "key_and_tagged", "none"] = Field(
+        default="all",
+        description=(
+            "Controls DataColumn graph vertex emission (all columns remain searchable in vector/BM25 text): "
+            "'all' indexes every column as a graph node; 'key_and_tagged' prunes non-key/untagged columns "
+            "(recommended for 10K+ table warehouses); 'none' emits table-level graph nodes only."
+        ),
+    )
 
 
 class CatalogIngestionReport(BaseModel):
@@ -89,6 +100,7 @@ class CatalogIngestionReport(BaseModel):
     platform: str
     tables_ingested: int
     columns_indexed: int
+    columns_pruned_from_graph: int = 0
     foreign_keys_linked: int
     lineage_edges_linked: int
     cross_plane_bridges_linked: int
@@ -96,6 +108,38 @@ class CatalogIngestionReport(BaseModel):
     chunks_created: int
     tbox_classes_added: int
     tbox_relations_added: int
+    graph_entities_total: int = 0
+    graph_edges_total: int = 0
+
+
+class SqlQueryHistoryRecord(BaseModel):
+    query_text: str
+    execution_count: int = Field(default=1, ge=1)
+    default_catalog: str = "main"
+    default_schema: str = "default"
+    acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+
+
+class SqlQueryMiningRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_id: str = "kb_sql_query_lineage"
+    platform: str = "snowflake"
+    queries: list[SqlQueryHistoryRecord] = Field(default_factory=list)
+    default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    min_observed_count: int = Field(default=1, ge=1)
+    auto_build_graph: bool = True
+
+
+class SqlQueryMiningReport(BaseModel):
+    tenant_id: str
+    kb_id: str
+    platform: str
+    queries_analyzed: int
+    implicit_joins_discovered: int
+    lineage_edges_discovered: int
+    parser_engine: str
+    documents_created: int
+    chunks_created: int
     graph_entities_total: int = 0
     graph_edges_total: int = 0
 
@@ -293,6 +337,7 @@ class DataPlatformCatalogIngestor:
         counts = {
             "tables": len(request.tables),
             "columns": 0,
+            "columns_pruned": 0,
             "foreign_keys": 0,
             "lineage_edges": 0,
             "cross_plane_bridges": 0,
@@ -323,31 +368,42 @@ class DataPlatformCatalogIngestor:
                 },
             ]
 
+            fk_col_names = {fk.from_column.lower() for fk in tbl.foreign_keys}
             col_lines: list[str] = []
             for col in tbl.columns:
-                counts["columns"] += 1
                 col_fqn = f"{fqn}.{col.name}"
                 pk_flag = " [PK]" if col.is_primary_key else ""
                 tag_str = f" tags={col.tags}" if col.tags else ""
                 col_lines.append(
                     f"- `{col.name}` (`{col.data_type}`{pk_flag}): {col.comment or 'No description'}{tag_str}"
                 )
-                triples.append(
-                    {
-                        "subject": fqn,
-                        "subject_class": "DataTable",
-                        "predicate": "HAS_COLUMN",
-                        "object": col_fqn,
-                        "object_class": "DataColumn",
-                        "confidence": 1.0,
-                        "qualifiers": {
-                            "data_type": col.data_type,
-                            "nullable": col.nullable,
-                            "is_primary_key": col.is_primary_key,
-                            **col.tags,
-                        },
-                    }
+                emit_col_node = (
+                    request.column_graph_mode == "all"
+                    or (
+                        request.column_graph_mode == "key_and_tagged"
+                        and (col.is_primary_key or col.name.lower() in fk_col_names or bool(col.tags))
+                    )
                 )
+                if emit_col_node:
+                    counts["columns"] += 1
+                    triples.append(
+                        {
+                            "subject": fqn,
+                            "subject_class": "DataTable",
+                            "predicate": "HAS_COLUMN",
+                            "object": col_fqn,
+                            "object_class": "DataColumn",
+                            "confidence": 1.0,
+                            "qualifiers": {
+                                "data_type": col.data_type,
+                                "nullable": col.nullable,
+                                "is_primary_key": col.is_primary_key,
+                                **col.tags,
+                            },
+                        }
+                    )
+                else:
+                    counts["columns_pruned"] += 1
 
             fk_lines: list[str] = []
             for fk in tbl.foreign_keys:
@@ -787,25 +843,321 @@ class DataPlatformCatalogIngestor:
         return specs
 
     # -------------------------------------------------------------------------
-    # Live Read-Only Remote Platform Fetchers (Databricks REST & Snowflake SQL)
+    # SQL Query-Log Implicit-Join & Lineage Miner (sqlglot + regex fallback)
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _qualify_table_name(raw_name: str, default_catalog: str, default_schema: str) -> str:
+        clean = raw_name.strip().strip('"`[]')
+        parts = [p.strip('"`[]') for p in clean.split(".") if p.strip('"`[]')]
+        if len(parts) >= 3:
+            return ".".join(parts[-3:])
+        if len(parts) == 2:
+            return f"{default_catalog}.{parts[0]}.{parts[1]}"
+        if len(parts) == 1:
+            return f"{default_catalog}.{default_schema}.{parts[0]}"
+        return ""
+
     @classmethod
-    async def fetch_databricks_unity_catalog(
+    def mine_sql_query_history(
         cls,
+        request: SqlQueryMiningRequest,
+    ) -> tuple[list[RawDocumentInput], dict[str, Any]]:
+        """
+        Mines warehouse SQL query logs (Snowflake `ACCOUNT_USAGE.QUERY_HISTORY`, Databricks
+        `system.query.history`) to discover undeclared `JOINS_WITH` paths (`from_column`,
+        `to_column`, `observed_query_count`) and CTAS / INSERT / MERGE `DERIVED_FROM` lineage.
+        Uses `sqlglot` AST parsing when installed, with a zero-dependency alias-aware SQL fallback.
+        """
+        try:
+            import sqlglot  # type: ignore[import-not-found]
+            from sqlglot import exp as sql_exp  # type: ignore[import-not-found]
+
+            use_sqlglot = True
+            parser_engine = "sqlglot_ast"
+        except ImportError:
+            sqlglot = None
+            sql_exp = None
+            use_sqlglot = False
+            parser_engine = "regex_sql_alias_parser"
+
+        join_counts: dict[tuple[str, str, str, str], int] = {}
+        lineage_counts: dict[tuple[str, str], int] = {}
+        edge_acls: dict[str, set[str]] = {}
+
+        _from_join_re = re.compile(
+            r"\b(?:FROM|JOIN|USING)\s+([A-Za-z0-9_.\"`\[\]]+)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?",
+            re.I,
+        )
+        _on_eq_re = re.compile(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+            r"([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)",
+            re.I,
+        )
+        _write_target_re = re.compile(
+            r"\b(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?|"
+            r"INSERT\s+(?:OVERWRITE\s+)?INTO\s+|MERGE\s+INTO\s+)([A-Za-z0-9_.\"`\[\]]+)",
+            re.I,
+        )
+        _sql_keywords = {"ON", "WHERE", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "JOIN", "GROUP", "ORDER", "LIMIT", "SET", "USING", "SELECT", "AS", "UNION"}
+
+        for rec in request.queries:
+            sql_text = rec.query_text.strip()
+            if not sql_text:
+                continue
+            weight = max(1, int(rec.execution_count))
+            rec_acls = set(rec.acl_groups or request.default_acl_groups or ["public"])
+            parsed_by_ast = False
+
+            if use_sqlglot and sqlglot is not None and sql_exp is not None:
+                try:
+                    dialect = "snowflake" if request.platform == "snowflake" else "databricks"
+                    ast = sqlglot.parse_one(sql_text, read=dialect)
+                    alias_to_fqn: dict[str, str] = {}
+                    for tbl_node in ast.find_all(sql_exp.Table):
+                        raw_t = ".".join(p for p in (tbl_node.catalog, tbl_node.db, tbl_node.name) if p)
+                        fqn = cls._qualify_table_name(raw_t, rec.default_catalog, rec.default_schema)
+                        if not fqn:
+                            continue
+                        alias = (tbl_node.alias or tbl_node.name).lower()
+                        alias_to_fqn[alias] = fqn
+                        alias_to_fqn[tbl_node.name.lower()] = fqn
+                    for eq in ast.find_all(sql_exp.EQ):
+                        if isinstance(eq.left, sql_exp.Column) and isinstance(eq.right, sql_exp.Column):
+                            lt = alias_to_fqn.get((eq.left.table or "").lower())
+                            rt = alias_to_fqn.get((eq.right.table or "").lower())
+                            if lt and rt and lt != rt:
+                                pair = (lt, eq.left.name, rt, eq.right.name) if lt < rt else (rt, eq.right.name, lt, eq.left.name)
+                                join_counts[pair] = join_counts.get(pair, 0) + weight
+                                edge_acls.setdefault(pair[0], set()).update(rec_acls)
+                    target_tbl = None
+                    if isinstance(ast, (sql_exp.Create, sql_exp.Insert, sql_exp.Merge)):
+                        t_node = ast.this.this if isinstance(ast.this, sql_exp.Schema) else ast.this
+                        if isinstance(t_node, sql_exp.Table):
+                            raw_t = ".".join(p for p in (t_node.catalog, t_node.db, t_node.name) if p)
+                            target_tbl = cls._qualify_table_name(raw_t, rec.default_catalog, rec.default_schema)
+                    if target_tbl:
+                        for fqn in set(alias_to_fqn.values()):
+                            if fqn != target_tbl:
+                                lineage_counts[(target_tbl, fqn)] = lineage_counts.get((target_tbl, fqn), 0) + weight
+                                edge_acls.setdefault(target_tbl, set()).update(rec_acls)
+                    parsed_by_ast = True
+                except Exception:
+                    parsed_by_ast = False
+
+            if not parsed_by_ast:
+                alias_to_fqn = {}
+                for m in _from_join_re.finditer(sql_text):
+                    raw_tbl = m.group(1)
+                    raw_alias = m.group(2)
+                    fqn = cls._qualify_table_name(raw_tbl, rec.default_catalog, rec.default_schema)
+                    if not fqn:
+                        continue
+                    short_name = fqn.rsplit(".", 1)[-1].lower()
+                    alias_to_fqn[short_name] = fqn
+                    if raw_alias and raw_alias.upper() not in _sql_keywords:
+                        alias_to_fqn[raw_alias.lower()] = fqn
+                for m in _on_eq_re.finditer(sql_text):
+                    a1, c1, a2, c2 = m.group(1).lower(), m.group(2), m.group(3).lower(), m.group(4)
+                    t1, t2 = alias_to_fqn.get(a1), alias_to_fqn.get(a2)
+                    if t1 and t2 and t1 != t2:
+                        pair = (t1, c1, t2, c2) if t1 < t2 else (t2, c2, t1, c1)
+                        join_counts[pair] = join_counts.get(pair, 0) + weight
+                        edge_acls.setdefault(pair[0], set()).update(rec_acls)
+                wm = _write_target_re.search(sql_text)
+                if wm:
+                    target_tbl = cls._qualify_table_name(wm.group(1), rec.default_catalog, rec.default_schema)
+                    if target_tbl:
+                        for fqn in set(alias_to_fqn.values()):
+                            if fqn != target_tbl:
+                                lineage_counts[(target_tbl, fqn)] = lineage_counts.get((target_tbl, fqn), 0) + weight
+                                edge_acls.setdefault(target_tbl, set()).update(rec_acls)
+
+        triples_by_table: dict[str, list[dict[str, Any]]] = {}
+        prose_by_table: dict[str, list[str]] = {}
+        kept_joins = 0
+        kept_lineage = 0
+
+        for (t1, c1, t2, c2), cnt in sorted(join_counts.items()):
+            if cnt < request.min_observed_count:
+                continue
+            kept_joins += 1
+            conf = round(min(0.98, 0.72 + 0.04 * cnt), 3)
+            triples_by_table.setdefault(t1, []).append(
+                {
+                    "subject": t1,
+                    "subject_class": "DataTable",
+                    "predicate": "JOINS_WITH",
+                    "object": t2,
+                    "object_class": "DataTable",
+                    "confidence": conf,
+                    "qualifiers": {
+                        "from_column": c1,
+                        "to_column": c2,
+                        "discovered_from": "sql_query_history",
+                        "observed_query_count": cnt,
+                        "platform": request.platform,
+                    },
+                }
+            )
+            prose_by_table.setdefault(t1, []).append(
+                f"- Observed SQL join ({cnt} executions): `{t1}.{c1}` = `{t2}.{c2}`"
+            )
+
+        for (tgt, src), cnt in sorted(lineage_counts.items()):
+            if cnt < request.min_observed_count:
+                continue
+            kept_lineage += 1
+            conf = round(min(0.98, 0.78 + 0.03 * cnt), 3)
+            triples_by_table.setdefault(tgt, []).append(
+                {
+                    "subject": tgt,
+                    "subject_class": "DataTable",
+                    "predicate": "DERIVED_FROM",
+                    "object": src,
+                    "object_class": "DataTable",
+                    "confidence": conf,
+                    "qualifiers": {
+                        "discovered_from": "sql_query_history",
+                        "observed_query_count": cnt,
+                        "platform": request.platform,
+                    },
+                }
+            )
+            prose_by_table.setdefault(tgt, []).append(
+                f"- Observed SQL lineage ({cnt} executions): `{tgt}` derived from `{src}`"
+            )
+
+        docs: list[RawDocumentInput] = []
+        for tbl_fqn, tbl_triples in triples_by_table.items():
+            acls = sorted(edge_acls.get(tbl_fqn) or set(request.default_acl_groups or ["public"]))
+            docs.append(
+                RawDocumentInput(
+                    doc_id=f"sqllog_{request.platform}_{tbl_fqn.replace('.', '_')}",
+                    kb_id=request.kb_id,
+                    tenant_id=request.tenant_id,
+                    domain_tag="data_catalog",
+                    title=f"SQL Query-History Lineage & Joins for {tbl_fqn}",
+                    source_uri=f"{request.platform}://query_history/{tbl_fqn}",
+                    acl_groups=acls,
+                    content=(
+                        f"# Observed SQL Joins & Lineage for `{tbl_fqn}`\n"
+                        + "\n".join(prose_by_table.get(tbl_fqn, []))
+                    ),
+                    metadata={
+                        "platform": request.platform,
+                        "table_fqn": tbl_fqn,
+                        "discovered_from": "sql_query_history",
+                        "structured_triples": tbl_triples,
+                    },
+                )
+            )
+        return docs, {
+            "queries_analyzed": len(request.queries),
+            "implicit_joins_discovered": kept_joins,
+            "lineage_edges_discovered": kept_lineage,
+            "parser_engine": parser_engine,
+        }
+
+    # -------------------------------------------------------------------------
+    # Enterprise Warehouse Auth Helpers & Live Read-Only Remote Fetchers
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    async def exchange_databricks_oauth_m2m_token(
         host: str,
-        token: str,
-        catalog_name: str,
-        schema_names: Sequence[str] | None = None,
-        default_acl_groups: list[str] | None = None,
-    ) -> list[CatalogTableSpec]:
-        """Read-only HTTPS client crawling Databricks Unity Catalog schemas & tables."""
+        client_id: str,
+        client_secret: str,
+        scope: str = "all-apis",
+    ) -> str:
+        """
+        Exchanges Databricks Service Principal OAuth 2.0 M2M credentials (`client_credentials`)
+        for a short-lived Bearer access token via `POST {host}/oidc/v1/token`.
+        """
         import httpx
 
         base = host.strip().rstrip("/")
         if not base.startswith("https://"):
             raise ValueError("Databricks host URL must use https://")
-        headers = {"Authorization": f"Bearer {token.strip()}"}
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{base}/oidc/v1/token",
+                data={"grant_type": "client_credentials", "scope": scope},
+                auth=(client_id.strip(), client_secret.strip()),
+            )
+            resp.raise_for_status()
+            tok = str(resp.json().get("access_token") or "").strip()
+            if not tok:
+                raise RuntimeError("Databricks OIDC token endpoint returned no access_token.")
+            return tok
+
+    @staticmethod
+    def generate_snowflake_keypair_jwt(
+        account: str,
+        user: str,
+        private_key_pem: str | bytes,
+        passphrase: str | bytes | None = None,
+        ttl_seconds: int = 3540,
+    ) -> str:
+        """
+        Generates an official Snowflake Key-Pair RS256 JWT (`iss: <ACCOUNT>.<USER>.SHA256:<fp>`,
+        `sub: <ACCOUNT>.<USER>`) using `cryptography` and `PyJWT`.
+        """
+        import jwt
+        from cryptography.hazmat.primitives import serialization
+
+        pem_bytes = private_key_pem.encode("utf-8") if isinstance(private_key_pem, str) else private_key_pem
+        pwd_bytes = passphrase.encode("utf-8") if isinstance(passphrase, str) else passphrase
+        private_key = serialization.load_pem_private_key(pem_bytes, password=pwd_bytes)
+        pub_der = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        fp = base64.b64encode(hashlib.sha256(pub_der).digest()).decode("ascii")
+        acct_upper = account.strip().split(".")[0].upper()
+        user_upper = user.strip().upper()
+        qualified_user = f"{acct_upper}.{user_upper}"
+        now = int(time.time())
+        payload = {
+            "iss": f"{qualified_user}.SHA256:{fp}",
+            "sub": qualified_user,
+            "iat": now,
+            "exp": now + max(60, min(int(ttl_seconds), 3600)),
+        }
+        return str(jwt.encode(payload, private_key, algorithm="RS256"))
+
+    @classmethod
+    async def fetch_databricks_unity_catalog(
+        cls,
+        host: str,
+        catalog_name: str,
+        token: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        schema_names: Sequence[str] | None = None,
+        updated_since_ms: int | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Read-only HTTPS client crawling Databricks Unity Catalog schemas & tables.
+        Supports both OAuth 2.0 M2M (`client_id` + `client_secret`) and PAT `token`,
+        plus incremental `updated_since_ms` catalog watermark filtering (`updated_at >= updated_since_ms`).
+        """
+        import httpx
+
+        base = host.strip().rstrip("/")
+        if not base.startswith("https://"):
+            raise ValueError("Databricks host URL must use https://")
+        bearer = (token or "").strip()
+        if not bearer:
+            if client_id and client_secret:
+                bearer = await cls.exchange_databricks_oauth_m2m_token(
+                    host=base, client_id=client_id, client_secret=client_secret
+                )
+            else:
+                raise ValueError("Provide either Databricks `token` or OAuth M2M (`client_id`, `client_secret`).")
+
+        headers = {"Authorization": f"Bearer {bearer}"}
         tables_raw: list[dict[str, Any]] = []
         async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
             if schema_names:
@@ -827,7 +1179,10 @@ class DataPlatformCatalogIngestor:
                     params={"catalog_name": catalog_name, "schema_name": sch},
                 )
                 t_resp.raise_for_status()
-                tables_raw.extend(t_resp.json().get("tables") or [])
+                for tbl in t_resp.json().get("tables") or []:
+                    if updated_since_ms is not None and int(tbl.get("updated_at") or 0) < updated_since_ms:
+                        continue
+                    tables_raw.append(tbl)
         return cls.from_databricks_unity_catalog_payload(
             tables_raw, default_acl_groups=default_acl_groups
         )
@@ -837,43 +1192,84 @@ class DataPlatformCatalogIngestor:
         cls,
         account: str,
         user: str,
-        password: str,
         database: str,
+        password: str | None = None,
+        private_key_pem: str | bytes | None = None,
+        private_key_passphrase: str | bytes | None = None,
+        authenticator: str | None = None,
         warehouse: str = "COMPUTE_WH",
         schema_name: str | None = None,
+        updated_since_iso: str | None = None,
         default_acl_groups: list[str] | None = None,
     ) -> list[CatalogTableSpec]:
-        """Read-only Snowflake INFORMATION_SCHEMA crawler (requires optional `snowflake-connector-python`)."""
+        """
+        Read-only Snowflake INFORMATION_SCHEMA crawler supporting Enterprise Key-Pair Auth
+        (`private_key_pem`), SSO (`authenticator`), or password, plus incremental `LAST_ALTERED`
+        watermark filtering (`updated_since_iso`).
+        """
         if not _SAFE_SQL_IDENT.match(database):
             raise ValueError(f"Invalid Snowflake database identifier: {database}")
         if schema_name and not _SAFE_SQL_IDENT.match(schema_name):
             raise ValueError(f"Invalid Snowflake schema identifier: {schema_name}")
+        if not (private_key_pem or password or authenticator):
+            raise ValueError("Provide Snowflake `private_key_pem`, `authenticator`, or `password`.")
 
         def _sync_fetch() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             import snowflake.connector  # type: ignore[import-not-found]
 
-            conn = snowflake.connector.connect(
-                account=account,
-                user=user,
-                password=password,
-                database=database,
-                warehouse=warehouse,
-            )
+            conn_kwargs: dict[str, Any] = {
+                "account": account,
+                "user": user,
+                "database": database,
+                "warehouse": warehouse,
+            }
+            if private_key_pem:
+                from cryptography.hazmat.primitives import serialization
+
+                pem_bytes = private_key_pem.encode("utf-8") if isinstance(private_key_pem, str) else private_key_pem
+                pwd_bytes = (
+                    private_key_passphrase.encode("utf-8")
+                    if isinstance(private_key_passphrase, str)
+                    else private_key_passphrase
+                )
+                pk = serialization.load_pem_private_key(pem_bytes, password=pwd_bytes)
+                conn_kwargs["private_key"] = pk.private_bytes(
+                    encoding=serialization.Encoding.DER,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            elif authenticator:
+                conn_kwargs["authenticator"] = authenticator
+            else:
+                conn_kwargs["password"] = password
+
+            conn = snowflake.connector.connect(**conn_kwargs)
             try:
                 cur = conn.cursor(snowflake.connector.DictCursor)
                 try:
-                    sch_clause = "AND TABLE_SCHEMA = %s" if schema_name else "AND TABLE_SCHEMA != 'INFORMATION_SCHEMA'"
-                    params = (schema_name,) if schema_name else ()
+                    t_clauses = ["1=1"]
+                    t_params: list[Any] = []
+                    if schema_name:
+                        t_clauses.append("TABLE_SCHEMA = %s")
+                        t_params.append(schema_name)
+                    else:
+                        t_clauses.append("TABLE_SCHEMA != 'INFORMATION_SCHEMA'")
+                    if updated_since_iso:
+                        t_clauses.append("LAST_ALTERED >= %s")
+                        t_params.append(updated_since_iso)
+
                     cur.execute(
                         f"SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COMMENT, TABLE_OWNER "
-                        f"FROM {database}.INFORMATION_SCHEMA.TABLES WHERE 1=1 {sch_clause}",
-                        params,
+                        f"FROM {database}.INFORMATION_SCHEMA.TABLES WHERE {' AND '.join(t_clauses)}",
+                        tuple(t_params),
                     )
                     t_rows = list(cur.fetchall())
+                    c_clauses = ["TABLE_SCHEMA = %s"] if schema_name else ["TABLE_SCHEMA != 'INFORMATION_SCHEMA'"]
+                    c_params = (schema_name,) if schema_name else ()
                     cur.execute(
                         f"SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COMMENT "
-                        f"FROM {database}.INFORMATION_SCHEMA.COLUMNS WHERE 1=1 {sch_clause}",
-                        params,
+                        f"FROM {database}.INFORMATION_SCHEMA.COLUMNS WHERE {' AND '.join(c_clauses)}",
+                        c_params,
                     )
                     c_rows = list(cur.fetchall())
                     return t_rows, c_rows

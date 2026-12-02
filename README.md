@@ -32,7 +32,8 @@ Designed to **reuse proven industry libraries** when installed while providing d
 | **4-Dimension Ontology & KG Quality Scorecard** | `quality_auditor.py`, `GET /v1/quality/report`, MCP `audit_kg_quality` | W3C `pyshacl`, schema utilization, domain/range compliance, sampled faithfulness (deterministic or writer/admin-gated LLM-as-a-Judge), ER duplicate/over-merge detection, orphan/GCC/modularity metrics + Vector-vs-GraphRAG lift in `POST /v1/eval/run` |
 | **Multimodal, Tabular & Multi-DB Legacy Vector Federation** | `multimodal_ingestor.py`, `adapters/pgvector_store.py`, `vector_clustering.py` | **IBM Docling** (`DocumentConverter`), Markdown/CSV table-to-triples parser, batched neural encoding (`embed_batch`), `O(N)` token-blocked ER, concurrent native-vector RRF fan-out across allowlisted legacy tables & `KG_FABRIC_PG_DSN_ALIASES` |
 | **Persistent Multi-Pod TBox, Atomic Async Jobs/DLQ & Sync Worker** | `adapters/pgvector_store.py`, `service.py` | PostgreSQL `enterprise_tbox_registry`, `kg_sync_jobs` (partial unique active-tenant index + distributed `heartbeat_at` leases + `0ms` cancel), `kg_dlq_chunks`, multi-replica `pg_try_advisory_lock` sync worker, `DELETE` & GDPR purge APIs |
-| **Structured Data Platform Auto-Ontology (Databricks / Snowflake / dbt)** | `catalog_ingestor.py`, `domain_packs.py`, `POST /v1/catalog/ingest`, `POST /v1/catalog/dbt-manifest`, MCP `ingest_data_platform_catalog` | Compiles **Databricks Unity Catalog**, **Snowflake `INFORMATION_SCHEMA` / `ACCOUNT_USAGE`**, and **`dbt manifest.json`** (catalogs, schemas, tables, typed columns, N-ary FK join keys, DAG lineage, metrics, glossary terms) into the unified Layer-0 TBox (`DataTable`, `DataColumn`, `MetricDefinition`, `JOINS_WITH`, `DERIVED_FROM`) and cross-plane bridges (`SOURCED_FROM_SERVICE`, `GOVERNED_BY`) to unstructured `pgvector` KBs |
+| **Structured Data Platform Auto-Ontology (Databricks / Snowflake / dbt + SQL Miner)** | `catalog_ingestor.py`, `domain_packs.py`, `POST /v1/catalog/ingest`, `POST /v1/catalog/dbt-manifest`, `POST /v1/catalog/mine-sql-history`, MCP `ingest_data_platform_catalog` | Compiles **Databricks Unity Catalog** (OAuth 2.0 M2M + `updated_since_ms`), **Snowflake `INFORMATION_SCHEMA` / `ACCOUNT_USAGE`** (RS256 Key-Pair JWT + `LAST_ALTERED`), **`dbt manifest.json`**, and **SQL Query-History implicit joins & CTAS/INSERT/MERGE lineage** (`sqlglot` + regex fallback) with `column_graph_mode` (`all` \| `key_and_tagged` \| `none`) pruning into the unified Layer-0 TBox & cross-plane bridges |
+| **Hyperscale HNSW ER, Decoupled Leiden & Live Zero-Re-Extract ACL Sync** | `service.py`, `adapters/graph_stores.py`, `POST /v1/graph/communities/refresh`, `POST /v1/acls/sync` | `O(delta * K)` HNSW-backed incremental ER (`get_entities_by_ids`, zero full-graph RAM load), bounded/decoupled Leiden community refresh, in-place zero-re-extraction Okta/Entra/Unity Catalog/Snowflake ACL grant sync, and strict **OpenCypher 9** Amazon Neptune dialect parity |
 | **Co-Hosted FastAPI + MCP Server (`2025-11-25`)** | `mcp_server.py`, `POST /mcp`, `/mcp/http`, `/v1/mcp/call` | `mcp` v2 (`MCPServer`) & v1 (`FastMCP`) — **16 MCP Tools (100% HTTP + `stdio` parity), 4 Resources, 2 Prompts**, `GET /metrics` (Prometheus), `GET /ui` writable Governance Console |
 
 ---
@@ -180,7 +181,7 @@ docker compose up -d --wait
 python examples/live_docker_large_scale_all_surfaces_e2e.py
 python examples/live_docker_10k_volume_and_retrieval_ablation.py
 
-# Run full offline pytest suite (26 tests, no Docker required) & ruff lint:
+# Run full offline pytest suite (27 tests, no Docker required) & ruff lint:
 pip install -e ".[dev,mcp,auth]"
 ruff check src tests
 pytest tests/ -v

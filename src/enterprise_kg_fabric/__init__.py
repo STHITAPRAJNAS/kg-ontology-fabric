@@ -32,6 +32,9 @@ from .catalog_ingestor import (
     CatalogIngestionRequest,
     CatalogTableSpec,
     DataPlatformCatalogIngestor,
+    SqlQueryHistoryRecord,
+    SqlQueryMiningReport,
+    SqlQueryMiningRequest,
 )
 from .domain_packs import (
     BUILTIN_DOMAIN_PACKS,
@@ -153,6 +156,9 @@ __all__ = [
     "CatalogIngestionRequest",
     "CatalogIngestionReport",
     "DataPlatformCatalogIngestor",
+    "SqlQueryHistoryRecord",
+    "SqlQueryMiningRequest",
+    "SqlQueryMiningReport",
     "create_kg_fabric_app_from_env",
     "AnswerabilityCheckRequest",
     "AnswerabilityCheckResponse",

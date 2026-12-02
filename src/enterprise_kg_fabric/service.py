@@ -28,6 +28,8 @@ from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
     DataPlatformCatalogIngestor,
+    SqlQueryMiningReport,
+    SqlQueryMiningRequest,
 )
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .entity_resolution import CrossKBEntityResolver
@@ -758,6 +760,7 @@ class EnterpriseKGOntologyService:
                 platform=scoped_req.platform,
                 tables_ingested=counts["tables"],
                 columns_indexed=counts["columns"],
+                columns_pruned_from_graph=counts.get("columns_pruned", 0),
                 foreign_keys_linked=counts["foreign_keys"],
                 lineage_edges_linked=counts["lineage_edges"],
                 cross_plane_bridges_linked=counts["cross_plane_bridges"],
@@ -765,6 +768,61 @@ class EnterpriseKGOntologyService:
                 chunks_created=len(created_chunks),
                 tbox_classes_added=tbox_classes_added,
                 tbox_relations_added=tbox_relations_added,
+                graph_entities_total=graph_entities_total,
+                graph_edges_total=graph_edges_total,
+            )
+
+    async def ingest_sql_query_history(
+        self,
+        request: SqlQueryMiningRequest,
+    ) -> SqlQueryMiningReport:
+        """
+        Mines Databricks/Snowflake SQL query history for undeclared `JOINS_WITH` join paths
+        and CTAS/INSERT/MERGE `DERIVED_FROM` lineage and ingests them into the unified KG.
+        """
+        with _otel_span("kg_fabric.ingest_sql_query_history"):
+            safe_tenant, _ = self._enforce_service_principal(
+                request.tenant_id, required_role="writer"
+            )
+            scoped_req = request.model_copy(update={"tenant_id": safe_tenant})
+
+            tbox = await self.load_or_get_tbox(safe_tenant)
+            cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
+            changed = False
+            for cls_name, cls_def in cat_classes.items():
+                if cls_name not in tbox.classes:
+                    tbox.classes[cls_name] = cls_def
+                    changed = True
+            for rel_name, rel_def in cat_relations.items():
+                if rel_name not in tbox.relations:
+                    tbox.relations[rel_name] = rel_def
+                    changed = True
+            if changed:
+                self._tboxes[safe_tenant] = tbox
+                await self.vector_store.save_tbox(tbox)
+                await self.graph_store.persist_ontology_tbox(tbox)
+
+            docs, stats = DataPlatformCatalogIngestor.mine_sql_query_history(scoped_req)
+            created_chunks = await self.ingest_raw_documents(docs) if docs else []
+            graph_entities_total = 0
+            graph_edges_total = 0
+            if scoped_req.auto_build_graph and created_chunks:
+                build_rep = await self.build_or_update_knowledge_graph(
+                    tenant_id=safe_tenant, incremental=True
+                )
+                graph_entities_total = build_rep.canonical_entities_after_er
+                graph_edges_total = build_rep.active_edges_upserted
+
+            return SqlQueryMiningReport(
+                tenant_id=safe_tenant,
+                kb_id=scoped_req.kb_id,
+                platform=scoped_req.platform,
+                queries_analyzed=stats["queries_analyzed"],
+                implicit_joins_discovered=stats["implicit_joins_discovered"],
+                lineage_edges_discovered=stats["lineage_edges_discovered"],
+                parser_engine=stats["parser_engine"],
+                documents_created=len(docs),
+                chunks_created=len(created_chunks),
                 graph_entities_total=graph_entities_total,
                 graph_edges_total=graph_edges_total,
             )
@@ -842,12 +900,69 @@ class EnterpriseKGOntologyService:
             await self.graph_store.persist_ontology_tbox(tbox)
             return tbox, report
 
+    async def _fetch_hnsw_er_candidates(
+        self,
+        tenant_id: str,
+        extractions: Sequence[ChunkExtractionResult],
+        top_k_per_mention: int = 6,
+    ) -> dict[str, Any]:
+        """
+        Hyperscale O(delta * K) Entity Resolution candidate hydration:
+        Instead of loading all tenant entities into Python RAM via `get_all_entities()`,
+        queries `canonical_entity_embeddings` HNSW + indexed lexical lookup ONLY for the
+        unique mentions extracted in the current delta batch and hydrates those IDs via
+        `get_entities_by_ids()`.
+        """
+        unique_names: list[str] = []
+        seen_low: set[str] = set()
+        for ext in extractions:
+            for m in ext.entities:
+                low = m.surface_name.strip().lower()
+                if low and low not in seen_low:
+                    seen_low.add(low)
+                    unique_names.append(m.surface_name.strip())
+            for t in ext.triples:
+                for nm in (t.subject_name.strip(), t.object_name.strip()):
+                    low = nm.lower()
+                    if low and low not in seen_low:
+                        seen_low.add(low)
+                        unique_names.append(nm)
+        if not unique_names:
+            return {}
+
+        vecs = self.embedding_provider.embed_batch(unique_names, dim=self.canonical_dim)
+        candidate_ids: set[str] = set()
+        for name, vec in zip(unique_names, vecs):
+            sim_hits = await self.vector_store.search_similar_entities(
+                tenant_id=tenant_id,
+                query_embedding=vec,
+                top_k=top_k_per_mention,
+            )
+            for ent, _ in sim_hits:
+                candidate_ids.add(ent.entity_id)
+            lex_hits = await self.graph_store.search_entities_indexed(
+                tenant_id=tenant_id,
+                query=name,
+                limit=4,
+                include_quarantined=True,
+                caller_acl_groups=None,
+            )
+            for ent in lex_hits:
+                candidate_ids.add(ent.entity_id)
+
+        if not candidate_ids:
+            return {}
+        return await self.graph_store.get_entities_by_ids(tenant_id, list(candidate_ids))
+
     async def build_or_update_knowledge_graph(
         self,
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
         allow_dynamic_emergent: bool = True,
+        use_hnsw_er: bool = True,
+        refresh_communities: bool = True,
+        max_inline_community_entities: int = 25_000,
     ) -> KGGraphBuildReport:
         with _otel_span("kg_fabric.build_or_update_knowledge_graph"):
             safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
@@ -931,7 +1046,15 @@ class EnterpriseKGOntologyService:
                         safe_tenant, retracted_ent_ids
                     )
 
-            existing_entities = await self.graph_store.get_all_entities(safe_tenant)
+            if not extractions:
+                existing_entities = {}
+            elif incremental and use_hnsw_er:
+                existing_entities = await self._fetch_hnsw_er_candidates(
+                    safe_tenant, extractions
+                )
+            else:
+                existing_entities = await self.graph_store.get_all_entities(safe_tenant)
+
             (
                 canonical_entities,
                 resolved_edges,
@@ -967,14 +1090,17 @@ class EnterpriseKGOntologyService:
                     edges=edges_for_shacl,
                 )
 
-            superseded_closed = await self.graph_store.upsert_entities_and_bitemporal_edges(
-                tenant_id=safe_tenant,
-                entities=list(canonical_entities.values()),
-                edges=resolved_edges,
-            )
-            await self.vector_store.upsert_canonical_entity_embeddings(
-                list(canonical_entities.values())
-            )
+            superseded_closed = 0
+            if canonical_entities or resolved_edges:
+                superseded_closed = await self.graph_store.upsert_entities_and_bitemporal_edges(
+                    tenant_id=safe_tenant,
+                    entities=list(canonical_entities.values()),
+                    edges=resolved_edges,
+                )
+            if canonical_entities:
+                await self.vector_store.upsert_canonical_entity_embeddings(
+                    list(canonical_entities.values())
+                )
 
             watermarks = [
                 KBWatermarkState(
@@ -988,11 +1114,23 @@ class EnterpriseKGOntologyService:
             if watermarks:
                 await self.vector_store.mark_chunks_watermarked(watermarks)
 
-            active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+            total_ent_count = await self.graph_store.count_entities(safe_tenant)
 
-            # Materialize & persist Leiden/Louvain community summaries at build time so
-            # Global Sensemaking queries run in O(C) without loading the whole graph per query!
-            if succeeded_chunks or not (await self.vector_store.load_community_summaries(safe_tenant)):
+            # Materialize & persist Leiden/Louvain community summaries only when enabled AND
+            # within the inline pod memory ceiling (`max_inline_community_entities`).
+            # Above that ceiling, schedule `refresh_tenant_communities()` (or Neo4j GDS / Spark) out-of-band!
+            edges_reported = len(resolved_edges)
+            should_refresh_comms = (
+                refresh_communities
+                and total_ent_count <= max_inline_community_entities
+                and (
+                    bool(succeeded_chunks)
+                    or not (await self.vector_store.load_community_summaries(safe_tenant))
+                )
+            )
+            if should_refresh_comms:
+                active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+                edges_reported = len(active_edges)
                 full_ents_after = await self.graph_store.get_all_entities(safe_tenant)
                 built_comms, _ = self.graph_analytics.detect_communities_and_summarize(
                     tenant_id=safe_tenant,
@@ -1010,15 +1148,97 @@ class EnterpriseKGOntologyService:
                 delta_chunks_extracted=len(succeeded_chunks),
                 skipped_unchanged_chunks_via_watermark=skipped_chunks,
                 raw_entity_mentions=raw_entity_mentions,
-                canonical_entities_after_er=len(canonical_entities),
+                canonical_entities_after_er=total_ent_count,
                 cross_kb_merged_entities=cross_kb_merged_count,
                 sibling_collisions_prevented=self._cumulative_sibling_collisions_prevented.get(
                     safe_tenant, 0
                 ),
-                active_edges_upserted=len(active_edges),
+                active_edges_upserted=edges_reported,
                 superseded_bitemporal_edges_closed=superseded_closed,
                 shacl_conformance_passed=shacl_ok,
             )
+
+    async def refresh_tenant_communities(
+        self,
+        tenant_id: str = "enterprise_default",
+    ) -> dict[str, Any]:
+        """
+        Decoupled out-of-band Leiden/Louvain community materialization endpoint.
+        Allows incremental ingestion pods to run with `refresh_communities=False` (zero full-graph
+        RAM load) while a dedicated batch worker refreshes `kg_community_summaries` on a schedule.
+        """
+        with _otel_span("kg_fabric.refresh_tenant_communities"):
+            safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+            entities = await self.graph_store.get_all_entities(safe_tenant)
+            active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+            built_comms, engine_name = self.graph_analytics.detect_communities_and_summarize(
+                tenant_id=safe_tenant,
+                entities=entities,
+                edges=active_edges,
+                caller_acl_groups=None,
+            )
+            await self.vector_store.save_community_summaries(safe_tenant, built_comms)
+            return {
+                "tenant_id": safe_tenant,
+                "communities_materialized": len(built_comms),
+                "entities_clustered": len(entities),
+                "active_edges_scanned": len(active_edges),
+                "engine": engine_name,
+                "refreshed_at": utc_now_iso(),
+            }
+
+    async def sync_acl_grants(
+        self,
+        tenant_id: str,
+        grants: Sequence[dict[str, Any]],
+        refresh_communities: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Live zero-re-extraction ACL / IAM Grant Sync (Okta, Entra ID, Unity Catalog GRANTs,
+        Snowflake ROW ACCESS POLICY): updates `acl_groups` in-place on `unified_rag_chunks`,
+        `:Entity` vertices, and `:KG_RELATION` edges without re-embedding or re-extracting!
+
+        Each grant dict supports: `kb_id` (required), `acl_groups` (list[str], required),
+        and optional `doc_id` or `table_fqn` scope.
+        """
+        with _otel_span("kg_fabric.sync_acl_grants"):
+            safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="admin")
+            all_affected_chunks: list[str] = []
+            for g in grants:
+                kb_id = str(g.get("kb_id") or "").strip()
+                acl_groups = g.get("acl_groups") or []
+                if not kb_id or not isinstance(acl_groups, list):
+                    continue
+                affected = await self.vector_store.update_chunks_acls(
+                    tenant_id=safe_tenant,
+                    kb_id=kb_id,
+                    acl_groups=[str(x) for x in acl_groups],
+                    doc_id=str(g["doc_id"]).strip() if g.get("doc_id") else None,
+                    table_fqn=str(g["table_fqn"]).strip() if g.get("table_fqn") else None,
+                )
+                all_affected_chunks.extend(affected)
+
+            unique_chunks = list(dict.fromkeys(all_affected_chunks))
+            ent_updated = 0
+            edge_updated = 0
+            if unique_chunks:
+                chunk_acl_map = await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant)
+                ent_updated, edge_updated = await self.graph_store.update_provenance_acls(
+                    tenant_id=safe_tenant,
+                    chunk_ids=unique_chunks,
+                    chunk_acl_map=chunk_acl_map,
+                )
+                if refresh_communities:
+                    await self.refresh_tenant_communities(safe_tenant)
+
+            return {
+                "tenant_id": safe_tenant,
+                "grants_applied": len(grants),
+                "chunks_updated": len(unique_chunks),
+                "entities_updated": ent_updated,
+                "edges_updated": edge_updated,
+                "synced_at": utc_now_iso(),
+            }
 
     # -------------------------------------------------------------------------
     # Async Sync Job Control Plane & Dead-Letter Queue (DLQ)

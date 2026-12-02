@@ -2950,3 +2950,361 @@ def test_databricks_snowflake_dbt_auto_ontology_and_cross_plane_bridge() -> None
         await svc.close()
 
     asyncio.run(_run())
+
+
+def test_enterprise_hyperscale_five_upgrades() -> None:
+    """
+    Verifies all 5 enterprise-scale production upgrades:
+      1. HNSW-backed incremental ER + decoupled Leiden community refresh (`get_all_entities` /
+         `get_all_edges` called ZERO times during incremental build with `refresh_communities=False`).
+      2. Column-pruning mode (`column_graph_mode='key_and_tagged'`) + SQL query-log implicit-join
+         & CTAS/INSERT/MERGE lineage miner (`POST /v1/catalog/mine-sql-history`).
+      3. Enterprise warehouse auth: real RS256 Snowflake Key-Pair JWT generation & verification +
+         Databricks OAuth M2M / HTTPS guardrails.
+      4. Live zero-re-extraction ACL/Grant sync (`POST /v1/acls/sync`, admin-only): grants & revokes
+         access across chunks, entities, and edges without re-embedding or re-extracting.
+      5. Amazon Neptune strict OpenCypher 9 dialect compliance: zero Neo4j-5-only syntax
+         (`COUNT {`, `CALL {`, `elementId(`, `apoc.`) across all Neptune query paths.
+    """
+    import asyncio
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from enterprise_kg_fabric import (
+        CatalogColumnSpec,
+        CatalogForeignKeySpec,
+        CatalogIngestionRequest,
+        CatalogTableSpec,
+        DataPlatformCatalogIngestor,
+        NeptuneOpenCypherGraphAdapter,
+        RawDocumentInput,
+        SqlQueryHistoryRecord,
+        SqlQueryMiningRequest,
+    )
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+            domain_pack="unified",
+        )
+        jwt_secret = "enterprise-five-upgrades-jwt-secret-key-at-least-32-bytes"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        exp = int(time.time()) + 3600
+        admin_jwt = create_hs256_jwt(
+            {
+                "sub": "ent_admin",
+                "tenant_id": "t_ent",
+                "acl_groups": ["public", "finance_secret"],
+                "roles": ["admin"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        writer_jwt = create_hs256_jwt(
+            {
+                "sub": "ent_writer",
+                "tenant_id": "t_ent",
+                "acl_groups": ["public", "finance_secret"],
+                "roles": ["reader", "writer"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        pub_reader_jwt = create_hs256_jwt(
+            {
+                "sub": "ent_reader",
+                "tenant_id": "t_ent",
+                "acl_groups": ["public"],
+                "roles": ["reader"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        hdr_adm = {"Authorization": f"Bearer {admin_jwt}"}
+        hdr_w = {"Authorization": f"Bearer {writer_jwt}"}
+        hdr_r = {"Authorization": f"Bearer {pub_reader_jwt}"}
+
+        # --- Upgrade 1: HNSW-backed ER + Decoupled Leiden (ZERO full-graph scans on incremental build) ---
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="d1",
+                    kb_id="kb_sre",
+                    tenant_id="t_ent",
+                    domain_tag="sre",
+                    title="Service A",
+                    acl_groups=["public"],
+                    content="Microservice billing-core-01 depends on aurora-billing-01.",
+                )
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="t_ent")
+        await svc.build_or_update_knowledge_graph(tenant_id="t_ent", incremental=True)
+
+        # Ingest a second KB mentioning the same service with surface variation, spy on full-graph scans
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="d2",
+                    kb_id="kb_sec",
+                    tenant_id="t_ent",
+                    domain_tag="secops",
+                    title="Security B",
+                    acl_groups=["public"],
+                    content="Microservice billing-core-01 is governed by PCI-DSS-4.0.",
+                )
+            ]
+        )
+        full_ent_scans = 0
+        full_edge_scans = 0
+        orig_get_all_ents = svc.graph_store.get_all_entities
+        orig_get_all_edges = svc.graph_store.get_all_edges
+
+        async def _spy_ents(tid: str):
+            nonlocal full_ent_scans
+            full_ent_scans += 1
+            return await orig_get_all_ents(tid)
+
+        async def _spy_edges(tid: str, active_only: bool = True):
+            nonlocal full_edge_scans
+            full_edge_scans += 1
+            return await orig_get_all_edges(tid, active_only=active_only)
+
+        svc.graph_store.get_all_entities = _spy_ents  # type: ignore[method-assign]
+        svc.graph_store.get_all_edges = _spy_edges  # type: ignore[method-assign]
+
+        rep_inc = await svc.build_or_update_knowledge_graph(
+            tenant_id="t_ent",
+            incremental=True,
+            use_hnsw_er=True,
+            refresh_communities=False,
+        )
+        assert full_ent_scans == 0, f"Expected 0 full entity scans under HNSW ER, got {full_ent_scans}"
+        assert full_edge_scans == 0, f"Expected 0 full edge scans when refresh_communities=False, got {full_edge_scans}"
+        assert rep_inc.canonical_entities_after_er >= 3
+
+        svc.graph_store.get_all_entities = orig_get_all_ents  # type: ignore[method-assign]
+        svc.graph_store.get_all_edges = orig_get_all_edges  # type: ignore[method-assign]
+
+        # Decoupled community refresh endpoint works cleanly
+        code_comm, comm_rep = await _asgi_request(
+            app,
+            "POST",
+            "/v1/graph/communities/refresh",
+            headers=hdr_w,
+            json_body={"tenant_id": "t_ent"},
+        )
+        assert code_comm == 200
+        assert comm_rep["communities_materialized"] >= 1
+
+        # --- Upgrade 2a: Column-pruning mode (`key_and_tagged`) ---
+        cat_req = CatalogIngestionRequest(
+            tenant_id="t_ent",
+            kb_id="kb_wh_pruned",
+            platform="databricks",
+            column_graph_mode="key_and_tagged",
+            tables=[
+                CatalogTableSpec(
+                    catalog_name="prod",
+                    schema_name="fin",
+                    table_name="invoices",
+                    acl_groups=["finance_secret"],
+                    comment="Confidential invoices table with secret_audit_code_42.",
+                    columns=[
+                        CatalogColumnSpec(name="invoice_id", data_type="BIGINT", is_primary_key=True),
+                        CatalogColumnSpec(name="customer_id", data_type="STRING"),
+                        CatalogColumnSpec(name="tax_id", data_type="STRING", tags={"pii": "restricted"}),
+                        CatalogColumnSpec(name="notes_text", data_type="STRING"),
+                        CatalogColumnSpec(name="created_ts", data_type="TIMESTAMP"),
+                    ],
+                    foreign_keys=[
+                        CatalogForeignKeySpec(
+                            from_column="customer_id",
+                            to_table="prod.fin.customers",
+                            to_column="customer_id",
+                        )
+                    ],
+                )
+            ],
+            auto_build_graph=True,
+        )
+        code_cat, cat_rep = await _asgi_request(
+            app, "POST", "/v1/catalog/ingest", headers=hdr_w, json_body=cat_req.model_dump()
+        )
+        assert code_cat == 200
+        assert cat_rep["columns_indexed"] == 3  # PK + FK + tagged only
+        assert cat_rep["columns_pruned_from_graph"] == 2  # notes_text + created_ts pruned from graph
+
+        # --- Upgrade 2b: SQL Query-Log Implicit-Join & Lineage Miner ---
+        mine_req = SqlQueryMiningRequest(
+            tenant_id="t_ent",
+            kb_id="kb_sql_history",
+            platform="snowflake",
+            min_observed_count=2,
+            queries=[
+                SqlQueryHistoryRecord(
+                    query_text=(
+                        "CREATE OR REPLACE TABLE gold.fin.rev_rollup AS "
+                        "SELECT i.invoice_id, c.region FROM prod.fin.invoices i "
+                        "INNER JOIN prod.fin.customers c ON i.customer_id = c.customer_id"
+                    ),
+                    execution_count=7,
+                    acl_groups=["public"],
+                )
+            ],
+            auto_build_graph=True,
+        )
+        code_mine, mine_rep = await _asgi_request(
+            app, "POST", "/v1/catalog/mine-sql-history", headers=hdr_w, json_body=mine_req.model_dump()
+        )
+        assert code_mine == 200
+        assert mine_rep["implicit_joins_discovered"] == 1
+        assert mine_rep["lineage_edges_discovered"] >= 2
+
+        all_edges = await svc.graph_store.get_all_edges("t_ent", active_only=True)
+        mined_joins = [
+            e for e in all_edges
+            if e.predicate == "JOINS_WITH" and e.qualifiers.get("discovered_from") == "sql_query_history"
+        ]
+        assert len(mined_joins) >= 1
+        assert mined_joins[0].qualifiers.get("observed_query_count") == 7
+
+        # --- Upgrade 3: Snowflake Key-Pair RS256 JWT + Databricks OAuth/HTTPS Guardrails ---
+        rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_bytes = rsa_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        sf_jwt = DataPlatformCatalogIngestor.generate_snowflake_keypair_jwt(
+            account="acme_prod.us-east-1",
+            user="svc_kg_fabric",
+            private_key_pem=pem_bytes,
+        )
+        decoded = pyjwt.decode(sf_jwt, rsa_key.public_key(), algorithms=["RS256"])
+        assert decoded["sub"] == "ACME_PROD.SVC_KG_FABRIC"
+        assert decoded["iss"].startswith("ACME_PROD.SVC_KG_FABRIC.SHA256:")
+
+        with pytest.raises(ValueError, match="https://"):
+            await DataPlatformCatalogIngestor.fetch_databricks_unity_catalog(
+                host="http://insecure.databricks.com", catalog_name="prod", token="tok"
+            )
+
+        # --- Upgrade 4: Live Zero-Re-Extraction ACL / Grant Sync (`POST /v1/acls/sync`) ---
+        # Public reader initially cannot see `prod.fin.invoices` / `secret_audit_code_42`
+        code_q0, q0 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            headers=hdr_r,
+            json_body={"tenant_id": "t_ent", "query": "What is in prod.fin.invoices secret_audit_code_42?"},
+        )
+        assert code_q0 == 200
+        assert "secret_audit_code_42" not in str(q0.get("chunk_contexts", []))
+
+        # Writer is blocked from `/v1/acls/sync` (admin-only!)
+        code_acl_w, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/acls/sync",
+            headers=hdr_w,
+            json_body={
+                "tenant_id": "t_ent",
+                "grants": [{"kb_id": "kb_wh_pruned", "table_fqn": "prod.fin.invoices", "acl_groups": ["public"]}],
+            },
+        )
+        assert code_acl_w == 403
+
+        # Admin grants `public` access live without re-extracting or rebuilding the graph
+        code_acl_grant, acl_rep = await _asgi_request(
+            app,
+            "POST",
+            "/v1/acls/sync",
+            headers=hdr_adm,
+            json_body={
+                "tenant_id": "t_ent",
+                "grants": [
+                    {
+                        "kb_id": "kb_wh_pruned",
+                        "table_fqn": "prod.fin.invoices",
+                        "acl_groups": ["public", "finance_secret"],
+                    }
+                ],
+            },
+        )
+        assert code_acl_grant == 200
+        assert acl_rep["chunks_updated"] >= 1
+        assert acl_rep["entities_updated"] >= 1
+
+        # Public reader IMMEDIATELY sees `secret_audit_code_42`
+        code_q1, q1 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            headers=hdr_r,
+            json_body={"tenant_id": "t_ent", "query": "What is in prod.fin.invoices secret_audit_code_42?"},
+        )
+        assert code_q1 == 200
+        assert "secret_audit_code_42" in str(q1.get("chunk_contexts", []))
+
+        # Admin revokes `public` back to `finance_secret` -> immediately blocked again!
+        code_acl_rev, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/acls/sync",
+            headers=hdr_adm,
+            json_body={
+                "tenant_id": "t_ent",
+                "grants": [
+                    {
+                        "kb_id": "kb_wh_pruned",
+                        "table_fqn": "prod.fin.invoices",
+                        "acl_groups": ["finance_secret"],
+                    }
+                ],
+            },
+        )
+        assert code_acl_rev == 200
+        code_q2, q2 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            headers=hdr_r,
+            json_body={"tenant_id": "t_ent", "query": "What is in prod.fin.invoices secret_audit_code_42?"},
+        )
+        assert code_q2 == 200
+        assert "secret_audit_code_42" not in str(q2.get("chunk_contexts", []))
+
+        # --- Upgrade 5: Amazon Neptune Strict OpenCypher 9 Dialect Compliance ---
+        neptune = NeptuneOpenCypherGraphAdapter(
+            endpoint_url="https://neptune-verify.local:8182", region_name="us-east-1"
+        )
+        emitted_queries: list[str] = []
+
+        async def _record_cypher(query: str, params: dict[str, Any] | None = None):
+            emitted_queries.append(query)
+            if "count(n) AS cnt" in query:
+                return [{"cnt": 2}]
+            return []
+
+        neptune._run_neptune_cypher = _record_cypher  # type: ignore[method-assign]
+        await neptune.count_entities("t_nep")
+        await neptune.get_entities_by_ids("t_nep", ["e1", "e2"])
+        await neptune.search_entities_indexed("t_nep", "payments-svc-01", limit=5)
+        await neptune.expand_k_hop_subgraph("t_nep", ["e1"], max_hops=2)
+        await neptune.fetch_ego_subgraph("t_nep", ["e1"], max_hops=2)
+
+        assert len(emitted_queries) >= 5
+        forbidden_neo4j5_tokens = ("COUNT {", "CALL {", "elementId(", "apoc.", "CREATE TEXT INDEX")
+        for q in emitted_queries:
+            for bad in forbidden_neo4j5_tokens:
+                assert bad not in q, f"Neo4j-5-only syntax `{bad}` leaked into Neptune OpenCypher query!"
+        assert any("OPTIONAL MATCH (b)-[deg_r:KG_RELATION]-()" in q for q in emitted_queries)
+
+        await svc.close()
+
+    asyncio.run(_run())

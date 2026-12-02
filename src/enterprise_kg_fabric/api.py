@@ -19,7 +19,12 @@ from .auth import (
     reset_current_principal,
     set_current_principal,
 )
-from .catalog_ingestor import CatalogIngestionReport, CatalogIngestionRequest
+from .catalog_ingestor import (
+    CatalogIngestionReport,
+    CatalogIngestionRequest,
+    SqlQueryMiningReport,
+    SqlQueryMiningRequest,
+)
 from .mcp_server import KGFabricMcpServer
 from .models import (
     AnswerabilityCheckRequest,
@@ -107,6 +112,23 @@ class DbtManifestIngestionRequest(BaseModel):
     manifest: dict[str, Any]
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
+
+
+class RefreshCommunitiesRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+
+
+class ACLGrantItem(BaseModel):
+    kb_id: str
+    acl_groups: list[str]
+    doc_id: str | None = None
+    table_fqn: str | None = None
+
+
+class ACLGrantSyncRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    grants: list[ACLGrantItem]
+    refresh_communities: bool = False
 
 
 def _unwrap_principal(value: Any) -> AuthPrincipal | None:
@@ -474,6 +496,40 @@ def create_kg_fabric_app(
             manifest=req.manifest,
             default_acl_groups=req.default_acl_groups,
             auto_build_graph=req.auto_build_graph,
+        )
+
+    @app.post("/v1/catalog/mine-sql-history", response_model=SqlQueryMiningReport)
+    async def mine_sql_query_history(
+        req: SqlQueryMiningRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> SqlQueryMiningReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.ingest_sql_query_history(req)
+
+    @app.post("/v1/graph/communities/refresh")
+    async def refresh_communities(
+        req: RefreshCommunitiesRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.refresh_tenant_communities(tenant_id=tenant)
+
+    @app.post("/v1/acls/sync")
+    async def sync_acls(
+        req: ACLGrantSyncRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "admin")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.sync_acl_grants(
+            tenant_id=tenant,
+            grants=[g.model_dump() for g in req.grants],
+            refresh_communities=req.refresh_communities,
         )
 
     @app.post("/v1/ontology/induce", response_model=OntologyInductionReport)
