@@ -2430,8 +2430,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 # Scrub only what is returned: scrubbing every candidate from every KB was the
                 # largest CPU cost of a search (200 texts scrubbed to return 10).
                 for res in results:
-                    if res.chunk_id in model_rank:
-                        res.text = self._scrub(res.text)
+                    res.text = self._scrub(res.text)
 
         return results
 
