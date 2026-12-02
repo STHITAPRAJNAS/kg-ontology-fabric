@@ -695,7 +695,7 @@ async def main() -> None:
             )
             assert r_mcp_list.status_code == 200
             mcp_tools = r_mcp_list.json()["result"]["tools"]
-            assert len(mcp_tools) == 16
+            assert len(mcp_tools) == 17
 
             r_qual = await client.get(
                 "/v1/quality/report",

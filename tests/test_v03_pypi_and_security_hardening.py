@@ -1816,9 +1816,9 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
         assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
         assert "aurora-secret-merger" not in str(ent_detail)
 
-        # 6. stdio FastMCP server 16-tool parity with HTTP KGFabricMcpServer
+        # 6. stdio FastMCP server 17-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 16
+        assert len(http_tool_names) == 17
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
@@ -2484,7 +2484,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 16
+        assert len(tools) == 17
         await svc.close()
 
     asyncio.run(_run())
@@ -3304,6 +3304,274 @@ def test_enterprise_hyperscale_five_upgrades() -> None:
             for bad in forbidden_neo4j5_tokens:
                 assert bad not in q, f"Neo4j-5-only syntax `{bad}` leaked into Neptune OpenCypher query!"
         assert any("OPTIONAL MATCH (b)-[deg_r:KG_RELATION]-()" in q for q in emitted_queries)
+
+        await svc.close()
+
+    asyncio.run(_run())
+
+
+def test_schema_to_domain_ontology_auto_hydration_and_schema_drift_sync(tmp_path: Any) -> None:
+    """
+    End-to-end verification of true Relational Schema-to-Domain-Ontology Induction & Auto-Hydration:
+      1. Live database auto-hydration via saved `WarehouseConnectorConfig` (`POST /v1/catalog/connectors`
+         & `POST /v1/catalog/connectors/{id}/sync`) against a real physical multi-table SQLite DB.
+      2. Structural archetype classification:
+         - `stg_raw_webhooks_tmp` -> `SKIPPED_STAGING` (excluded from domain TBox)
+         - `dim_customers` (with `valid_from`/`valid_to`) -> `SCD_ENTITY` aligned with existing
+           unstructured document TBox class `EnterpriseCustomer`!
+         - `vip_customers` (shared PK referencing `dim_customers`) -> `VipCustomer --SUBCLASS_OF--> EnterpriseCustomer`
+         - `customer_subscriptions` (composite PK of 2 FKs) -> `ASSOCIATED_VIA_CUSTOMER_SUBSCRIPTIONS` M:N relation
+         - `fct_invoices` (undeclared `billed_to_customer_id` + `amount_usd`) -> `FACT_EVENT` `Invoice`,
+           implicitly infers FK to `dim_customers`, and induces functional `BILLED_TO_CUSTOMER`!
+      3. Cross-platform duplicate table merging & semantic-first priority via MCP `induce_ontology_from_schema`
+         (Databricks `cust_master` + Snowflake/dbt `semantic_models` at confidence=0.99).
+      4. Live DDL schema drift (`DROP TABLE` + `ALTER TABLE ADD COLUMN`) detected automatically on re-sync
+         and via `run_scheduled_sync_cycle()`, retracting dropped table chunks & graph provenance!
+    """
+    import asyncio
+    import sqlite3
+    from enterprise_kg_fabric import (
+        CatalogColumnSpec,
+        CatalogTableSpec,
+        RawDocumentInput,
+        WarehouseConnectorConfig,
+    )
+
+    db_path = tmp_path / "enterprise_erp.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE dim_customers (
+            customer_id TEXT PRIMARY KEY,
+            company_name TEXT NOT NULL,
+            customer_tier TEXT,
+            valid_from TEXT,
+            valid_to TEXT
+        );
+        CREATE TABLE vip_customers (
+            customer_id TEXT PRIMARY KEY,
+            dedicated_tam TEXT NOT NULL,
+            FOREIGN KEY (customer_id) REFERENCES dim_customers(customer_id)
+        );
+        CREATE TABLE subscription_plans (
+            plan_id TEXT PRIMARY KEY,
+            plan_name TEXT NOT NULL
+        );
+        CREATE TABLE customer_subscriptions (
+            customer_id TEXT NOT NULL,
+            plan_id TEXT NOT NULL,
+            created_at TEXT,
+            PRIMARY KEY (customer_id, plan_id),
+            FOREIGN KEY (customer_id) REFERENCES dim_customers(customer_id),
+            FOREIGN KEY (plan_id) REFERENCES subscription_plans(plan_id)
+        );
+        CREATE TABLE fct_invoices (
+            invoice_id TEXT PRIMARY KEY,
+            billed_to_customer_id TEXT NOT NULL,
+            amount_usd DECIMAL(18,2) NOT NULL,
+            created_at TEXT
+        );
+        CREATE TABLE stg_raw_webhooks_tmp (
+            id TEXT PRIMARY KEY,
+            payload TEXT
+        );
+        CREATE TABLE legacy_obsolete_ledger (
+            ledger_id TEXT PRIMARY KEY,
+            obsolete_marker_token_881 TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+            domain_pack="unified",
+        )
+        jwt_secret = "schema-ontology-auto-hydrate-jwt-secret-key-32b!!"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        exp = int(time.time()) + 3600
+        writer_jwt = create_hs256_jwt(
+            {
+                "sub": "data_architect",
+                "tenant_id": "t_schema",
+                "acl_groups": ["public"],
+                "roles": ["reader", "writer"],
+                "exp": exp,
+            },
+            jwt_secret,
+        )
+        hdr_w = {"Authorization": f"Bearer {writer_jwt}"}
+
+        # 1. Seed unstructured SLA doc so TBox already has `EnterpriseCustomer`
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_sla_acme",
+                    kb_id="kb_crm_docs",
+                    tenant_id="t_schema",
+                    domain_tag="crm",
+                    title="Acme Enterprise SLA",
+                    acl_groups=["public"],
+                    content=(
+                        "Enterprise customer Acme-Global-Bank signed SLA contract SLA-Platinum-01 "
+                        "and relies on payment-router-01."
+                    ),
+                )
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="t_schema")
+        await svc.build_or_update_knowledge_graph(tenant_id="t_schema", incremental=True)
+
+        # 2. Register saved WarehouseConnectorConfig & run initial auto-hydration + domain ontology induction
+        conn_cfg = WarehouseConnectorConfig(
+            connector_id="erp_sqlite",
+            tenant_id="t_schema",
+            kb_id="kb_erp_warehouse",
+            platform="sqlite",
+            catalog_name="erp_prod",
+            schema_names=["main"],
+            sqlite_path=str(db_path),
+            induce_domain_ontology=True,
+            include_staging_tables=False,
+        )
+        code_reg, _ = await _asgi_request(
+            app, "POST", "/v1/catalog/connectors", headers=hdr_w, json_body=conn_cfg.model_dump()
+        )
+        assert code_reg == 200
+
+        code_list, conn_list = await _asgi_request(
+            app, "GET", "/v1/catalog/connectors", params={"tenant_id": "t_schema"}, headers=hdr_w
+        )
+        assert code_list == 200 and len(conn_list) == 1
+
+        code_sync1, sync1 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/catalog/connectors/erp_sqlite/sync",
+            params={"tenant_id": "t_schema"},
+            headers=hdr_w,
+        )
+        assert code_sync1 == 200
+        assert sync1["tables_crawled"] == 7
+        assert len(sync1["tables_added"]) == 7
+        assert sync1["domain_classes_induced"] >= 4
+        assert sync1["implicit_fks_inferred"] >= 1
+
+        # Verify rich domain TBox classes & semantic relations!
+        tbox = await svc.load_or_get_tbox("t_schema")
+        assert "EnterpriseCustomer" in tbox.classes  # dim_customers aligned into EnterpriseCustomer!
+        assert "dim_customers" in tbox.classes["EnterpriseCustomer"].synonyms
+        assert "VipCustomer" in tbox.classes
+        assert "SubscriptionPlan" in tbox.classes
+        assert "Invoice" in tbox.classes
+        # Staging table & M:N join table MUST NOT become spurious domain classes!
+        assert "StgRawWebhooksTmp" not in tbox.classes
+        assert "RawWebhooksTmp" not in tbox.classes
+        assert "CustomerSubscription" not in tbox.classes
+
+        assert "BILLED_TO_CUSTOMER" in tbox.relations
+        assert tbox.relations["BILLED_TO_CUSTOMER"].is_functional is True
+        assert "EnterpriseCustomer" in tbox.relations["BILLED_TO_CUSTOMER"].range_classes
+        assert "ASSOCIATED_VIA_CUSTOMER_SUBSCRIPTIONS" in tbox.relations
+        assert "SUBCLASS_OF" in tbox.relations
+
+        # 3. Cross-platform duplicate table merging + semantic-first priority via MCP `induce_ontology_from_schema`
+        code_mcp, mcp_onto = await _asgi_request(
+            app,
+            "POST",
+            "/v1/mcp/call",
+            headers=hdr_w,
+            json_body={
+                "tool_name": "induce_ontology_from_schema",
+                "arguments": {
+                    "tenant_id": "t_schema",
+                    "kb_id": "kb_databricks_crm",
+                    "platform": "databricks",
+                    "tables": [
+                        CatalogTableSpec(
+                            catalog_name="dbx_gold",
+                            schema_name="crm",
+                            table_name="cust_master",
+                            columns=[
+                                CatalogColumnSpec(name="cust_id", data_type="STRING", is_primary_key=True),
+                                CatalogColumnSpec(name="legal_name", data_type="STRING", nullable=False),
+                            ],
+                        ).model_dump(),
+                        CatalogTableSpec(
+                            catalog_name="dbx_gold",
+                            schema_name="sales",
+                            table_name="dim_customers",
+                            columns=[
+                                CatalogColumnSpec(name="customer_id", data_type="STRING", is_primary_key=True),
+                            ],
+                        ).model_dump(),
+                    ],
+                    "semantic_models": [
+                        {
+                            "name": "orders_semantic",
+                            "table": "fct_orders",
+                            "description": "Certified MetricFlow Order semantic model",
+                            "entities": [
+                                {"name": "order", "type": "primary", "expr": "order_id"},
+                                {"name": "customer", "type": "foreign", "expr": "customer_id"},
+                            ],
+                            "measures": [{"name": "net_gmv_usd"}],
+                        }
+                    ],
+                },
+            },
+        )
+        assert code_mcp == 200
+        res_onto = mcp_onto["result"]
+        assert res_onto["cross_platform_tables_merged"] >= 1
+        assert "EnterpriseCustomer" in res_onto["aligned_with_existing_tbox_classes"]
+        tbox2 = await svc.load_or_get_tbox("t_schema")
+        assert "Order" in tbox2.classes and tbox2.classes["Order"].confidence == 0.99
+
+        # 4. Mutate physical SQLite schema (DROP TABLE + ADD COLUMN) & verify drift detection + retraction!
+        conn2 = sqlite3.connect(str(db_path))
+        conn2.executescript(
+            """
+            DROP TABLE legacy_obsolete_ledger;
+            ALTER TABLE dim_customers ADD COLUMN tax_vat_code TEXT;
+            """
+        )
+        conn2.commit()
+        conn2.close()
+
+        code_sync2, sync2 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/catalog/connectors/erp_sqlite/sync",
+            params={"tenant_id": "t_schema"},
+            headers=hdr_w,
+        )
+        assert code_sync2 == 200
+        assert "erp_prod.main.legacy_obsolete_ledger" in sync2["tables_dropped"]
+        assert sync2["columns_added"].get("erp_prod.main.dim_customers") == ["tax_vat_code"]
+        assert sync2["retracted_dropped_table_docs"] >= 1
+
+        # Dropped table column `obsolete_marker_token_881` is completely retracted from search!
+        code_q, q_after = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            headers=hdr_w,
+            json_body={"tenant_id": "t_schema", "query": "Where is obsolete_marker_token_881?"},
+        )
+        assert code_q == 200
+        assert "obsolete_marker_token_881" not in str(q_after.get("chunk_contexts", []))
+
+        # 5. Scheduled sync cycle automatically runs enabled warehouse connectors too!
+        cycle_summary = await svc.run_scheduled_sync_cycle(tenant_ids=["t_schema"])
+        assert "erp_sqlite" in cycle_summary["tenants_synced"]["t_schema"]["connectors_synced"]
 
         await svc.close()
 

@@ -27,9 +27,16 @@ from .auth import AuthEnforcer, get_current_principal
 from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
+    ConnectorSyncReport,
     DataPlatformCatalogIngestor,
     SqlQueryMiningReport,
     SqlQueryMiningRequest,
+    WarehouseConnectorConfig,
+)
+from .schema_ontology_inducer import (
+    RelationalSchemaOntologyInducer,
+    SchemaOntologyInductionRequest,
+    SchemaOntologyInductionResult,
 )
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .entity_resolution import CrossKBEntityResolver
@@ -213,6 +220,7 @@ class EnterpriseKGOntologyService:
             "quality_audits_total": 0,
         }
         self._last_quality_scores: dict[str, float] = {}
+        self._warehouse_connectors: dict[tuple[str, str], WarehouseConnectorConfig] = {}
         self._principal_enforcer = AuthEnforcer()
 
     def _enforce_service_principal(
@@ -366,7 +374,8 @@ class EnterpriseKGOntologyService:
                 target_tenants = list(tenant_ids)
             else:
                 kbs = await self.vector_store.list_registered_kbs(tenant_id=None)
-                target_tenants = sorted({kb.tenant_id for kb in kbs})
+                conn_tenants = {tid for (tid, _) in self._warehouse_connectors.keys()}
+                target_tenants = sorted({kb.tenant_id for kb in kbs} | conn_tenants)
 
             synced: dict[str, Any] = {}
             skipped_locked: list[str] = []
@@ -377,6 +386,17 @@ class EnterpriseKGOntologyService:
                     skipped_locked.append(tid)
                     continue
                 try:
+                    connector_reports: dict[str, Any] = {}
+                    for (ctid, cid), ccfg in list(self._warehouse_connectors.items()):
+                        if ctid == tid and ccfg.enabled:
+                            crep = await self.sync_warehouse_connector(
+                                tenant_id=tid, connector_id=cid, auto_build_graph=False
+                            )
+                            connector_reports[cid] = {
+                                "tables_crawled": crep.tables_crawled,
+                                "tables_added": crep.tables_added,
+                                "tables_dropped": crep.tables_dropped,
+                            }
                     tbox = await self.vector_store.load_tbox(tid)
                     if tbox is None and tid not in self._tboxes:
                         await self.induce_and_align_ontology(tenant_id=tid)
@@ -390,6 +410,7 @@ class EnterpriseKGOntologyService:
                         "status": job.status.value,
                         "delta_chunks": job.report.delta_chunks_extracted if job.report else 0,
                         "dlq_count": job.dlq_count,
+                        "connectors_synced": connector_reports,
                     }
                 finally:
                     await self.vector_store.release_advisory_lock(lock_key)
@@ -834,8 +855,9 @@ class EnterpriseKGOntologyService:
         manifest: dict[str, Any],
         default_acl_groups: list[str] | None = None,
         auto_build_graph: bool = True,
+        induce_domain_ontology: bool = False,
     ) -> CatalogIngestionReport:
-        """Parses a dbt `manifest.json` payload and ingests models, columns, and DAG lineage."""
+        """Parses a dbt `manifest.json` payload and ingests models, columns, DAG lineage, and optional domain ontology."""
         tables = DataPlatformCatalogIngestor.from_dbt_manifest(
             manifest=manifest,
             default_acl_groups=default_acl_groups,
@@ -846,9 +868,223 @@ class EnterpriseKGOntologyService:
             platform="dbt",
             tables=tables,
             default_acl_groups=list(default_acl_groups or ["public"]),
-            auto_build_graph=auto_build_graph,
+            auto_build_graph=auto_build_graph and not induce_domain_ontology,
         )
-        return await self.ingest_data_platform_catalog(req)
+        rep = await self.ingest_data_platform_catalog(req)
+        if induce_domain_ontology and tables:
+            sem_models = DataPlatformCatalogIngestor.extract_dbt_semantic_models(manifest)
+            onto_res = await self.induce_ontology_from_schema(
+                SchemaOntologyInductionRequest(
+                    tenant_id=tenant_id,
+                    kb_id=f"{kb_id}_domain_onto",
+                    platform="dbt",
+                    tables=tables,
+                    semantic_models=sem_models,
+                    default_acl_groups=list(default_acl_groups or ["public"]),
+                    auto_build_graph=auto_build_graph,
+                )
+            )
+            rep.tbox_classes_added += onto_res.domain_classes_induced
+            rep.tbox_relations_added += onto_res.domain_relations_induced
+            rep.graph_entities_total = onto_res.graph_entities_total or rep.graph_entities_total
+            rep.graph_edges_total = onto_res.graph_edges_total or rep.graph_edges_total
+        return rep
+
+    async def induce_ontology_from_schema(
+        self,
+        request: SchemaOntologyInductionRequest,
+    ) -> SchemaOntologyInductionResult:
+        """
+        Bootstraps a business domain ontology (`Customer`, `Invoice`, `HAS_CUSTOMER`,
+        `BILLED_TO_CUSTOMER`, M:N associative relations, shared-PK subtypes) directly from
+        relational table schemas (Databricks, Snowflake, Postgres, SQLite, dbt) and aligns
+        it with existing unstructured document TBox concepts.
+        """
+        with _otel_span("kg_fabric.induce_ontology_from_schema"):
+            safe_tenant, _ = self._enforce_service_principal(
+                request.tenant_id, required_role="writer"
+            )
+            scoped_req = request.model_copy(update={"tenant_id": safe_tenant})
+
+            tbox = await self.load_or_get_tbox(safe_tenant)
+            cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
+            for cname, cdef in cat_classes.items():
+                tbox.classes.setdefault(cname, cdef)
+            for rname, rdef in cat_relations.items():
+                tbox.relations.setdefault(rname, rdef)
+
+            induced_classes, induced_relations, docs, ind_res = (
+                RelationalSchemaOntologyInducer.induce_from_schema(scoped_req, tbox)
+            )
+
+            for cname, cdef in induced_classes.items():
+                tbox.classes[cname] = cdef
+                for syn in [cname] + list(cdef.synonyms):
+                    norm = syn.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+                    if norm:
+                        tbox.class_alias_to_canonical[norm] = cname
+            for rname, rdef in induced_relations.items():
+                tbox.relations[rname] = rdef
+                for syn in [rname] + list(rdef.synonyms):
+                    norm = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                    if norm:
+                        tbox.relation_alias_to_canonical[norm] = rname
+
+            tbox.updated_at = utc_now_iso()
+            self._tboxes[safe_tenant] = tbox
+            await self.vector_store.save_tbox(tbox)
+            await self.graph_store.persist_ontology_tbox(tbox)
+
+            created_chunks = await self.ingest_raw_documents(docs) if docs else []
+            ind_res.chunks_created = len(created_chunks)
+
+            if scoped_req.auto_build_graph and created_chunks:
+                build_rep = await self.build_or_update_knowledge_graph(
+                    tenant_id=safe_tenant, incremental=True
+                )
+                ind_res.graph_entities_total = build_rep.canonical_entities_after_er
+                ind_res.graph_edges_total = build_rep.active_edges_upserted
+
+            return ind_res
+
+    # -------------------------------------------------------------------------
+    # Saved Warehouse Connectors & Automatic Schema-Drift Sync
+    # -------------------------------------------------------------------------
+
+    async def register_warehouse_connector(
+        self,
+        config: WarehouseConnectorConfig,
+    ) -> WarehouseConnectorConfig:
+        safe_tenant, _ = self._enforce_service_principal(config.tenant_id, required_role="writer")
+        scoped = config.model_copy(update={"tenant_id": safe_tenant})
+        if scoped.platform == "sqlite" and scoped.sqlite_path:
+            from pathlib import Path as _P
+
+            if ".." in _P(scoped.sqlite_path).parts:
+                raise ValueError("Path traversal ('..') is forbidden in sqlite_path.")
+        self._warehouse_connectors[(safe_tenant, scoped.connector_id)] = scoped
+        return scoped
+
+    async def list_warehouse_connectors(
+        self, tenant_id: str = "enterprise_default"
+    ) -> list[WarehouseConnectorConfig]:
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
+        return [
+            cfg
+            for (tid, _), cfg in sorted(self._warehouse_connectors.items())
+            if tid == safe_tenant
+        ]
+
+    async def delete_warehouse_connector(
+        self, tenant_id: str, connector_id: str
+    ) -> bool:
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+        return self._warehouse_connectors.pop((safe_tenant, connector_id), None) is not None
+
+    async def sync_warehouse_connector(
+        self,
+        tenant_id: str,
+        connector_id: str,
+        auto_build_graph: bool = True,
+    ) -> ConnectorSyncReport:
+        """
+        Crawls a registered data platform (`databricks`, `snowflake`, `postgres`, `sqlite`),
+        diffs live schema against `last_schema_snapshot` to detect added/dropped tables & columns,
+        retracts dropped tables from `pgvector` and Neo4j/Neptune, and auto-hydrates BOTH
+        physical catalog metadata AND domain ontology concepts!
+        """
+        with _otel_span("kg_fabric.sync_warehouse_connector"):
+            safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+            conn = self._warehouse_connectors.get((safe_tenant, connector_id))
+            if conn is None:
+                raise KeyError(f"Warehouse connector '{connector_id}' not found for tenant '{safe_tenant}'.")
+
+            live_tables = await DataPlatformCatalogIngestor.crawl_connector(conn)
+            new_snapshot: dict[str, list[str]] = {
+                t.fqn: sorted(c.name for c in t.columns) for t in live_tables
+            }
+            old_snapshot = conn.last_schema_snapshot or {}
+
+            tables_added = sorted(set(new_snapshot.keys()) - set(old_snapshot.keys()))
+            tables_dropped = sorted(set(old_snapshot.keys()) - set(new_snapshot.keys()))
+            columns_added: dict[str, list[str]] = {}
+            columns_dropped: dict[str, list[str]] = {}
+            for fqn in sorted(set(new_snapshot.keys()) & set(old_snapshot.keys())):
+                added_c = sorted(set(new_snapshot[fqn]) - set(old_snapshot[fqn]))
+                dropped_c = sorted(set(old_snapshot[fqn]) - set(new_snapshot[fqn]))
+                if added_c:
+                    columns_added[fqn] = added_c
+                if dropped_c:
+                    columns_dropped[fqn] = dropped_c
+
+            # Retract dropped table documents & graph provenance so stale tables/columns vanish cleanly
+            retracted_docs = 0
+            onto_kb_id = f"{conn.kb_id}_domain_onto"
+            for dropped_fqn in tables_dropped:
+                slug = dropped_fqn.replace(".", "_")
+                cat_doc_id = f"cat_{conn.platform}_{slug}"
+                onto_doc_id = f"schema_onto_{conn.platform}_{slug}"
+                res_cat = await self.delete_document(safe_tenant, conn.kb_id, cat_doc_id)
+                if res_cat.get("chunks_removed", 0) > 0:
+                    retracted_docs += 1
+                if conn.induce_domain_ontology:
+                    res_onto = await self.delete_document(safe_tenant, onto_kb_id, onto_doc_id)
+                    if res_onto.get("chunks_removed", 0) > 0:
+                        retracted_docs += 1
+
+            # Ingest live physical catalog
+            await self.ingest_data_platform_catalog(
+                CatalogIngestionRequest(
+                    tenant_id=safe_tenant,
+                    kb_id=conn.kb_id,
+                    platform=conn.platform,
+                    tables=live_tables,
+                    default_acl_groups=conn.default_acl_groups,
+                    column_graph_mode=conn.column_graph_mode,
+                    auto_build_graph=auto_build_graph and not conn.induce_domain_ontology,
+                )
+            )
+
+            domain_classes = 0
+            domain_relations = 0
+            implicit_fks = 0
+            if conn.induce_domain_ontology and live_tables:
+                onto_rep = await self.induce_ontology_from_schema(
+                    SchemaOntologyInductionRequest(
+                        tenant_id=safe_tenant,
+                        kb_id=onto_kb_id,
+                        platform=conn.platform,
+                        tables=live_tables,
+                        include_staging_tables=conn.include_staging_tables,
+                        default_acl_groups=conn.default_acl_groups,
+                        auto_build_graph=auto_build_graph,
+                    )
+                )
+                domain_classes = onto_rep.domain_classes_induced
+                domain_relations = onto_rep.domain_relations_induced
+                implicit_fks = onto_rep.implicit_fks_inferred
+
+            synced_iso = utc_now_iso()
+            conn.last_synced_at = synced_iso
+            conn.last_schema_snapshot = new_snapshot
+            self._warehouse_connectors[(safe_tenant, connector_id)] = conn
+
+            return ConnectorSyncReport(
+                connector_id=connector_id,
+                tenant_id=safe_tenant,
+                kb_id=conn.kb_id,
+                platform=conn.platform,
+                synced_at=synced_iso,
+                tables_crawled=len(live_tables),
+                tables_added=tables_added,
+                tables_dropped=tables_dropped,
+                columns_added=columns_added,
+                columns_dropped=columns_dropped,
+                retracted_dropped_table_docs=retracted_docs,
+                domain_classes_induced=domain_classes,
+                domain_relations_induced=domain_relations,
+                implicit_fks_inferred=implicit_fks,
+            )
 
     async def load_or_get_tbox(self, tenant_id: str = "enterprise_default") -> EnterpriseCompiledTBox:
         """

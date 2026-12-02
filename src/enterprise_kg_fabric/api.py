@@ -22,8 +22,14 @@ from .auth import (
 from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
+    ConnectorSyncReport,
     SqlQueryMiningReport,
     SqlQueryMiningRequest,
+    WarehouseConnectorConfig,
+)
+from .schema_ontology_inducer import (
+    SchemaOntologyInductionRequest,
+    SchemaOntologyInductionResult,
 )
 from .mcp_server import KGFabricMcpServer
 from .models import (
@@ -112,6 +118,7 @@ class DbtManifestIngestionRequest(BaseModel):
     manifest: dict[str, Any]
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
+    induce_domain_ontology: bool = False
 
 
 class RefreshCommunitiesRequest(BaseModel):
@@ -496,7 +503,75 @@ def create_kg_fabric_app(
             manifest=req.manifest,
             default_acl_groups=req.default_acl_groups,
             auto_build_graph=req.auto_build_graph,
+            induce_domain_ontology=req.induce_domain_ontology,
         )
+
+    @app.post("/v1/catalog/induce-ontology", response_model=SchemaOntologyInductionResult)
+    async def induce_schema_ontology(
+        req: SchemaOntologyInductionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> SchemaOntologyInductionResult:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.induce_ontology_from_schema(req)
+
+    @app.post("/v1/catalog/connectors", response_model=WarehouseConnectorConfig)
+    async def register_connector(
+        req: WarehouseConnectorConfig,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> WarehouseConnectorConfig:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.register_warehouse_connector(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/catalog/connectors", response_model=list[WarehouseConnectorConfig])
+    async def list_connectors(
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[WarehouseConnectorConfig]:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        return await svc.list_warehouse_connectors(tenant)
+
+    @app.post("/v1/catalog/connectors/{connector_id}/sync", response_model=ConnectorSyncReport)
+    async def sync_connector(
+        connector_id: str,
+        tenant_id: str = "enterprise_default",
+        auto_build_graph: bool = True,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> ConnectorSyncReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        try:
+            return await svc.sync_warehouse_connector(
+                tenant_id=tenant,
+                connector_id=connector_id,
+                auto_build_graph=auto_build_graph,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/v1/catalog/connectors/{connector_id}")
+    async def delete_connector(
+        connector_id: str,
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        removed = await svc.delete_warehouse_connector(tenant, connector_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Connector '{connector_id}' not found.")
+        return {"deleted": True, "connector_id": connector_id, "tenant_id": tenant}
 
     @app.post("/v1/catalog/mine-sql-history", response_model=SqlQueryMiningReport)
     async def mine_sql_query_history(

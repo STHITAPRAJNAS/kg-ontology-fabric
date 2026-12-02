@@ -12,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import os
 import re
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 from pydantic import BaseModel, Field
@@ -142,6 +145,61 @@ class SqlQueryMiningReport(BaseModel):
     chunks_created: int
     graph_entities_total: int = 0
     graph_edges_total: int = 0
+
+
+class WarehouseConnectorConfig(BaseModel):
+    """
+    Saved Data Platform Auto-Hydration Connector Config (zero plaintext credentials — stores
+    env-var references only so secrets never touch DB rows or REST responses).
+    """
+
+    connector_id: str
+    tenant_id: str = "enterprise_default"
+    kb_id: str = "kb_warehouse_auto"
+    platform: Literal["databricks", "snowflake", "postgres", "sqlite"] = "databricks"
+    host_or_dsn_env: str = Field(
+        default="",
+        description="Env var holding Databricks https:// workspace URL or PostgreSQL DSN",
+    )
+    token_or_password_env: str = Field(
+        default="",
+        description="Env var holding Databricks PAT, Snowflake password/PEM key, or DB password",
+    )
+    client_id_env: str = ""
+    client_secret_env: str = ""
+    account: str = ""
+    user: str = ""
+    warehouse: str = "COMPUTE_WH"
+    catalog_name: str = "main"
+    schema_names: list[str] = Field(default_factory=list)
+    sqlite_path: str = Field(
+        default="",
+        description="Local SQLite file path when platform='sqlite' (no '..' traversal allowed)",
+    )
+    induce_domain_ontology: bool = True
+    include_staging_tables: bool = False
+    column_graph_mode: Literal["all", "key_and_tagged", "none"] = "key_and_tagged"
+    default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    enabled: bool = True
+    last_synced_at: str | None = None
+    last_schema_snapshot: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class ConnectorSyncReport(BaseModel):
+    connector_id: str
+    tenant_id: str
+    kb_id: str
+    platform: str
+    synced_at: str
+    tables_crawled: int
+    tables_added: list[str] = Field(default_factory=list)
+    tables_dropped: list[str] = Field(default_factory=list)
+    columns_added: dict[str, list[str]] = Field(default_factory=dict)
+    columns_dropped: dict[str, list[str]] = Field(default_factory=dict)
+    retracted_dropped_table_docs: int = 0
+    domain_classes_induced: int = 0
+    domain_relations_induced: int = 0
+    implicit_fks_inferred: int = 0
 
 
 _SAFE_SQL_IDENT = re.compile(r"^[A-Za-z0-9_.\-$]{1,128}$")
@@ -581,20 +639,13 @@ class DataPlatformCatalogIngestor:
                 continue
             fqn = f"{cat}.{sch}.{name}"
             props = raw.get("properties") if isinstance(raw.get("properties"), dict) else {}
-            cols: list[CatalogColumnSpec] = []
-            for c in raw.get("columns") or []:
-                if not isinstance(c, dict) or not c.get("name"):
-                    continue
-                cols.append(
-                    CatalogColumnSpec(
-                        name=str(c["name"]),
-                        data_type=str(c.get("type_text") or c.get("type_name") or "STRING"),
-                        nullable=bool(c.get("nullable", True)),
-                        comment=str(c.get("comment") or ""),
-                    )
-                )
+            pk_col_names: set[str] = set()
             fks: list[CatalogForeignKeySpec] = []
             for con in raw.get("table_constraints") or []:
+                pk_def = con.get("primary_key_constraint") if isinstance(con, dict) else None
+                if isinstance(pk_def, dict):
+                    for pc in pk_def.get("child_columns") or []:
+                        pk_col_names.add(str(pc).lower())
                 fk_def = con.get("foreign_key_constraint") if isinstance(con, dict) else None
                 if isinstance(fk_def, dict):
                     child_cols = fk_def.get("child_columns") or []
@@ -609,6 +660,20 @@ class DataPlatformCatalogIngestor:
                                 constraint_name=str(fk_def.get("name") or ""),
                             )
                         )
+            cols: list[CatalogColumnSpec] = []
+            for c in raw.get("columns") or []:
+                if not isinstance(c, dict) or not c.get("name"):
+                    continue
+                c_name = str(c["name"])
+                cols.append(
+                    CatalogColumnSpec(
+                        name=c_name,
+                        data_type=str(c.get("type_text") or c.get("type_name") or "STRING"),
+                        nullable=bool(c.get("nullable", True)),
+                        is_primary_key=c_name.lower() in pk_col_names or bool(c.get("is_primary_key", False)),
+                        comment=str(c.get("comment") or ""),
+                    )
+                )
             comp_tags = [
                 t.strip()
                 for t in str(props.get("compliance") or props.get("compliance_tags") or "").split(",")
@@ -1284,3 +1349,266 @@ class DataPlatformCatalogIngestor:
             columns_rows=c_rows,
             default_acl_groups=default_acl_groups,
         )
+
+    @staticmethod
+    def extract_dbt_semantic_models(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+        """Extracts dbt MetricFlow `semantic_models` from `manifest.json` for semantic-first ontology induction."""
+        raw_sm = manifest.get("semantic_models")
+        if isinstance(raw_sm, dict):
+            return [v for v in raw_sm.values() if isinstance(v, dict)]
+        if isinstance(raw_sm, list):
+            return [v for v in raw_sm if isinstance(v, dict)]
+        return []
+
+    @classmethod
+    async def fetch_postgres_catalog(
+        cls,
+        dsn: str,
+        catalog_name: str = "postgres",
+        schema_names: Sequence[str] | None = None,
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Read-only PostgreSQL `information_schema` auto-hydrator: crawls tables, typed columns,
+        primary keys, and foreign keys while automatically excluding internal KG Fabric tables.
+        """
+        import asyncpg  # type: ignore[import-not-found]
+
+        internal_skip = {
+            "unified_rag_chunks",
+            "kb_federation_registry",
+            "kb_ingestion_watermarks",
+            "canonical_entity_embeddings",
+            "enterprise_tbox_registry",
+            "kg_sync_jobs",
+            "kg_dlq_chunks",
+            "kg_community_summaries",
+        }
+        schemas = list(schema_names or ["public"])
+        for s in schemas:
+            if not _SAFE_SQL_IDENT.match(s):
+                raise ValueError(f"Invalid PostgreSQL schema identifier: {s}")
+
+        conn = await asyncpg.connect(dsn=dsn)
+        try:
+            t_rows = await conn.fetch(
+                """
+                SELECT table_schema, table_name, table_type
+                FROM information_schema.tables
+                WHERE table_schema = ANY($1::text[])
+                  AND table_type IN ('BASE TABLE', 'VIEW')
+                ORDER BY table_schema, table_name
+                """,
+                schemas,
+            )
+            c_rows = await conn.fetch(
+                """
+                SELECT table_schema, table_name, column_name, data_type, is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = ANY($1::text[])
+                ORDER BY table_schema, table_name, ordinal_position
+                """,
+                schemas,
+            )
+            pk_rows = await conn.fetch(
+                """
+                SELECT tc.table_schema, tc.table_name, kcu.column_name
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu
+                  ON tc.constraint_name = kcu.constraint_name
+                 AND tc.table_schema = kcu.table_schema
+                WHERE tc.constraint_type = 'PRIMARY KEY'
+                  AND tc.table_schema = ANY($1::text[])
+                """,
+                schemas,
+            )
+            fk_rows = await conn.fetch(
+                """
+                SELECT tc.constraint_name,
+                       tc.table_schema AS from_schema,
+                       tc.table_name AS from_table,
+                       kcu.column_name AS from_column,
+                       ccu.table_schema AS to_schema,
+                       ccu.table_name AS to_table,
+                       ccu.column_name AS to_column
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu
+                  ON tc.constraint_name = kcu.constraint_name
+                 AND tc.table_schema = kcu.table_schema
+                JOIN information_schema.constraint_column_usage ccu
+                  ON ccu.constraint_name = tc.constraint_name
+                WHERE tc.constraint_type = 'FOREIGN KEY'
+                  AND tc.table_schema = ANY($1::text[])
+                """,
+                schemas,
+            )
+        finally:
+            await conn.close()
+
+        pk_set = {(str(r["table_schema"]), str(r["table_name"]), str(r["column_name"])) for r in pk_rows}
+        cols_map: dict[tuple[str, str], list[CatalogColumnSpec]] = {}
+        for r in c_rows:
+            key = (str(r["table_schema"]), str(r["table_name"]))
+            cname = str(r["column_name"])
+            cols_map.setdefault(key, []).append(
+                CatalogColumnSpec(
+                    name=cname,
+                    data_type=str(r["data_type"]).upper(),
+                    nullable=str(r["is_nullable"]).upper() == "YES",
+                    is_primary_key=(key[0], key[1], cname) in pk_set,
+                )
+            )
+        fks_map: dict[tuple[str, str], list[CatalogForeignKeySpec]] = {}
+        for r in fk_rows:
+            key = (str(r["from_schema"]), str(r["from_table"]))
+            fks_map.setdefault(key, []).append(
+                CatalogForeignKeySpec(
+                    from_column=str(r["from_column"]),
+                    to_table=f"{catalog_name}.{r['to_schema']}.{r['to_table']}",
+                    to_column=str(r["to_column"]),
+                    constraint_name=str(r["constraint_name"]),
+                )
+            )
+
+        specs: list[CatalogTableSpec] = []
+        for r in t_rows:
+            sch = str(r["table_schema"])
+            tname = str(r["table_name"])
+            if tname.lower() in internal_skip:
+                continue
+            specs.append(
+                CatalogTableSpec(
+                    catalog_name=catalog_name,
+                    schema_name=sch,
+                    table_name=tname,
+                    table_type=str(r["table_type"]),
+                    acl_groups=list(default_acl_groups or ["public"]),
+                    columns=cols_map.get((sch, tname), []),
+                    foreign_keys=fks_map.get((sch, tname), []),
+                )
+            )
+        return specs
+
+    @classmethod
+    async def fetch_sqlite_catalog(
+        cls,
+        sqlite_path: str | Path,
+        catalog_name: str = "sqlite_db",
+        schema_name: str = "main",
+        default_acl_groups: list[str] | None = None,
+    ) -> list[CatalogTableSpec]:
+        """
+        Read-only SQLite `PRAGMA` auto-hydrator: inspects live tables, column types,
+        `pk` flags, and `PRAGMA foreign_key_list` relationships with zero external dependencies.
+        """
+        raw_str = str(sqlite_path).strip()
+        if not raw_str or ".." in Path(raw_str).parts:
+            raise ValueError("Invalid SQLite path (path traversal '..' is forbidden).")
+        db_file = Path(raw_str)
+        if not db_file.exists():
+            raise FileNotFoundError(f"SQLite database file not found: {db_file}")
+
+        def _sync_introspect() -> list[CatalogTableSpec]:
+            conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT name, type FROM sqlite_master "
+                    "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                )
+                tables = cur.fetchall()
+                out: list[CatalogTableSpec] = []
+                for tname, ttype in tables:
+                    if not _SAFE_SQL_IDENT.match(str(tname)):
+                        continue
+                    cur.execute(f'PRAGMA table_info("{tname}")')
+                    cols: list[CatalogColumnSpec] = []
+                    for _cid, cname, ctype, notnull, _dflt, pk_idx in cur.fetchall():
+                        cols.append(
+                            CatalogColumnSpec(
+                                name=str(cname),
+                                data_type=str(ctype or "TEXT").upper(),
+                                nullable=(int(notnull or 0) == 0 and int(pk_idx or 0) == 0),
+                                is_primary_key=int(pk_idx or 0) > 0,
+                            )
+                        )
+                    fks: list[CatalogForeignKeySpec] = []
+                    if str(ttype).lower() == "table":
+                        cur.execute(f'PRAGMA foreign_key_list("{tname}")')
+                        for fk_row in cur.fetchall():
+                            # (id, seq, table, from, to, on_update, on_delete, match)
+                            ref_tbl = str(fk_row[2])
+                            from_col = str(fk_row[3])
+                            to_col = str(fk_row[4] or "id")
+                            fks.append(
+                                CatalogForeignKeySpec(
+                                    from_column=from_col,
+                                    to_table=f"{catalog_name}.{schema_name}.{ref_tbl}",
+                                    to_column=to_col,
+                                    constraint_name=f"fk_{tname}_{from_col}",
+                                )
+                            )
+                    out.append(
+                        CatalogTableSpec(
+                            catalog_name=catalog_name,
+                            schema_name=schema_name,
+                            table_name=str(tname),
+                            table_type=str(ttype).upper(),
+                            acl_groups=list(default_acl_groups or ["public"]),
+                            columns=cols,
+                            foreign_keys=fks,
+                        )
+                    )
+                return out
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(_sync_introspect)
+
+    @classmethod
+    async def crawl_connector(cls, connector: WarehouseConnectorConfig) -> list[CatalogTableSpec]:
+        """Dispatches a saved `WarehouseConnectorConfig` to its platform crawler using env-var secrets."""
+        host_or_dsn = os.getenv(connector.host_or_dsn_env, "").strip() if connector.host_or_dsn_env else ""
+        secret = os.getenv(connector.token_or_password_env, "").strip() if connector.token_or_password_env else ""
+        cid = os.getenv(connector.client_id_env, "").strip() if connector.client_id_env else ""
+        csec = os.getenv(connector.client_secret_env, "").strip() if connector.client_secret_env else ""
+
+        if connector.platform == "databricks":
+            return await cls.fetch_databricks_unity_catalog(
+                host=host_or_dsn,
+                catalog_name=connector.catalog_name,
+                token=secret or None,
+                client_id=cid or None,
+                client_secret=csec or None,
+                schema_names=connector.schema_names or None,
+                default_acl_groups=connector.default_acl_groups,
+            )
+        if connector.platform == "snowflake":
+            is_pem = "BEGIN PRIVATE KEY" in secret or "BEGIN RSA PRIVATE KEY" in secret
+            return await cls.fetch_snowflake_catalog(
+                account=connector.account,
+                user=connector.user,
+                database=connector.catalog_name,
+                password=None if is_pem else (secret or None),
+                private_key_pem=secret if is_pem else None,
+                warehouse=connector.warehouse,
+                schema_name=connector.schema_names[0] if connector.schema_names else None,
+                default_acl_groups=connector.default_acl_groups,
+            )
+        if connector.platform == "postgres":
+            if not host_or_dsn:
+                raise ValueError(f"Env var '{connector.host_or_dsn_env}' for Postgres DSN is empty.")
+            return await cls.fetch_postgres_catalog(
+                dsn=host_or_dsn,
+                catalog_name=connector.catalog_name,
+                schema_names=connector.schema_names or ["public"],
+                default_acl_groups=connector.default_acl_groups,
+            )
+        if connector.platform == "sqlite":
+            return await cls.fetch_sqlite_catalog(
+                sqlite_path=connector.sqlite_path,
+                catalog_name=connector.catalog_name,
+                schema_name=connector.schema_names[0] if connector.schema_names else "main",
+                default_acl_groups=connector.default_acl_groups,
+            )
+        raise ValueError(f"Unsupported connector platform: {connector.platform}")

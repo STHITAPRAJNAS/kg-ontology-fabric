@@ -31,10 +31,19 @@ from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
     CatalogTableSpec,
+    ConnectorSyncReport,
     DataPlatformCatalogIngestor,
     SqlQueryHistoryRecord,
     SqlQueryMiningReport,
     SqlQueryMiningRequest,
+    WarehouseConnectorConfig,
+)
+from .schema_ontology_inducer import (
+    InducedTableMapping,
+    RelationalSchemaOntologyInducer,
+    SchemaOntologyInductionRequest,
+    SchemaOntologyInductionResult,
+    TableArchetype,
 )
 from .domain_packs import (
     BUILTIN_DOMAIN_PACKS,
@@ -159,6 +168,13 @@ __all__ = [
     "SqlQueryHistoryRecord",
     "SqlQueryMiningRequest",
     "SqlQueryMiningReport",
+    "WarehouseConnectorConfig",
+    "ConnectorSyncReport",
+    "TableArchetype",
+    "InducedTableMapping",
+    "SchemaOntologyInductionRequest",
+    "SchemaOntologyInductionResult",
+    "RelationalSchemaOntologyInducer",
     "create_kg_fabric_app_from_env",
     "AnswerabilityCheckRequest",
     "AnswerabilityCheckResponse",

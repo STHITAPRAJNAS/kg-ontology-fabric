@@ -9,6 +9,7 @@ from importlib.metadata import version as _pkg_version
 
 from .auth import AuthEnforcer, get_current_principal
 from .catalog_ingestor import CatalogIngestionRequest
+from .schema_ontology_inducer import SchemaOntologyInductionRequest
 from .models import (
     AnswerabilityCheckRequest,
     ChunkSearchRequest,
@@ -35,7 +36,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 16 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 17 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -45,6 +46,7 @@ class KGFabricMcpServer:
         "ingest_raw_documents",
         "ingest_raw_document",
         "ingest_data_platform_catalog",
+        "induce_ontology_from_schema",
         "induce_and_align_ontology",
         "build_or_update_knowledge_graph",
     }
@@ -349,6 +351,31 @@ class KGFabricMcpServer:
                     "required": ["tables"],
                 },
             },
+            {
+                "name": "induce_ontology_from_schema",
+                "title": "Induce Business Domain Ontology from Database / Warehouse Schema",
+                "description": (
+                    "Bootstraps W3C OWL 2 / SHACL domain classes (e.g. Customer, Invoice), semantic FK "
+                    "ObjectProperties (e.g. BILLED_TO_CUSTOMER, HAS_CUSTOMER), M:N associative relations, "
+                    "and shared-PK subtypes from Databricks, Snowflake, Postgres, SQLite, or dbt schemas."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "kb_id": {"type": "string", "default": "kb_schema_ontology"},
+                        "platform": {"type": "string", "default": "databricks"},
+                        "tables": {"type": "array", "items": {"type": "object"}},
+                        "semantic_models": {"type": "array", "items": {"type": "object"}},
+                        "include_staging_tables": {"type": "boolean", "default": False},
+                        "infer_implicit_foreign_keys": {"type": "boolean", "default": True},
+                        "quarantine_novel_concepts": {"type": "boolean", "default": False},
+                        "auto_build_graph": {"type": "boolean", "default": True},
+                    },
+                    "required": ["tables"],
+                },
+            },
         ]
 
     @staticmethod
@@ -555,6 +582,12 @@ class KGFabricMcpServer:
                 CatalogIngestionRequest.model_validate(args)
             )
             return report.model_dump()
+
+        if tool_name == "induce_ontology_from_schema":
+            res = await self.service.induce_ontology_from_schema(
+                SchemaOntologyInductionRequest.model_validate(args)
+            )
+            return res.model_dump()
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
@@ -987,6 +1020,34 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "default_acl_groups": default_acl_groups or ["public"],
                 "auto_build_graph": auto_build_graph,
                 "native_kb_dim": native_kb_dim,
+            },
+        )
+
+    @fastmcp.tool()
+    async def induce_ontology_from_schema(
+        tables: list[dict[str, Any]],
+        tenant_id: str = "enterprise_default",
+        kb_id: str = "kb_schema_ontology",
+        platform: str = "databricks",
+        semantic_models: list[dict[str, Any]] | None = None,
+        include_staging_tables: bool = False,
+        infer_implicit_foreign_keys: bool = True,
+        quarantine_novel_concepts: bool = False,
+        auto_build_graph: bool = True,
+    ) -> dict[str, Any]:
+        """Bootstraps domain OWL classes and semantic FK relations directly from warehouse/DB table schemas."""
+        return await mcp_engine.call_tool(
+            "induce_ontology_from_schema",
+            {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "platform": platform,
+                "tables": tables,
+                "semantic_models": semantic_models or [],
+                "include_staging_tables": include_staging_tables,
+                "infer_implicit_foreign_keys": infer_implicit_foreign_keys,
+                "quarantine_novel_concepts": quarantine_novel_concepts,
+                "auto_build_graph": auto_build_graph,
             },
         )
 
