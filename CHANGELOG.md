@@ -3,6 +3,13 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Added — Chunk Cluster Layer: a graph over existing KBs without per-chunk LLM calls (2026-12-02)
+- `POST /v1/clusters/rebuild` groups similar chunks of each KB using the vectors the KB already holds (spherical k-means, CPU, two streaming passes) and stores `(:ChunkCluster)` nodes in the graph: centroid, id of the most central chunk, ids of member chunks, label, summary, `[:NEAR]` links to similar clusters and `[:MENTIONS]` links to extracted entities. No chunk text or chunk vectors are copied. Chunks with different ACLs never share a cluster.
+- `POST /v1/search/clusters` returns the clusters closest to a query, with chunk references and optionally the text of each cluster's most central chunks (read from the source KB under the caller's ACLs).
+- No LLM is needed. `summarize_with_llm=true` adds one call per cluster, never one per chunk.
+- Measured on live Postgres + Neo4j with real MS MARCO passages: 1,000,000 chunks -> 20,000 clusters in 269 s on CPU with zero LLM calls (3,716 chunks/s; per-chunk Haiku extraction runs at 4 chunks/s). On 1,000 passages, 40 LLM summaries cost $0.006 against $0.22 for per-chunk extraction, and 75% of chunk pairs that share a Haiku-extracted entity fall in the same cluster (2% for random pairs).
+- Limits: rebuild is a full pass per KB (no incremental assignment yet) and runs inline in the request; cluster routing alone found the labelled passage in the top 10 clusters for 71% of queries at 1M chunks, so it complements vector search and does not replace it; Neptune is not supported.
+
 ### Added — Anthropic (Claude) LLM Provider (2026-12-02)
 - `KG_FABRIC_LLM_PROVIDER=anthropic` (default model `claude-haiku-5-5`, extra `[llm]`) for LLM ontology induction, triple extraction and answer synthesis, using the official SDK with schema-constrained output. Keys that are not scoped to one workspace also need `ANTHROPIC_WORKSPACE_ID`. `auto` never selects Anthropic from a key that merely happens to be set.
 - Token usage is tracked on the extractor (`llm_usage`).

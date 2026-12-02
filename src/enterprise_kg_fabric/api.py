@@ -19,6 +19,7 @@ from .auth import (
     reset_current_principal,
     set_current_principal,
 )
+from .chunk_clusters import ChunkClusterBuildReport
 from .catalog_ingestor import (
     CatalogIngestionReport,
     CatalogIngestionRequest,
@@ -128,6 +129,22 @@ class SeedOntologyRequest(BaseModel):
     classes: list[OntologyClassDef] = Field(default_factory=list)
     relations: list[OntologyRelationDef] = Field(default_factory=list)
     reason: str = ""
+
+
+class RebuildChunkClustersRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_ids: list[str] | None = None
+    target_cluster_size: int = Field(default=50, ge=5, le=5000)
+    summarize_with_llm: bool = False
+
+
+class ClusterSearchRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    query: str
+    top_k: int = Field(default=5, ge=1, le=50)
+    kb_filter: list[str] | None = None
+    caller_acl_groups: list[str] | None = None
+    include_chunks: int = Field(default=0, ge=0, le=20)
 
 
 class RefreshCommunitiesRequest(BaseModel):
@@ -723,6 +740,31 @@ def create_kg_fabric_app(
         req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
         req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
         return await svc.search_vector_chunks(req)
+
+    @app.post("/v1/search/clusters")
+    async def search_clusters(
+        req: ClusterSearchRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[dict[str, Any]]:
+        """Topic-level search: clusters of similar chunks, with references to the chunks."""
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        acls = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
+        return await svc.search_chunk_clusters(
+            tenant, req.query, req.top_k, req.kb_filter, acls, req.include_chunks
+        )
+
+    @app.post("/v1/clusters/rebuild", response_model=ChunkClusterBuildReport)
+    async def rebuild_clusters(
+        req: RebuildChunkClustersRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> ChunkClusterBuildReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        return await svc.rebuild_chunk_clusters(
+            tenant, req.kb_ids, req.target_cluster_size, req.summarize_with_llm
+        )
 
     @app.post("/v1/search/entities", response_model=list[EntitySearchMatch])
     async def search_entities(

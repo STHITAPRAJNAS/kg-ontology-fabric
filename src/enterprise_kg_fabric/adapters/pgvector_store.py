@@ -494,6 +494,12 @@ class PgVectorStorePort(ABC):
     ) -> None:
         return None
 
+    def iter_kb_vectors(
+        self, kb: VectorKBRegistration, page_size: int = 5000
+    ) -> AsyncIterator[tuple[list[str], list[list[float]], list[list[str]]]]:
+        """Streams `(chunk_ids, vectors, acl_groups)` pages for one KB, in that KB's own embedding space."""
+        raise NotImplementedError
+
     async def count_kb_chunks(
         self,
         kb_id: str,
@@ -922,6 +928,22 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             elif target_tbox_version is not None and wm.tbox_version != target_tbox_version:
                 delta_chunks.append(chk)
         return delta_chunks[:limit] if limit else delta_chunks
+
+    async def iter_kb_vectors(  # type: ignore[override]
+        self, kb: VectorKBRegistration, page_size: int = 5000
+    ) -> AsyncIterator[tuple[list[str], list[list[float]], list[list[str]]]]:
+        rows = [
+            c
+            for c in self._kb_tables.get(kb.kb_id, {}).values()
+            if c.tenant_id == kb.tenant_id and (c.native_embedding or c.canonical_embedding)
+        ]
+        for i in range(0, len(rows), page_size):
+            page = rows[i : i + page_size]
+            yield (
+                [c.chunk_id for c in page],
+                [list(c.native_embedding or c.canonical_embedding) for c in page],
+                [list(c.acl_groups or ["public"]) for c in page],
+            )
 
     async def mark_chunks_watermarked(
         self,
@@ -1894,6 +1916,64 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 it.text = self._scrub(str(src["txt"]))
                 if with_vectors and src["emb"]:
                     it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
+
+    async def iter_kb_vectors(  # type: ignore[override]
+        self, kb: VectorKBRegistration, page_size: int = 5000
+    ) -> AsyncIterator[tuple[list[str], list[list[float]], list[list[str]]]]:
+        """
+        Existing (reference) KBs: vectors are streamed from the source table and never stored here;
+        only rows the fabric has synced are included, under the fabric's ACLs. Managed KBs: the
+        fabric's own vectors.
+        """
+        async with self._scoped_conn(kb.tenant_id) as conn:
+            pointer_rows = await conn.fetch(
+                "SELECT chunk_id, acl_groups, (canonical_embedding IS NULL) AS is_pointer "
+                "FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2",
+                kb.tenant_id,
+                kb.kb_id,
+            )
+        acls = {r["chunk_id"]: self._parse_json_safe(r["acl_groups"]) or ["public"] for r in pointer_rows}
+        from_source = kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB and any(
+            r["is_pointer"] for r in pointer_rows
+        )
+        if from_source:
+            cm = kb.column_mapping
+            validate_legacy_table_access(
+                schema_name=kb.schema_name,
+                table_name=kb.table_name,
+                column_names=[cm.id_column, cm.embedding_column],
+                allowed_patterns=self.allowed_legacy_tables,
+                enforce_allowlist=True,
+            )
+            sql = (
+                f'SELECT "{cm.id_column}"::text AS cid, "{cm.embedding_column}"::real[] AS vec '
+                f'FROM "{kb.schema_name}"."{kb.table_name}"'
+            )
+            params: list[Any] = []
+            ctx = self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id)
+            prefix = f"{kb.tenant_id}::{kb.kb_id}::"
+        else:
+            sql = (
+                "SELECT chunk_id AS cid, canonical_embedding::real[] AS vec FROM unified_rag_chunks "
+                "WHERE tenant_id = $1 AND kb_id = $2 AND canonical_embedding IS NOT NULL"
+            )
+            params = [kb.tenant_id, kb.kb_id]
+            ctx = self._scoped_conn(kb.tenant_id)
+            prefix = ""
+        async with ctx as conn:
+            ids: list[str] = []
+            vecs: list[list[float]] = []
+            async for row in conn.cursor(sql, *params, prefetch=page_size):
+                cid = prefix + row["cid"]
+                if cid not in acls or row["vec"] is None:
+                    continue
+                ids.append(cid)
+                vecs.append(row["vec"])
+                if len(ids) >= page_size:
+                    yield ids, vecs, [acls[i] for i in ids]
+                    ids, vecs = [], []
+            if ids:
+                yield ids, vecs, [acls[i] for i in ids]
 
     async def convert_kb_to_reference(self, tenant_id: str, kb_id: str) -> int:
         """Drops text and vectors previously copied for an existing KB, keeping the pointer rows."""
