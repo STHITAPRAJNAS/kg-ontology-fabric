@@ -1,0 +1,215 @@
+{
+  "source": {
+    "tables": 113,
+    "columns": 761,
+    "primary_key_columns": 119,
+    "foreign_keys": 108
+  },
+  "platforms": {
+    "databricks": {
+      "source": {
+        "tables": 54,
+        "columns": 413,
+        "primary_key_columns": 59,
+        "foreign_keys": 57
+      },
+      "crawled": {
+        "tables": 54,
+        "columns": 413,
+        "primary_key_columns": 59,
+        "foreign_keys": 57
+      },
+      "exact_match": true,
+      "domain_classes_induced": 49,
+      "domain_relations_induced": 30
+    },
+    "snowflake": {
+      "source": {
+        "tables": 48,
+        "columns": 284,
+        "primary_key_columns": 48,
+        "foreign_keys": 40
+      },
+      "crawled": {
+        "tables": 48,
+        "columns": 284,
+        "primary_key_columns": 48,
+        "foreign_keys": 40
+      },
+      "exact_match": true,
+      "domain_classes_induced": 41,
+      "domain_relations_induced": 32
+    },
+    "sqlite": {
+      "source": {
+        "tables": 11,
+        "columns": 64,
+        "primary_key_columns": 12,
+        "foreign_keys": 11
+      },
+      "crawled": {
+        "tables": 11,
+        "columns": 64,
+        "primary_key_columns": 12,
+        "foreign_keys": 11
+      },
+      "exact_match": true,
+      "domain_classes_induced": 10,
+      "domain_relations_induced": 10
+    }
+  },
+  "ablation": {
+    "A. schema text only (vector+BM25)": {
+      "k=3": {
+        "questions": 502,
+        "mean_table_recall_pct": 62.8,
+        "all_gold_tables_found_pct": 46.8,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 23.1,
+        "multi_table_all_found_with_join_evidence_pct": 2.2,
+        "latency_p50_ms": 27,
+        "mean_context_chars": 1595
+      },
+      "k=5": {
+        "questions": 502,
+        "mean_table_recall_pct": 70.0,
+        "all_gold_tables_found_pct": 54.4,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 34.0,
+        "multi_table_all_found_with_join_evidence_pct": 7.1,
+        "latency_p50_ms": 8,
+        "mean_context_chars": 2837
+      },
+      "k=10": {
+        "questions": 502,
+        "mean_table_recall_pct": 80.9,
+        "all_gold_tables_found_pct": 67.1,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 51.0,
+        "multi_table_all_found_with_join_evidence_pct": 15.7,
+        "latency_p50_ms": 8,
+        "mean_context_chars": 5410
+      }
+    },
+    "B. + induced domain ontology docs": {
+      "k=3": {
+        "questions": 502,
+        "mean_table_recall_pct": 71.5,
+        "all_gold_tables_found_pct": 52.8,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 29.2,
+        "multi_table_all_found_with_join_evidence_pct": 21.8,
+        "latency_p50_ms": 25,
+        "mean_context_chars": 1670
+      },
+      "k=5": {
+        "questions": 502,
+        "mean_table_recall_pct": 79.2,
+        "all_gold_tables_found_pct": 64.9,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 48.1,
+        "multi_table_all_found_with_join_evidence_pct": 36.2,
+        "latency_p50_ms": 8,
+        "mean_context_chars": 2791
+      },
+      "k=10": {
+        "questions": 502,
+        "mean_table_recall_pct": 90.1,
+        "all_gold_tables_found_pct": 80.7,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 69.9,
+        "multi_table_all_found_with_join_evidence_pct": 57.4,
+        "latency_p50_ms": 8,
+        "mean_context_chars": 5481
+      }
+    },
+    "C. GraphRAG (chunks + graph facts)": {
+      "k=3": {
+        "questions": 502,
+        "mean_table_recall_pct": 79.5,
+        "all_gold_tables_found_pct": 63.9,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 51.0,
+        "multi_table_all_found_with_join_evidence_pct": 36.9,
+        "latency_p50_ms": 69,
+        "mean_context_chars": 2737
+      },
+      "k=5": {
+        "questions": 502,
+        "mean_table_recall_pct": 87.8,
+        "all_gold_tables_found_pct": 77.9,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 70.5,
+        "multi_table_all_found_with_join_evidence_pct": 54.2,
+        "latency_p50_ms": 62,
+        "mean_context_chars": 3682
+      },
+      "k=10": {
+        "questions": 502,
+        "mean_table_recall_pct": 95.0,
+        "all_gold_tables_found_pct": 90.8,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 88.1,
+        "multi_table_all_found_with_join_evidence_pct": 77.9,
+        "latency_p50_ms": 59,
+        "mean_context_chars": 5683
+      }
+    },
+    "D. GraphRAG + mined query history": {
+      "k=3": {
+        "questions": 502,
+        "mean_table_recall_pct": 79.1,
+        "all_gold_tables_found_pct": 63.3,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 50.0,
+        "multi_table_all_found_with_join_evidence_pct": 36.2,
+        "latency_p50_ms": 85,
+        "mean_context_chars": 2812
+      },
+      "k=5": {
+        "questions": 502,
+        "mean_table_recall_pct": 87.7,
+        "all_gold_tables_found_pct": 77.5,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 69.2,
+        "multi_table_all_found_with_join_evidence_pct": 53.5,
+        "latency_p50_ms": 60,
+        "mean_context_chars": 3750
+      },
+      "k=10": {
+        "questions": 502,
+        "mean_table_recall_pct": 94.6,
+        "all_gold_tables_found_pct": 89.8,
+        "multi_table_questions": 312,
+        "multi_table_all_found_pct": 86.2,
+        "multi_table_all_found_with_join_evidence_pct": 76.6,
+        "latency_p50_ms": 60,
+        "mean_context_chars": 5755
+      }
+    }
+  },
+  "simulators": {
+    "databricks": {
+      "token_exchanges": 2,
+      "list_calls": 38,
+      "pages_with_next_token": 20,
+      "rejected_auth": 0
+    },
+    "snowflake_statements": [
+      "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COMMENT, TABLE_OWNER",
+      "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLA",
+      "SHOW PRIMARY KEYS IN DATABASE SPIDER_DW",
+      "SHOW IMPORTED KEYS IN DATABASE SPIDER_DW",
+      "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COMMENT, TABLE_OWNER",
+      "SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLA",
+      "SHOW PRIMARY KEYS IN DATABASE SPIDER_DW",
+      "SHOW IMPORTED KEYS IN DATABASE SPIDER_DW"
+    ]
+  },
+  "sql_mining": {
+    "queries": 506,
+    "joins": 100,
+    "engine": "regex_sql_alias_parser"
+  },
+  "failures": []
+}

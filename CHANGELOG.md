@@ -3,6 +3,11 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Added — Simulated-Warehouse Harness & Crawler Completeness (2026-12-02)
+- `examples/live_docker_simulated_warehouses_real_schemas_ablation.py`: runs the real Databricks, Snowflake and SQLite crawlers against simulated endpoints that serve real benchmark schemas, checks crawl fidelity, and measures what the ontology and graph add over plain schema-text search on real questions.
+- **Databricks Unity Catalog crawler now follows `next_page_token`** on the schemas and tables list APIs; before, anything beyond the first page was silently dropped.
+- **Snowflake crawler now reads primary and foreign keys** (`SHOW PRIMARY KEYS` / `SHOW IMPORTED KEYS IN DATABASE`); before, Snowflake tables arrived with no keys, so no relations were induced. Falls back to tables and columns only if the role cannot run `SHOW`. Verified against a stub driver, not a real Snowflake account.
+
 ### Fixed — Sixth Security & Correctness Review (2026-12-02)
 - **Warehouse connectors could read the service's own secrets and any server file**: `POST /v1/catalog/connectors` now requires a platform admin (tenant writers can still sync), and connector `*_env` fields must name `KG_FABRIC_CONN_*` env vars (`validate_connector_secret_refs`, enforced at registration and at crawl). Previously a tenant writer could name `PGVECTOR_DSN` and crawl other tenants' physical tables, or point a SQLite connector at any absolute path.
 - **`POST /v1/acls/sync` failed on PostgreSQL** (`acl_groups` is `jsonb`; the update cast to `text[]`). Live grant sync now works on Postgres + Neo4j.

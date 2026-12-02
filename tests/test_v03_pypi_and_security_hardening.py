@@ -3650,3 +3650,113 @@ def test_sql_mining_skips_ctes_and_singularizer_keeps_ves_words() -> None:
         except ValueError:
             continue
         raise AssertionError(f"env var name {bad!r} should be rejected")
+
+
+async def test_databricks_crawler_follows_pagination_and_oauth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real Unity Catalog crawler against a paginated fake: every page must be read."""
+    import httpx
+
+    from enterprise_kg_fabric.catalog_ingestor import DataPlatformCatalogIngestor
+
+    names = [f"t_{i:02d}" for i in range(7)]
+    calls = {"token": 0, "tables": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oidc/v1/token":
+            calls["token"] += 1
+            return httpx.Response(200, json={"access_token": "tok"})
+        assert request.headers["authorization"] == "Bearer tok"
+        start = int(request.url.params.get("page_token") or 0)
+        if request.url.path.endswith("/schemas"):
+            return httpx.Response(200, json={"schemas": [{"name": "sales"}, {"name": "information_schema"}]})
+        calls["tables"] += 1
+        page = [
+            {
+                "name": n,
+                "catalog_name": "prod",
+                "schema_name": "sales",
+                "columns": [{"name": "id", "type_text": "BIGINT", "nullable": False}],
+                "table_constraints": [{"primary_key_constraint": {"name": "pk", "child_columns": ["id"]}}],
+            }
+            for n in names[start : start + 3]
+        ]
+        body: dict[str, Any] = {"tables": page}
+        if start + 3 < len(names):
+            body["next_page_token"] = str(start + 3)
+        return httpx.Response(200, json=body)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    specs = await DataPlatformCatalogIngestor.fetch_databricks_unity_catalog(
+        host="https://sim.cloud.databricks.test", catalog_name="prod", client_id="cid", client_secret="sec"
+    )
+    assert sorted(s.table_name for s in specs) == names, "tables beyond the first page were dropped"
+    assert calls == {"token": 1, "tables": 3}
+    assert all(s.columns[0].is_primary_key for s in specs)
+
+
+async def test_snowflake_crawler_reads_primary_and_foreign_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real Snowflake crawler against a stub driver: keys come from SHOW, not INFORMATION_SCHEMA."""
+    import sys
+    import types
+
+    from enterprise_kg_fabric.catalog_ingestor import DataPlatformCatalogIngestor
+
+    class _Cur:
+        rows: list[dict[str, Any]] = []
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            base = {"TABLE_CATALOG": "DW", "TABLE_SCHEMA": "SALES"}
+            if "INFORMATION_SCHEMA.TABLES" in sql:
+                self.rows = [{**base, "TABLE_NAME": t, "TABLE_TYPE": "BASE TABLE"} for t in ("ORDERS", "CUSTOMERS")]
+            elif "INFORMATION_SCHEMA.COLUMNS" in sql:
+                self.rows = [
+                    {**base, "TABLE_NAME": "ORDERS", "COLUMN_NAME": "ORDER_ID", "DATA_TYPE": "NUMBER", "IS_NULLABLE": "NO"},
+                    {**base, "TABLE_NAME": "ORDERS", "COLUMN_NAME": "CUSTOMER_ID", "DATA_TYPE": "NUMBER", "IS_NULLABLE": "YES"},
+                    {**base, "TABLE_NAME": "CUSTOMERS", "COLUMN_NAME": "CUSTOMER_ID", "DATA_TYPE": "NUMBER", "IS_NULLABLE": "NO"},
+                ]
+            elif sql.startswith("SHOW PRIMARY KEYS"):
+                self.rows = [
+                    {"database_name": "DW", "schema_name": "SALES", "table_name": "ORDERS", "column_name": "ORDER_ID"},
+                    {"database_name": "DW", "schema_name": "SALES", "table_name": "CUSTOMERS", "column_name": "CUSTOMER_ID"},
+                ]
+            elif sql.startswith("SHOW IMPORTED KEYS"):
+                self.rows = [
+                    {
+                        "pk_database_name": "DW", "pk_schema_name": "SALES", "pk_table_name": "CUSTOMERS",
+                        "pk_column_name": "CUSTOMER_ID", "fk_database_name": "DW", "fk_schema_name": "SALES",
+                        "fk_table_name": "ORDERS", "fk_column_name": "CUSTOMER_ID", "fk_name": "FK_ORDERS_CUSTOMER",
+                    }
+                ]
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return self.rows
+
+        def close(self) -> None:
+            return None
+
+    class _Conn:
+        def cursor(self, _cls: Any = None) -> _Cur:
+            return _Cur()
+
+        def close(self) -> None:
+            return None
+
+    mod = types.ModuleType("snowflake.connector")
+    mod.connect, mod.DictCursor = (lambda **kw: _Conn()), object  # type: ignore[attr-defined]
+    pkg = types.ModuleType("snowflake")
+    pkg.connector = mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "snowflake", pkg)
+    monkeypatch.setitem(sys.modules, "snowflake.connector", mod)
+
+    specs = {
+        s.table_name: s
+        for s in await DataPlatformCatalogIngestor.fetch_snowflake_catalog(
+            account="acct", user="svc", database="DW", password="pw"
+        )
+    }
+    assert {c.name for c in specs["ORDERS"].columns if c.is_primary_key} == {"ORDER_ID"}
+    fk = specs["ORDERS"].foreign_keys[0]
+    assert (fk.from_column, fk.to_table, fk.to_column) == ("CUSTOMER_ID", "DW.SALES.CUSTOMERS", "CUSTOMER_ID")
