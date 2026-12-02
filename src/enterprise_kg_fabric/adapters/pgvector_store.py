@@ -485,8 +485,14 @@ class PgVectorStorePort(ABC):
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
+        limit: int | None = None,
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
+
+    async def resolve_reference_text(
+        self, chunks: Sequence[VectorChunkRecord], tenant_id: str | None = None
+    ) -> None:
+        return None
 
     async def count_kb_chunks(
         self,
@@ -897,13 +903,14 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
+        limit: int | None = None,
     ) -> list[VectorChunkRecord]:
         table = self._kb_tables.get(kb_id, {})
         values = [
             chk for chk in table.values() if tenant_id is None or chk.tenant_id == tenant_id
         ]
         if not only_unindexed_or_changed:
-            return values
+            return values[:limit] if limit else values
 
         delta_chunks: list[VectorChunkRecord] = []
         for chk in values:
@@ -914,7 +921,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 delta_chunks.append(chk)
             elif target_tbox_version is not None and wm.tbox_version != target_tbox_version:
                 delta_chunks.append(chk)
-        return delta_chunks
+        return delta_chunks[:limit] if limit else delta_chunks
 
     async def mark_chunks_watermarked(
         self,
@@ -1826,6 +1833,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     def _scrub(self, text: str) -> str:
         return self.reference_text_scrubber(text) if self.reference_text_scrubber else text
 
+    async def resolve_reference_text(
+        self, chunks: Sequence[VectorChunkRecord], tenant_id: str | None = None
+    ) -> None:
+        """Fills text and native vectors on pointer rows of existing KBs from their source tables."""
+        await self._resolve_reference_text(chunks, tenant_id=tenant_id, with_vectors=True)
+
     async def _resolve_reference_text(
         self,
         items: Sequence[Any],
@@ -1986,6 +1999,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
+        limit: int | None = None,
     ) -> list[VectorChunkRecord]:
         async with self._scoped_conn(tenant_id or "*") as conn:
             if only_unindexed_or_changed:
@@ -2001,10 +2015,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                       AND ($3::text IS NULL OR c.tenant_id = $3)
                       AND (w.chunk_id IS NULL OR w.content_sha256 != c.content_sha256
                            OR ($2::text IS NOT NULL AND w.tbox_version != $2))
+                    LIMIT $4::int
                     """,
                     kb_id,
                     target_tbox_version,
                     tenant_id,
+                    limit,
                 )
             else:
                 rows = await conn.fetch(
@@ -2015,9 +2031,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     FROM unified_rag_chunks
                     WHERE kb_id = $1
                       AND ($2::text IS NULL OR tenant_id = $2)
+                    LIMIT $3::int
                     """,
                     kb_id,
                     tenant_id,
+                    limit,
                 )
             out: list[VectorChunkRecord] = []
             for r in rows:
@@ -2334,7 +2352,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 f'FROM "{kb.schema_name}"."{kb.table_name}" '
                                 f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
                                 n_vec_str,
-                                max(top_k * 2, 10),
+                                top_k,  # hits are merged by distance, so top_k per KB is sufficient
                             )
                     return kb, lrows
 
@@ -2401,7 +2419,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,
                                 doc_id=str(lr["did"]),
-                                text=self._scrub(str(lr["txt"])),
+                                text=str(lr["txt"]),
                                 rrf_score=round(boost, 5),
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],
@@ -2409,6 +2427,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 results = sorted(
                     fused_map.values(), key=lambda x: x.rrf_score, reverse=True
                 )[:top_k]
+                # Scrub only what is returned: scrubbing every candidate from every KB was the
+                # largest CPU cost of a search (200 texts scrubbed to return 10).
+                for res in results:
+                    if res.chunk_id in model_rank:
+                        res.text = self._scrub(res.text)
 
         return results
 

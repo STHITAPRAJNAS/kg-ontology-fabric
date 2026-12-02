@@ -324,6 +324,7 @@ class KGGraphBuildReport(BaseModel):
     kbs_processed: int
     total_chunks_inspected: int
     delta_chunks_extracted: int
+    delta_chunks_attempted: int = 0
     skipped_unchanged_chunks_via_watermark: int
     raw_entity_mentions: int
     canonical_entities_after_er: int
@@ -566,6 +567,8 @@ class SyncJobRecord(BaseModel):
     incremental: bool = True
     report: KGGraphBuildReport | None = None
     dlq_count: int = 0
+    chunks_done: int = 0
+    batches_done: int = 0
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     heartbeat_at: str | None = None

@@ -127,7 +127,9 @@ class PluggableCrossEncoderReranker:
                 ppr_bonus = (
                     0.06 if "hipporag2_bipartite_passage_ppr" in chk.retrieval_channels else 0.0
                 )
-                raw_scores.append(chk.rrf_score + (0.05 * coverage) + id_bonus + ppr_bonus)
+                # Word overlap is a tie-breaker (worth a few ranks), never a re-sort: adjacent RRF
+                # ranks differ by ~0.0003, so the old 0.05 weight ordered results by overlap alone.
+                raw_scores.append(chk.rrf_score + (0.004 * coverage) + id_bonus + ppr_bonus)
             channel_tag = "reranked"
 
         if not enable_mmr or len(chunks) <= 1:

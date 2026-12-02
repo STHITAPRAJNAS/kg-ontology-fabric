@@ -150,6 +150,10 @@ class EnterpriseKGOntologyService:
         self.domain_pack = resolve_domain_pack(domain_pack)
         self.llm_concurrency = max(1, int(llm_concurrency))
         self.max_concurrent_jobs_per_tenant = max(1, int(max_concurrent_jobs_per_tenant))
+        # Background builds hydrate the graph in batches: bounded memory, progress saved per batch,
+        # and a crash or restart loses at most one batch (0 = one unbounded pass, the old behaviour).
+        self.build_batch_chunks = max(0, int(os.getenv("KG_FABRIC_BUILD_BATCH_CHUNKS", "2000")))
+        self.induction_sample_pool_per_kb = 2000
         self.job_heartbeat_interval_sec = max(0.2, float(job_heartbeat_interval_sec))
         self.job_stale_timeout_sec = max(2.0, float(job_stale_timeout_sec))
         self._job_submit_lock = asyncio.Lock()
@@ -1150,11 +1154,13 @@ class EnterpriseKGOntologyService:
                 if kb.kb_id not in target_kb_ids:
                     continue
                 chks = await self.vector_store.fetch_kb_chunks(
-                    kb.kb_id,
-                    only_unindexed_or_changed=False,
-                    tenant_id=safe_tenant,
-                    resolve_reference_text=True,
+                    kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
                 )
+                # Representatives are picked from a bounded, stable pseudo-random pool (content hashes
+                # are uniform), so induction cost no longer grows with KB size.
+                if len(chks) > self.induction_sample_pool_per_kb:
+                    chks = sorted(chks, key=lambda c: c.content_sha256)[: self.induction_sample_pool_per_kb]
+                await self.vector_store.resolve_reference_text(chks, tenant_id=safe_tenant)
                 if chks:
                     chunks_by_kb[kb.kb_id] = chks
 
@@ -1329,12 +1335,15 @@ class EnterpriseKGOntologyService:
         use_hnsw_er: bool = True,
         refresh_communities: bool = True,
         max_inline_community_entities: int = 25_000,
+        max_chunks: int | None = None,
     ) -> KGGraphBuildReport:
         with _otel_span("kg_fabric.build_or_update_knowledge_graph"):
             safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
             await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant)
             tbox = await self.load_or_get_tbox(safe_tenant)
-            if not tbox.classes:
+            # Induce once. An induction that found nothing is still an induction: re-running it on
+            # every build made a no-op build cost as much as a full pass over every chunk.
+            if not tbox.classes and await self.vector_store.load_tbox(safe_tenant) is None:
                 tbox, _ = await self.induce_and_align_ontology(tenant_id=safe_tenant)
 
             registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
@@ -1347,12 +1356,16 @@ class EnterpriseKGOntologyService:
                     total_chunks_inspected += await self.vector_store.count_kb_chunks(
                         kb.kb_id, tenant_id=safe_tenant
                     )
+                    budget = None if not max_chunks else max_chunks - len(delta_chunks_to_extract)
+                    if budget is not None and budget <= 0:
+                        continue
                     delta = await self.vector_store.fetch_kb_chunks(
                         kb.kb_id,
                         only_unindexed_or_changed=True,
                         target_tbox_version=tbox.version,
                         tenant_id=safe_tenant,
                         resolve_reference_text=True,
+                        limit=budget,
                     )
                     delta_chunks_to_extract.extend(delta)
                     for chk in delta:
@@ -1519,6 +1532,7 @@ class EnterpriseKGOntologyService:
                 kbs_processed=len(registered_kbs),
                 total_chunks_inspected=total_chunks_inspected,
                 delta_chunks_extracted=len(succeeded_chunks),
+                delta_chunks_attempted=len(delta_chunks_to_extract),
                 skipped_unchanged_chunks_via_watermark=skipped_chunks,
                 raw_entity_mentions=raw_entity_mentions,
                 canonical_entities_after_er=total_ent_count,
@@ -1720,11 +1734,35 @@ class EnterpriseKGOntologyService:
                     job.status = SyncJobStatus.RUNNING
                     job.heartbeat_at = utc_now_iso()
                     await self.vector_store.save_sync_job(job)
-                    report = await self.build_or_update_knowledge_graph(
-                        tenant_id=safe_tenant,
-                        incremental=incremental,
-                        validate_shacl=validate_shacl,
-                    )
+                    if incremental and self.build_batch_chunks:
+                        while True:
+                            report = await self.build_or_update_knowledge_graph(
+                                tenant_id=safe_tenant,
+                                incremental=True,
+                                validate_shacl=validate_shacl,
+                                refresh_communities=False,
+                                max_chunks=self.build_batch_chunks,
+                            )
+                            job.chunks_done += report.delta_chunks_extracted
+                            job.batches_done += 1
+                            job.heartbeat_at = utc_now_iso()
+                            await self.vector_store.save_sync_job(job)
+                            # stop on a short batch (nothing left) or one with no progress (only failing chunks)
+                            if (
+                                report.delta_chunks_attempted < self.build_batch_chunks
+                                or not report.delta_chunks_extracted
+                                or job_id in self._cancelled_job_ids
+                            ):
+                                break
+                        report = report.model_copy(update={"delta_chunks_extracted": job.chunks_done})
+                        if job.chunks_done and await self.graph_store.count_entities(safe_tenant) <= 25_000:
+                            await self.refresh_tenant_communities(safe_tenant)
+                    else:
+                        report = await self.build_or_update_knowledge_graph(
+                            tenant_id=safe_tenant,
+                            incremental=incremental,
+                            validate_shacl=validate_shacl,
+                        )
                     if job_id in self._cancelled_job_ids:
                         job.status = SyncJobStatus.CANCELLED
                         job.error = "Cancelled by user"
