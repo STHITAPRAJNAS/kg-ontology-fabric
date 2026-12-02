@@ -748,6 +748,7 @@ class DataPlatformCatalogIngestor:
         lineage_rows: Sequence[dict[str, Any]] | None = None,
         tag_rows: Sequence[dict[str, Any]] | None = None,
         default_acl_groups: list[str] | None = None,
+        pk_rows: Sequence[dict[str, Any]] | None = None,
     ) -> list[CatalogTableSpec]:
         """
         Parses Snowflake `INFORMATION_SCHEMA` / `SNOWFLAKE.ACCOUNT_USAGE` query result dicts
@@ -755,6 +756,10 @@ class DataPlatformCatalogIngestor:
         """
         def _g(row: dict[str, Any], key: str, default: Any = "") -> Any:
             return row.get(key) if key in row else row.get(key.lower(), row.get(key.upper(), default))
+
+        pk_cols: set[tuple[str, str]] = {
+            (str(_g(pr, "TABLE_FQN", "")), str(_g(pr, "COLUMN_NAME", ""))) for pr in pk_rows or []
+        }
 
         cols_by_fqn: dict[str, list[CatalogColumnSpec]] = {}
         for cr in columns_rows or []:
@@ -767,6 +772,7 @@ class DataPlatformCatalogIngestor:
                     name=col_name,
                     data_type=str(_g(cr, "DATA_TYPE", "VARCHAR")),
                     nullable=str(_g(cr, "IS_NULLABLE", "YES")).upper() == "YES",
+                    is_primary_key=(fqn, col_name) in pk_cols,
                     comment=str(_g(cr, "COMMENT", "") or ""),
                 )
             )
@@ -1259,26 +1265,39 @@ class DataPlatformCatalogIngestor:
         headers = {"Authorization": f"Bearer {bearer}"}
         tables_raw: list[dict[str, Any]] = []
         async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
+
+            async def _list_all(path: str, key: str, params: dict[str, str]) -> list[dict[str, Any]]:
+                # Unity Catalog list APIs are paginated: keep following `next_page_token`
+                items: list[dict[str, Any]] = []
+                page_token = ""
+                while True:
+                    resp = await client.get(
+                        f"{base}{path}",
+                        params={**params, **({"page_token": page_token} if page_token else {})},
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                    items.extend(i for i in (body.get(key) or []) if isinstance(i, dict))
+                    page_token = str(body.get("next_page_token") or "")
+                    if not page_token:
+                        return items
+
             if schema_names:
                 target_schemas = list(schema_names)
             else:
-                s_resp = await client.get(
-                    f"{base}/api/2.1/unity-catalog/schemas",
-                    params={"catalog_name": catalog_name},
-                )
-                s_resp.raise_for_status()
                 target_schemas = [
                     str(s["name"])
-                    for s in (s_resp.json().get("schemas") or [])
-                    if isinstance(s, dict) and s.get("name") and str(s["name"]) != "information_schema"
+                    for s in await _list_all(
+                        "/api/2.1/unity-catalog/schemas", "schemas", {"catalog_name": catalog_name}
+                    )
+                    if s.get("name") and str(s["name"]) != "information_schema"
                 ]
             for sch in target_schemas:
-                t_resp = await client.get(
-                    f"{base}/api/2.1/unity-catalog/tables",
-                    params={"catalog_name": catalog_name, "schema_name": sch},
-                )
-                t_resp.raise_for_status()
-                for tbl in t_resp.json().get("tables") or []:
+                for tbl in await _list_all(
+                    "/api/2.1/unity-catalog/tables",
+                    "tables",
+                    {"catalog_name": catalog_name, "schema_name": sch},
+                ):
                     if updated_since_ms is not None and int(tbl.get("updated_at") or 0) < updated_since_ms:
                         continue
                     tables_raw.append(tbl)
@@ -1313,7 +1332,9 @@ class DataPlatformCatalogIngestor:
         if not (private_key_pem or password or authenticator):
             raise ValueError("Provide Snowflake `private_key_pem`, `authenticator`, or `password`.")
 
-        def _sync_fetch() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        def _sync_fetch() -> tuple[
+            list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+        ]:
             import snowflake.connector  # type: ignore[import-not-found]
 
             conn_kwargs: dict[str, Any] = {
@@ -1371,16 +1392,47 @@ class DataPlatformCatalogIngestor:
                         c_params,
                     )
                     c_rows = list(cur.fetchall())
-                    return t_rows, c_rows
+                    # Key columns only come from SHOW; a role without the privilege still gets tables/columns
+                    pk_rows: list[dict[str, Any]] = []
+                    fk_rows: list[dict[str, Any]] = []
+                    try:
+                        cur.execute(f"SHOW PRIMARY KEYS IN DATABASE {database}")
+                        pk_rows = list(cur.fetchall())
+                        cur.execute(f"SHOW IMPORTED KEYS IN DATABASE {database}")
+                        fk_rows = list(cur.fetchall())
+                    except Exception:
+                        pass
+                    return t_rows, c_rows, pk_rows, fk_rows
                 finally:
                     cur.close()
             finally:
                 conn.close()
 
-        t_rows, c_rows = await asyncio.to_thread(_sync_fetch)
+        t_rows, c_rows, pk_rows, fk_rows = await asyncio.to_thread(_sync_fetch)
+
+        def _k(row: dict[str, Any], key: str) -> str:
+            return str(row.get(key, row.get(key.upper(), "")) or "").strip()
+
         return cls.from_snowflake_information_schema(
             tables_rows=t_rows,
             columns_rows=c_rows,
+            pk_rows=[
+                {
+                    "TABLE_FQN": f"{_k(r, 'database_name')}.{_k(r, 'schema_name')}.{_k(r, 'table_name')}",
+                    "COLUMN_NAME": _k(r, "column_name"),
+                }
+                for r in pk_rows
+            ],
+            fk_rows=[
+                {
+                    "FROM_TABLE": f"{_k(r, 'fk_database_name')}.{_k(r, 'fk_schema_name')}.{_k(r, 'fk_table_name')}",
+                    "FROM_COLUMN": _k(r, "fk_column_name"),
+                    "TO_TABLE": f"{_k(r, 'pk_database_name')}.{_k(r, 'pk_schema_name')}.{_k(r, 'pk_table_name')}",
+                    "TO_COLUMN": _k(r, "pk_column_name"),
+                    "CONSTRAINT_NAME": _k(r, "fk_name"),
+                }
+                for r in fk_rows
+            ],
             default_acl_groups=default_acl_groups,
         )
 
