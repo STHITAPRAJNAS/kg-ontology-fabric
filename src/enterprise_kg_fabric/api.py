@@ -558,6 +558,13 @@ def create_kg_fabric_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # driver errors can carry hosts/DSNs: never echo them to the caller
+            raise HTTPException(
+                status_code=502, detail="Connector crawl failed: source unreachable or rejected the request."
+            ) from exc
 
     @app.delete("/v1/catalog/connectors/{connector_id}")
     async def delete_connector(
