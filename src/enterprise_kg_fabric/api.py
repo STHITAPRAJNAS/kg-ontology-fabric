@@ -48,7 +48,9 @@ from .models import (
     KGGraphBuildReport,
     KGQualityScorecardReport,
     OntologyAuditEntry,
+    OntologyClassDef,
     OntologyConceptReviewRequest,
+    OntologyRelationDef,
     OntologyInductionReport,
     PPRSearchRequest,
     PPRSearchResponse,
@@ -119,6 +121,13 @@ class DbtManifestIngestionRequest(BaseModel):
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
     induce_domain_ontology: bool = False
+
+
+class SeedOntologyRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    classes: list[OntologyClassDef] = Field(default_factory=list)
+    relations: list[OntologyRelationDef] = Field(default_factory=list)
+    reason: str = ""
 
 
 class RefreshCommunitiesRequest(BaseModel):
@@ -889,6 +898,20 @@ def create_kg_fabric_app(
         if details is None:
             raise HTTPException(status_code=404, detail=f"Entity not found: {entity_id}")
         return details
+
+    @app.post("/v1/ontology/seed")
+    async def seed_ontology(
+        req: SeedOntologyRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        """Expert (SME) ontology input: approved classes / relations that induction never discards."""
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "admin")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.seed_ontology(tenant, req.classes, req.relations, req.reason)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/ontology/review")
     async def review_ontology_concept(

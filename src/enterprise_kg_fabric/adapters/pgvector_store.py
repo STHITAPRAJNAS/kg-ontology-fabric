@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS unified_rag_chunks (
 ALTER TABLE unified_rag_chunks
     ADD COLUMN IF NOT EXISTS acl_groups JSONB NOT NULL DEFAULT '["public"]'::jsonb;
 
+ALTER TABLE unified_rag_chunks ALTER COLUMN canonical_embedding DROP NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_hnsw
     ON unified_rag_chunks USING hnsw (canonical_embedding vector_cosine_ops)
     WITH (m = 16, ef_construction = 64);
@@ -482,6 +484,7 @@ class PgVectorStorePort(ABC):
         only_unindexed_or_changed: bool = False,
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
+        resolve_reference_text: bool = False,
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
 
@@ -893,6 +896,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         only_unindexed_or_changed: bool = False,
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
+        resolve_reference_text: bool = False,
     ) -> list[VectorChunkRecord]:
         table = self._kb_tables.get(kb_id, {})
         values = [
@@ -1061,6 +1065,10 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         return scored[:top_k]
 
 
+def _is_reference(metadata: dict[str, Any] | None) -> bool:
+    return bool(metadata) and metadata.get("storage") == "reference"
+
+
 class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     """
     Production `asyncpg` PostgreSQL + `pgvector` Multi-KB Adapter.
@@ -1078,7 +1086,17 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         allowed_legacy_tables: Sequence[str] | None = None,
         model_router: FederatedEmbeddingModelRouter | None = None,
         dsn_aliases: dict[str, str] | None = None,
+        existing_kb_storage: str | None = None,
     ):
+        # "reference" (default): existing KBs keep only a pointer row (id, hash, ACL); text and
+        # vectors stay in the source table. "copy": the old behaviour (text + 256-d vector copied).
+        self.existing_kb_storage = (
+            existing_kb_storage or os.getenv("KG_FABRIC_EXISTING_KB_STORAGE", "reference")
+        ).strip().lower()
+        if self.existing_kb_storage not in {"reference", "copy"}:
+            raise ValueError("existing_kb_storage must be 'reference' or 'copy'.")
+        # Set by the service: source text is PII-scrubbed on every read in reference mode.
+        self.reference_text_scrubber: Any = None
         self.dsn = dsn
         self.embedding_provider = embedding_provider
         self.canonical_dim = canonical_dim
@@ -1717,6 +1735,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         *,
         enforce_allowlist: bool = True,
         since_updated_at: str | None = None,
+        compute_canonical: bool = True,
     ) -> list[VectorChunkRecord]:
         """
         Directly reads an explicitly allowlisted legacy PostgreSQL `pgvector` table
@@ -1777,12 +1796,14 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         raw_texts = [str(r["txt"]) for r in rows]
         canon_vecs = (
             self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim)
-            if raw_texts
-            else []
+            if raw_texts and compute_canonical
+            else [[] for _ in raw_texts]
         )
         for r, canon_vec in zip(rows, canon_vecs):
             native_vec = self._parse_json_safe(r["emb"]) if r["emb"] else []
             meta = self._parse_json_safe(r["meta"]) if r["meta"] else {}
+            # Row-level ACLs declared in the source metadata govern the chunk in the fabric too
+            src_acls = meta.get("acl_groups") if isinstance(meta, dict) else None
             text_val = str(r["txt"])
             hydrated.append(
                 VectorChunkRecord(
@@ -1795,11 +1816,86 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     native_embedding=[float(x) for x in native_vec],
                     native_embedding_dim=len(native_vec) or registration.embedding_dim,
                     canonical_embedding=canon_vec,
+                    acl_groups=[str(g) for g in src_acls] if isinstance(src_acls, list) and src_acls else ["public"],
                     metadata=meta if isinstance(meta, dict) else {},
                     updated_at=str(r["upd_ts"]) if has_upd_col and r["upd_ts"] else utc_now_iso(),
                 )
             )
         return hydrated
+
+    def _scrub(self, text: str) -> str:
+        return self.reference_text_scrubber(text) if self.reference_text_scrubber else text
+
+    async def _resolve_reference_text(
+        self,
+        items: Sequence[Any],
+        tenant_id: str | None = None,
+        with_vectors: bool = False,
+    ) -> None:
+        """
+        Fills `text` (and optionally `native_embedding`) on pointer rows by reading the source
+        table by primary key. Items are `VectorChunkRecord`s or `RetrievedChunkContext`s.
+        Chunk ids are `{tenant}::{kb}::{source_row_id}`.
+        """
+        by_kb: dict[str, list[Any]] = {}
+        for it in items:
+            if not it.text:
+                by_kb.setdefault(it.kb_id, []).append(it)
+        if not by_kb:
+            return
+        regs = {
+            kb.kb_id: kb
+            for kb in await self.list_registered_kbs(tenant_id=tenant_id)
+            if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+        }
+        for kb_id, pending in by_kb.items():
+            kb = regs.get(kb_id)
+            if kb is None:
+                continue
+            cm = kb.column_mapping
+            validate_legacy_table_access(
+                schema_name=kb.schema_name,
+                table_name=kb.table_name,
+                column_names=[cm.id_column, cm.text_column, cm.embedding_column],
+                allowed_patterns=self.allowed_legacy_tables,
+                enforce_allowlist=True,
+            )
+            # A pointer may only resolve inside the KB owner's tenant: `{tenant}::{kb}::{row_id}`
+            pending = [it for it in pending if it.chunk_id.startswith(f"{kb.tenant_id}::{kb.kb_id}::")]
+            if not pending or (tenant_id is not None and kb.tenant_id != tenant_id):
+                continue
+            row_ids = [it.chunk_id.split("::", 2)[2] for it in pending]
+            vec_sel = f', "{cm.embedding_column}"::text AS emb' if with_vectors else ""
+            async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as conn:
+                rows = await conn.fetch(
+                    f'SELECT "{cm.id_column}"::text AS cid, "{cm.text_column}" AS txt{vec_sel} '
+                    f'FROM "{kb.schema_name}"."{kb.table_name}" '
+                    f'WHERE "{cm.id_column}"::text = ANY($1::text[])',
+                    row_ids,
+                )
+            by_row = {r["cid"]: r for r in rows}
+            for it, rid in zip(pending, row_ids):
+                src = by_row.get(rid)
+                if src is None:
+                    continue  # deleted at the source since the last sync
+                it.text = self._scrub(str(src["txt"]))
+                if with_vectors and src["emb"]:
+                    it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
+
+    async def convert_kb_to_reference(self, tenant_id: str, kb_id: str) -> int:
+        """Drops text and vectors previously copied for an existing KB, keeping the pointer rows."""
+        async with self._scoped_conn(tenant_id) as conn:
+            res = await conn.execute(
+                """
+                UPDATE unified_rag_chunks
+                SET text = '', canonical_embedding = NULL,
+                    metadata = coalesce(metadata, '{}'::jsonb) || '{"storage": "reference"}'::jsonb
+                WHERE tenant_id = $1 AND kb_id = $2 AND text <> ''
+                """,
+                tenant_id,
+                kb_id,
+            )
+        return int(res.split()[-1])
 
     async def upsert_kb_chunks(self, kb_id: str, chunks: Sequence[VectorChunkRecord]) -> int:
         if not chunks:
@@ -1828,7 +1924,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     )
 
         # Group by tenant_id so each batch executes under its strict RLS tenant context
-        missing_canon = [chk for chk in chunks if not chk.canonical_embedding]
+        missing_canon = [
+            chk for chk in chunks if not chk.canonical_embedding and not _is_reference(chk.metadata)
+        ]
         if missing_canon:
             c_vecs = self.embedding_provider.embed_batch(
                 [chk.text for chk in missing_canon], dim=self.canonical_dim
@@ -1838,7 +1936,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
         by_tenant: dict[str, list[tuple[Any, ...]]] = {}
         for chk in chunks:
-            vec_str = "[" + ",".join(f"{v:.6f}" for v in chk.canonical_embedding) + "]"
+            is_ref = _is_reference(chk.metadata)
+            vec_str = (
+                None if is_ref else "[" + ",".join(f"{v:.6f}" for v in chk.canonical_embedding) + "]"
+            )
             meta_copy = dict(chk.metadata)
             acls = list(chk.acl_groups or ["public"])
             meta_copy["acl_groups"] = acls
@@ -1849,7 +1950,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     chk.tenant_id,
                     chk.domain_tag,
                     chk.doc_id,
-                    chk.text,
+                    "" if is_ref else chk.text,
                     chk.content_sha256,
                     vec_str,
                     chk.section_path,
@@ -1884,6 +1985,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         only_unindexed_or_changed: bool = False,
         target_tbox_version: str | None = None,
         tenant_id: str | None = None,
+        resolve_reference_text: bool = False,
     ) -> list[VectorChunkRecord]:
         async with self._scoped_conn(tenant_id or "*") as conn:
             if only_unindexed_or_changed:
@@ -1932,14 +2034,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         doc_id=r["doc_id"],
                         text=r["text"],
                         content_sha256=r["content_sha256"],
-                        canonical_embedding=self._parse_json_safe(r["emb_txt"]),
+                        canonical_embedding=self._parse_json_safe(r["emb_txt"]) if r["emb_txt"] else [],
                         section_path=r["section_path"],
                         acl_groups=[str(g) for g in raw_acls],
                         metadata=meta if isinstance(meta, dict) else {},
                         updated_at=r["updated_at"].isoformat() if r["updated_at"] else utc_now_iso(),
                     )
                 )
-            return out
+        if resolve_reference_text:
+            await self._resolve_reference_text(out, tenant_id=tenant_id, with_vectors=True)
+        return out
 
     async def count_kb_chunks(
         self,
@@ -2010,6 +2114,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 retrieval_channels=["hipporag2_bipartite_passage_ppr"],
                 acl_groups=[str(g) for g in chk_acls],
             )
+        await self._resolve_reference_text(list(out_by_id.values()), tenant_id=tenant_id)
         return [out_by_id[cid] for cid in chunk_ids if cid in out_by_id]
 
     async def mark_chunks_watermarked(self, watermarks: Sequence[KBWatermarkState]) -> None:
@@ -2098,6 +2203,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                       AND ($5::text[] IS NULL OR kb_id = ANY($5::text[]))
                       AND ($6::text[] IS NULL OR domain_tag = ANY($6::text[]))
                       AND ($8::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $8::text[])
+                      AND canonical_embedding IS NOT NULL
                     ORDER BY canonical_embedding <=> $2::vector
                     LIMIT $4
                 ),
@@ -2235,6 +2341,22 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     *[_query_one_legacy(kb) for kb in legacy_kbs],
                     return_exceptions=True,
                 )
+                native_cids = [
+                    f"{tenant_id}::{o[0].kb_id}::{lr['cid']}"
+                    for o in leg_outcomes
+                    if not isinstance(o, BaseException)
+                    for lr in o[1]
+                ]
+                async with self._scoped_conn(tenant_id) as pconn:
+                    pointer_acls = {
+                        r["chunk_id"]: self._parse_json_safe(r["acl_groups"]) or ["public"]
+                        for r in await pconn.fetch(
+                            "SELECT chunk_id, acl_groups FROM unified_rag_chunks "
+                            "WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
+                            tenant_id,
+                            native_cids,
+                        )
+                    }
                 for outcome in leg_outcomes:
                     if isinstance(outcome, BaseException):
                         continue
@@ -2242,12 +2364,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     chan_name = f"pgvector_native_{kb.embedding_model_id}({kb.embedding_dim}d)"
                     for rank, lr in enumerate(lrows, start=1):
                         cid = f"{tenant_id}::{kb.kb_id}::{lr['cid']}"
-                        meta = self._parse_json_safe(lr["meta"]) if lr["meta"] else {}
-                        l_acls = (
-                            meta.get("acl_groups", ["public"])
-                            if isinstance(meta, dict)
-                            else ["public"]
-                        )
+                        # Only rows the fabric has synced are served, under the fabric's own ACLs
+                        # (so POST /v1/acls/sync also governs source-table hits).
+                        if cid not in pointer_acls:
+                            continue
+                        l_acls = pointer_acls[cid]
                         if caller_acls is not None:
                             l_set = {str(g).lower() for g in l_acls}
                             if "public" not in l_set and not caller_acls.intersection(l_set):
@@ -2263,7 +2384,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,
                                 doc_id=str(lr["did"]),
-                                text=str(lr["txt"]),
+                                text=self._scrub(str(lr["txt"])),
                                 rrf_score=round(boost, 5),
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],

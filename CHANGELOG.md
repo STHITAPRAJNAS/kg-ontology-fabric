@@ -3,6 +3,13 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Changed — Reference-Only Storage for Existing KBs & Expert Ontology Input (2026-12-02)
+- **Existing pgvector KBs are no longer copied.** The fabric keeps one pointer row per chunk (id, content hash, ACL) plus the graph triplets that reference it. Text and native vectors stay in the source table: text is read by primary key for extraction and results (PII-scrubbed on every read), and search runs on the KB's own vectors. Edges from these KBs carry chunk references, not text snippets. `KG_FABRIC_EXISTING_KB_STORAGE=copy` restores the old behaviour; KBs copied earlier are stripped on their next sync.
+- Source-table hits are now governed by the fabric's own ACLs (so `POST /v1/acls/sync` applies to them) and row-level `acl_groups` in source metadata are honoured at sync. Before, native-vector hits returned unscrubbed text and ignored synced grants.
+- **`POST /v1/ontology/seed`** (admin): experts add approved classes and relations with synonyms, recorded in the audit trail.
+- **Re-running induction no longer discards the ontology.** It used to replace the whole TBox, wiping expert approve / reject / merge decisions, the audit trail and schema-induced classes. It now only adds, and re-applies every recorded expert decision.
+- Trade-offs in reference mode: no keyword (BM25) search over existing KBs, one source read per returned chunk, and rows deleted at the source are not yet detected.
+
 ### Added — Simulated-Warehouse Harness & Crawler Completeness (2026-12-02)
 - `examples/live_docker_simulated_warehouses_real_schemas_ablation.py`: runs the real Databricks, Snowflake and SQLite crawlers against simulated endpoints that serve real benchmark schemas, checks crawl fidelity, and measures what the ontology and graph add over plain schema-text search on real questions.
 - **Databricks Unity Catalog crawler now follows `next_page_token`** on the schemas and tables list APIs; before, anything beyond the first page was silently dropped.

@@ -442,9 +442,8 @@ class KGQualityAuditor:
                 )
             )
 
-        grounded_edges = [
-            e for e in active_edges if bool(e.source_chunk_ids) and bool(e.evidence_snippets)
-        ]
+        # A chunk reference is the grounding; reference-mode KBs deliberately store no snippet text.
+        grounded_edges = [e for e in active_edges if bool(e.source_chunk_ids)]
         provenance_rate = (
             round(len(grounded_edges) / len(active_edges), 4) if active_edges else 1.0
         )
@@ -468,7 +467,8 @@ class KGQualityAuditor:
             )
 
         # Sampled Triple Faithfulness Verification
-        sampled_edges = active_edges[: max(1, sample_size_faithfulness)] if active_edges else []
+        verifiable_edges = [e for e in active_edges if e.evidence_snippets]
+        sampled_edges = verifiable_edges[: max(1, sample_size_faithfulness)]
         faithfulness_mode = "deterministic_evidence_entailment"
         faithfulness_score = 1.0
         if sampled_edges:
