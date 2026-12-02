@@ -66,6 +66,7 @@ llamaindex = [
 llm = [
     "google-genai>=1.0.0",
     "openai>=1.40.0",
+    "anthropic>=1.0.0",
 ]
 graph-analytics = [
     "networkx>=3.3",
