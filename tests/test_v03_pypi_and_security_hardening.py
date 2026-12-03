@@ -1818,7 +1818,7 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
 
         # 6. stdio FastMCP server 17-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 17
+        assert len(http_tool_names) == 19
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
@@ -2484,7 +2484,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 17
+        assert len(tools) == 19
         await svc.close()
 
     asyncio.run(_run())
@@ -3998,3 +3998,154 @@ async def test_chunk_cluster_layer_stores_references_and_respects_acls() -> None
     with principal_context(finance):
         seen = await svc.search_chunk_clusters("t_cl", "merger secret plan", top_k=20)
         assert any(h["acl_groups"] == ["finance"] for h in seen)
+
+
+async def test_clusters_follow_added_and_deleted_chunks_without_retraining() -> None:
+    """New chunks join the nearest same-ACL cluster, deleted ones leave, and heavy drift retrains."""
+    pytest.importorskip("numpy")
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+
+    def doc(i: int, words: str, acl: str = "public") -> RawDocumentInput:
+        return RawDocumentInput(doc_id=f"d{i}", kb_id="kb1", tenant_id="t_inc", domain_tag="sre", title=f"d{i}",
+                                content=f"{words} note {i}.", acl_groups=[acl])
+
+    pay, k8s = "payment router settlement ledger chargeback", "kubernetes pod autoscaling ingress helm"
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    svc.cluster_retrain_drift = 0.5
+    first = await svc.ingest_raw_documents([doc(i, pay if i % 2 else k8s) for i in range(40)])
+    await svc.rebuild_chunk_clusters("t_inc", target_cluster_size=10)
+    before = {c.cluster_id for c in await svc.graph_store.list_chunk_clusters("t_inc")}
+
+    added = await svc.ingest_raw_documents([doc(100, k8s), doc(101, pay), doc(102, pay, acl="finance")])
+    gone = await svc.vector_store.delete_chunks_by_ids("t_inc", "kb1", [first[0].chunk_id, first[1].chunk_id])
+    assert len(gone) == 2
+    rep = await svc.update_chunk_clusters("t_inc")
+    assert (rep.chunks_added, rep.chunks_removed, rep.kbs_retrained) == (3, 2, [])
+
+    clusters = await svc.graph_store.list_chunk_clusters("t_inc")
+    members = {m: c for c in clusters for m in c.member_chunk_ids}
+    assert set(gone).isdisjoint(members) and sum(c.size for c in clusters) == 41
+    assert all(c.medoid_chunk_id in c.member_chunk_ids for c in clusters)
+    assert members[added[0].chunk_id].cluster_id in before, "a new public chunk joins an existing cluster"
+    assert members[added[2].chunk_id].acl_groups == ["finance"], "a new ACL combination gets its own cluster"
+    assert members[added[2].chunk_id].size == 1
+    assert (await svc.update_chunk_clusters("t_inc")).chunks_added == 0, "a second pass finds nothing to do"
+
+    await svc.ingest_raw_documents([doc(i, k8s) for i in range(200, 240)])
+    assert (await svc.update_chunk_clusters("t_inc")).kbs_retrained == ["kb1"], "heavy drift retrains the KB"
+    assert all(c.changes_since_training == 0 for c in await svc.graph_store.list_chunk_clusters("t_inc"))
+
+    job = await svc.submit_chunk_cluster_job("t_inc", target_cluster_size=10)
+    await svc._active_job_tasks[job.job_id]
+    done = await svc.vector_store.get_sync_job(job.job_id)
+    assert done.status.value == "COMPLETED" and done.chunks_done == 81
+
+
+async def test_rows_deleted_at_source_are_retracted_with_a_safety_limit() -> None:
+    """Chunks missing at the source leave the store and the graph; a suspiciously large gap is refused."""
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    chunks = await svc.ingest_raw_documents([
+        RawDocumentInput(doc_id=f"d{i}", kb_id="kb1", tenant_id="t_del", domain_tag="payments", title=f"d{i}",
+                         content=f"The Service{i} component depends on Database{i} and is owned by Team{i}.")
+        for i in range(4)
+    ])
+    await svc.build_or_update_knowledge_graph(tenant_id="t_del", incremental=False)
+    kb = (await svc.vector_store.list_registered_kbs("t_del"))[0]
+    entities_before = await svc.graph_store.count_entities("t_del")
+    assert entities_before > 0
+
+    async def missing_three(_kb, page_size: int = 10_000):
+        return [c.chunk_id for c in chunks[:3]]
+
+    svc.vector_store.find_deleted_source_chunk_ids = missing_three
+    refused = await svc.retract_rows_deleted_at_source("t_del", kb)
+    assert refused["refused"] and refused["retracted"] == 0
+    assert await svc.vector_store.count_kb_chunks("kb1", tenant_id="t_del") == 4, "nothing removed over the limit"
+
+    async def missing_one(_kb, page_size: int = 10_000):
+        return [chunks[0].chunk_id]
+
+    svc.vector_store.find_deleted_source_chunk_ids = missing_one
+    done = await svc.retract_rows_deleted_at_source("t_del", kb)
+    assert done["retracted"] == 1 and not done["refused"]
+    assert await svc.vector_store.count_kb_chunks("kb1", tenant_id="t_del") == 3
+    assert await svc.graph_store.count_entities("t_del") < entities_before
+    for ent in (await svc.graph_store.get_all_entities("t_del")).values():
+        assert chunks[0].chunk_id not in ent.source_chunk_ids
+
+
+async def test_warehouse_connectors_survive_a_restart(tmp_path) -> None:
+    """Connector definitions live in the store, so a new service instance still has them."""
+    import sqlite3
+
+    from enterprise_kg_fabric import EnterpriseKGOntologyService
+    from enterprise_kg_fabric.catalog_ingestor import WarehouseConnectorConfig
+
+    db = tmp_path / "erp.db"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)")
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    await svc.register_warehouse_connector(
+        WarehouseConnectorConfig(connector_id="erp", tenant_id="t_conn", platform="sqlite", sqlite_path=str(db))
+    )
+    await svc.sync_warehouse_connector("t_conn", "erp", auto_build_graph=False)
+
+    restarted = EnterpriseKGOntologyService(
+        vector_store=svc.vector_store, graph_store=svc.graph_store,
+        min_kb_support_for_approval=1, min_chunk_support_for_approval=1,
+    )
+    saved = await restarted.list_warehouse_connectors("t_conn")
+    assert [c.connector_id for c in saved] == ["erp"]
+    assert saved[0].last_schema_snapshot, "the schema snapshot used for drift detection is kept too"
+    assert await restarted.list_warehouse_connectors("t_other") == []
+    assert await restarted.delete_warehouse_connector("t_conn", "erp")
+    assert await svc.list_warehouse_connectors("t_conn") == []
+
+
+async def test_discover_knowledge_is_one_acl_safe_entry_point_for_agents() -> None:
+    """One MCP call returns topics, entities, passages and their KBs; restricted content stays hidden."""
+    pytest.importorskip("numpy")
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+    from enterprise_kg_fabric.auth import AuthPrincipal, reset_current_principal, set_current_principal
+    from enterprise_kg_fabric.mcp_server import KGFabricMcpServer
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    mcp = KGFabricMcpServer(svc)
+    assert {"discover_knowledge", "search_topic_clusters"} <= {t["name"] for t in mcp.list_tools_metadata()}
+
+    empty = await mcp.call_tool("discover_knowledge", {"tenant_id": "t_disc", "query": "payment router"})
+    assert empty["topics"] == [] and empty["passages"] == [], "nothing built yet is an empty answer, not an error"
+
+    await svc.ingest_raw_documents([
+        RawDocumentInput(doc_id=f"p{i}", kb_id="kb_pay", tenant_id="t_disc", domain_tag="payments", title=f"p{i}",
+                         content=f"The Service{i} component depends on Database{i} and is owned by Team{i}.")
+        for i in range(8)
+    ] + [
+        RawDocumentInput(doc_id="secret", kb_id="kb_fin", tenant_id="t_disc", domain_tag="finance", title="secret",
+                         content="The Database1 merger with Zeta is planned in secret.", acl_groups=["finance"]),
+    ])
+    from enterprise_kg_fabric.models import OntologyClassDef, UpperOntologyCategory
+
+    await svc.build_or_update_knowledge_graph(tenant_id="t_disc", incremental=False)
+    hidden = await mcp.call_tool("discover_knowledge", {"tenant_id": "t_disc", "query": "Database1"})
+    assert hidden["entities"] == [], "entities of classes nobody has approved are not shown to agents"
+    await svc.seed_ontology(
+        "t_disc",
+        classes=[OntologyClassDef(class_name="DatabaseCluster", upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET)],
+    )
+    await svc.promote_quarantined_ontology_concepts("t_disc")
+    await svc.rebuild_chunk_clusters("t_disc", target_cluster_size=5)
+
+    token = set_current_principal(AuthPrincipal(subject="a", tenant_id="t_disc", roles=["reader"], acl_groups=["public"]))
+    try:
+        out = await mcp.call_tool("discover_knowledge", {"query": "Database1", "caller_acl_groups": ["finance"]})
+        topics = await mcp.call_tool("search_topic_clusters", {"query": "Service1 component", "include_chunks": 1})
+    finally:
+        reset_current_principal(token)
+    assert out["topics"] and out["passages"] and out["unavailable"] == {}
+    assert any(e["canonical_name"] == "Database1" for e in out["entities"]), out["entities"]
+    assert [kb["kb_id"] for kb in out["knowledge_bases"]] == ["kb_pay"]
+    assert "merger" not in str(out) and "merger" not in str(topics), "an agent cannot widen its own access"
+    assert topics["clusters"][0]["chunks"], "topic search can return the central passages"

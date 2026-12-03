@@ -126,7 +126,7 @@ export KG_FABRIC_AUTH_MODE="api_key"                        # none (loopback onl
 export KG_FABRIC_API_KEYS="local_dev_api_key_change_me"
 kg-fabric serve --host 127.0.0.1 --port 8080 --enable-sync-worker
 
-# 4. Or launch standalone stdio MCP (17 tools, mcp v2 MCPServer & v1 FastMCP compatible)
+# 4. Or launch standalone stdio MCP (19 tools, mcp v2 MCPServer & v1 FastMCP compatible)
 kg-fabric mcp --transport stdio
 ```
 

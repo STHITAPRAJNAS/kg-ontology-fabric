@@ -242,6 +242,15 @@ CREATE TABLE IF NOT EXISTS kg_dlq_chunks (
 CREATE INDEX IF NOT EXISTS idx_kg_dlq_chunks_tenant
     ON kg_dlq_chunks (tenant_id, failed_at DESC);
 
+-- Connector definitions hold env-var *names* only, never credentials.
+CREATE TABLE IF NOT EXISTS kg_warehouse_connectors (
+    tenant_id TEXT NOT NULL,
+    connector_id TEXT NOT NULL,
+    config_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, connector_id)
+);
+
 CREATE TABLE IF NOT EXISTS kg_community_summaries (
     tenant_id TEXT NOT NULL,
     community_id TEXT NOT NULL,
@@ -259,6 +268,7 @@ ALTER TABLE enterprise_tbox_registry ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_sync_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -328,6 +338,17 @@ CREATE POLICY rls_dlq_chunks_tenant ON kg_dlq_chunks
 
 DROP POLICY IF EXISTS rls_community_summaries_tenant ON kg_community_summaries;
 CREATE POLICY rls_community_summaries_tenant ON kg_community_summaries
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_warehouse_connectors_tenant ON kg_warehouse_connectors;
+CREATE POLICY rls_warehouse_connectors_tenant ON kg_warehouse_connectors
     USING (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -421,6 +442,26 @@ class PgVectorStorePort(ABC):
 
     async def set_legacy_sync_cursor(self, kb_id: str, cursor_iso: str) -> None:
         return None
+
+    async def save_warehouse_connector(self, config: Any) -> None:
+        raise NotImplementedError
+
+    async def list_warehouse_connectors(self, tenant_id: str | None = None) -> list[Any]:
+        raise NotImplementedError
+
+    async def delete_warehouse_connector(self, tenant_id: str, connector_id: str) -> bool:
+        raise NotImplementedError
+
+    async def find_deleted_source_chunk_ids(
+        self, kb: VectorKBRegistration, page_size: int = 10_000
+    ) -> list[str]:
+        """Chunk ids the fabric holds for an existing KB whose row no longer exists at the source."""
+        return []
+
+    async def delete_chunks_by_ids(
+        self, tenant_id: str, kb_id: str, chunk_ids: Sequence[str]
+    ) -> list[str]:
+        raise NotImplementedError
 
     async def try_acquire_advisory_lock(self, lock_key: int) -> bool:
         return True
@@ -585,6 +626,30 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._communities: dict[str, list[CommunitySummaryRecord]] = {}
         self._legacy_cursors: dict[str, str] = {}
         self._advisory_locks: set[int] = set()
+        self._connectors: dict[tuple[str, str], Any] = {}
+
+    async def save_warehouse_connector(self, config: Any) -> None:
+        self._connectors[(config.tenant_id, config.connector_id)] = config.model_copy(deep=True)
+
+    async def list_warehouse_connectors(self, tenant_id: str | None = None) -> list[Any]:
+        return [
+            c.model_copy(deep=True)
+            for (tid, _), c in sorted(self._connectors.items())
+            if tenant_id is None or tid == tenant_id
+        ]
+
+    async def delete_warehouse_connector(self, tenant_id: str, connector_id: str) -> bool:
+        return self._connectors.pop((tenant_id, connector_id), None) is not None
+
+    async def delete_chunks_by_ids(
+        self, tenant_id: str, kb_id: str, chunk_ids: Sequence[str]
+    ) -> list[str]:
+        table = self._kb_tables.get(kb_id, {})
+        gone = [c for c in chunk_ids if c in table and table[c].tenant_id == tenant_id]
+        for cid in gone:
+            del table[cid]
+            self._watermarks.pop((kb_id, cid), None)
+        return gone
 
     async def try_acquire_advisory_lock(self, lock_key: int) -> bool:
         if lock_key in self._advisory_locks:
@@ -1317,6 +1382,117 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     chunk_ids,
                 )
             return chunk_ids
+
+    async def save_warehouse_connector(self, config: Any) -> None:
+        async with self._scoped_conn(config.tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO kg_warehouse_connectors (tenant_id, connector_id, config_json, updated_at)
+                VALUES ($1, $2, $3::jsonb, NOW())
+                ON CONFLICT (tenant_id, connector_id)
+                DO UPDATE SET config_json = EXCLUDED.config_json, updated_at = NOW()
+                """,
+                config.tenant_id,
+                config.connector_id,
+                config.model_dump_json(),
+            )
+
+    async def list_warehouse_connectors(self, tenant_id: str | None = None) -> list[Any]:
+        from ..catalog_ingestor import WarehouseConnectorConfig
+
+        async with self._scoped_conn(tenant_id or "*") as conn:
+            rows = await conn.fetch(
+                "SELECT config_json FROM kg_warehouse_connectors "
+                "WHERE ($1::text IS NULL OR tenant_id = $1) ORDER BY tenant_id, connector_id",
+                tenant_id,
+            )
+        return [WarehouseConnectorConfig.model_validate(self._parse_json_safe(r["config_json"])) for r in rows]
+
+    async def delete_warehouse_connector(self, tenant_id: str, connector_id: str) -> bool:
+        async with self._scoped_conn(tenant_id) as conn:
+            res = await conn.execute(
+                "DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1 AND connector_id = $2",
+                tenant_id,
+                connector_id,
+            )
+        return res.endswith(" 1")
+
+    async def find_deleted_source_chunk_ids(
+        self, kb: VectorKBRegistration, page_size: int = 10_000
+    ) -> list[str]:
+        """
+        Pages through the fabric's rows for the KB and asks the source table, by primary key,
+        which of them still exist. Memory stays bounded and the source's own key index is used.
+        """
+        if kb.source_type != KBSourceType.EXISTING_PGVECTOR_KB:
+            return []
+        cm = kb.column_mapping
+        validate_legacy_table_access(
+            schema_name=kb.schema_name,
+            table_name=kb.table_name,
+            column_names=[cm.id_column],
+            allowed_patterns=self.allowed_legacy_tables,
+            enforce_allowlist=True,
+        )
+        source = f'"{kb.schema_name}"."{kb.table_name}"'
+        async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as src:
+            # the key's own type (from the catalog, not from the caller) keeps its index usable
+            id_type = await src.fetchval(
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                "WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped",
+                source,
+                cm.id_column,
+            )
+        if not id_type:
+            raise RuntimeError(f"Source table for KB '{kb.kb_id}' is missing; refusing to treat its rows as deleted.")
+        prefix = f"{kb.tenant_id}::{kb.kb_id}::"
+        missing: list[str] = []
+        last = ""
+        while True:
+            async with self._scoped_conn(kb.tenant_id) as conn:
+                rows = await conn.fetch(
+                    "SELECT chunk_id FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2 "
+                    "AND chunk_id > $3 ORDER BY chunk_id LIMIT $4",
+                    kb.tenant_id,
+                    kb.kb_id,
+                    last,
+                    page_size,
+                )
+            if not rows:
+                return missing
+            last = rows[-1]["chunk_id"]
+            row_ids = [r["chunk_id"][len(prefix) :] for r in rows if r["chunk_id"].startswith(prefix)]
+            async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as src:
+                found = {
+                    r["cid"]
+                    for r in await src.fetch(
+                        f'SELECT "{cm.id_column}"::text AS cid FROM {source} '
+                        f'WHERE "{cm.id_column}" = ANY($1::text[]::{id_type}[])',
+                        row_ids,
+                    )
+                }
+            missing.extend(prefix + rid for rid in row_ids if rid not in found)
+
+    async def delete_chunks_by_ids(
+        self, tenant_id: str, kb_id: str, chunk_ids: Sequence[str]
+    ) -> list[str]:
+        if not chunk_ids:
+            return []
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "DELETE FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2 "
+                "AND chunk_id = ANY($3::text[]) RETURNING chunk_id",
+                tenant_id,
+                kb_id,
+                list(chunk_ids),
+            )
+            gone = [r["chunk_id"] for r in rows]
+            await conn.execute(
+                "DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1 AND chunk_id = ANY($2::text[])",
+                kb_id,
+                gone,
+            )
+            return gone
 
     async def delete_canonical_entity_embeddings(
         self, tenant_id: str, entity_ids: Sequence[str]
