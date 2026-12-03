@@ -4192,3 +4192,41 @@ def test_llm_placeholder_and_invented_entities_are_not_turned_into_facts() -> No
     assert _is_grounded_entity_name("B Reactor", text) and _is_grounded_entity_name("Manhattan Project", text)
     for junk in ("not explicitly mentioned", "Unknown", "N/A", "", "Eiffel Tower", "x" * 200):
         assert not _is_grounded_entity_name(junk, text), junk
+
+
+def test_hits_from_different_embedding_models_are_ranked_in_one_space() -> None:
+    """A model's raw distances must not decide the order across models; the common-space score does."""
+    from enterprise_kg_fabric.adapters.pgvector_store import rank_hits_across_models
+
+    one_model = {("minilm", 384): [(0.30, "a2"), (0.10, "a1"), (0.50, "a3")]}
+    assert rank_hits_across_models(one_model) == {"a1": 1, "a2": 2, "a3": 3}
+
+    # model "bge" reports far smaller distances for weaker passages
+    two = {("minilm", 384): [(0.40, "a1"), (0.45, "a2"), (0.90, "a3")], ("bge", 384): [(0.05, "b1"), (0.06, "b2")]}
+    separate = rank_hits_across_models(two)
+    assert separate["a1"] == separate["b1"] == 1, "without a common space each model's best hit ties"
+
+    merged = rank_hits_across_models(two, {"a1": 0.81, "a2": 0.35, "b1": 0.40, "b2": 0.77})
+    assert [cid for cid, _ in sorted(merged.items(), key=lambda kv: kv[1])] == ["a1", "b2", "b1", "a2", "a3"]
+    assert merged["a3"] > 4, "a hit that was not re-scored stays behind every re-scored hit"
+
+
+def test_extraction_prompt_explains_the_ontology_to_the_model() -> None:
+    """The model is told what each predicate means and which classes it joins, not just its name."""
+    from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
+    from enterprise_kg_fabric.models import EnterpriseCompiledTBox, OntologyClassDef, OntologyRelationDef
+
+    tbox = EnterpriseCompiledTBox(
+        classes={
+            "Organization": OntologyClassDef(class_name="Organization", upper_category=UpperOntologyCategory.ACTOR_OR_ORG, description="A company or agency."),
+            "Location": OntologyClassDef(class_name="Location", upper_category=UpperOntologyCategory.LOCATION_OR_REGION),
+        },
+        relations={
+            "ORG_BASED_IN": OntologyRelationDef(predicate="ORG_BASED_IN", domain_classes=["Organization"], range_classes=["Location"], description="Where the organization has its seat."),
+            "RELATED_TO": OntologyRelationDef(predicate="RELATED_TO"),
+        },
+    )
+    brief = StructuredLLMExtractorAdapter._ontology_brief(tbox)
+    assert "- Organization: A company or agency." in brief and "- Location\n" in brief
+    assert "- ORG_BASED_IN (Organization -> Location): Where the organization has its seat." in brief
+    assert "- RELATED_TO (any -> any)" in brief

@@ -1159,6 +1159,25 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         return scored[:top_k]
 
 
+def rank_hits_across_models(
+    by_model: dict[Any, list[tuple[float, str]]],
+    common_scores: dict[str, float] | None = None,
+) -> dict[str, int]:
+    """
+    Rank (1 = best) of every hit from a search across existing KBs. `by_model` holds
+    `(distance, chunk_id)` per embedding model: distances are comparable inside one model, so each
+    model's hits are ranked together. Distances from different models are not comparable; when
+    `common_scores` is given (similarity to the query in the fabric's own embedding space, for the
+    best hits of each model) those hits are ranked together by that score, ahead of all others.
+    """
+    rank = {cid: pos for hits in by_model.values() for pos, (_, cid) in enumerate(sorted(hits), start=1)}
+    if common_scores:
+        best_first = sorted(common_scores, key=lambda cid: common_scores[cid], reverse=True)
+        rank = {cid: len(best_first) + pos for cid, pos in rank.items()}
+        rank.update({cid: pos for pos, cid in enumerate(best_first, start=1)})
+    return rank
+
+
 def _is_reference(metadata: dict[str, Any] | None) -> bool:
     return bool(metadata) and metadata.get("storage") == "reference"
 
@@ -2057,11 +2076,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         items: Sequence[Any],
         tenant_id: str | None = None,
         with_vectors: bool = False,
+        kbs: Sequence[VectorKBRegistration] | None = None,
     ) -> None:
         """
         Fills `text` (and optionally `native_embedding`) on pointer rows by reading the source
         table by primary key. Items are `VectorChunkRecord`s or `RetrievedChunkContext`s.
-        Chunk ids are `{tenant}::{kb}::{source_row_id}`.
+        Chunk ids are `{tenant}::{kb}::{source_row_id}`. KBs in the same database are read in one
+        statement. `kbs` saves re-reading the registry when the caller already has it.
         """
         by_kb: dict[str, list[Any]] = {}
         for it in items:
@@ -2071,9 +2092,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             return
         regs = {
             kb.kb_id: kb
-            for kb in await self.list_registered_kbs(tenant_id=tenant_id)
+            for kb in (kbs if kbs is not None else await self.list_registered_kbs(tenant_id=tenant_id))
             if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
         }
+        todo: dict[tuple[str, str], list[tuple[VectorKBRegistration, list[Any], list[str]]]] = {}
         for kb_id, pending in by_kb.items():
             kb = regs.get(kb_id)
             if kb is None:
@@ -2091,23 +2113,30 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             if not pending or (tenant_id is not None and kb.tenant_id != tenant_id):
                 continue
             row_ids = [it.chunk_id.split("::", 2)[2] for it in pending]
-            vec_sel = f', "{cm.embedding_column}"::text AS emb' if with_vectors else ""
-            id_type = await self._source_id_type(kb)
-            async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as conn:
-                rows = await conn.fetch(
-                    f'SELECT "{cm.id_column}"::text AS cid, "{cm.text_column}" AS txt{vec_sel} '
-                    f'FROM "{kb.schema_name}"."{kb.table_name}" '
-                    f'WHERE "{cm.id_column}" = ANY($1::text[]::{id_type}[])',
-                    row_ids,
-                )
-            by_row = {r["cid"]: r for r in rows}
-            for it, rid in zip(pending, row_ids):
-                src = by_row.get(rid)
-                if src is None:
-                    continue  # deleted at the source since the last sync
-                it.text = self._scrub(str(src["txt"]))
-                if with_vectors and src["emb"]:
-                    it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
+            todo.setdefault((kb.postgres_dsn_alias or "primary", kb.tenant_id), []).append((kb, pending, row_ids))
+        for (alias, kb_tenant), group in todo.items():
+            for start in range(0, len(group), 16):
+                part = group[start : start + 16]
+                selects = []
+                for k, (kb, _, _) in enumerate(part):
+                    cm = kb.column_mapping
+                    vec_sel = f', "{cm.embedding_column}"::text AS emb' if with_vectors else ""
+                    selects.append(
+                        f'SELECT {k} AS k, "{cm.id_column}"::text AS cid, "{cm.text_column}"::text AS txt{vec_sel} '
+                        f'FROM "{kb.schema_name}"."{kb.table_name}" '
+                        f'WHERE "{cm.id_column}" = ANY(${k + 1}::text[]::{await self._source_id_type(kb)}[])'
+                    )
+                async with self._scoped_alias_conn(alias, kb_tenant) as conn:
+                    rows = await conn.fetch(" UNION ALL ".join(selects), *[ids for _, _, ids in part])
+                by_row = {(r["k"], r["cid"]): r for r in rows}
+                for k, (_, pending, row_ids) in enumerate(part):
+                    for it, rid in zip(pending, row_ids):
+                        src = by_row.get((k, rid))
+                        if src is None:
+                            continue  # deleted at the source since the last sync
+                        it.text = self._scrub(str(src["txt"]))
+                        if with_vectors and src["emb"]:
+                            it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
 
     async def iter_kb_vectors(  # type: ignore[override]
         self, kb: VectorKBRegistration, page_size: int = 5000
@@ -2599,7 +2628,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 }
                 sem = asyncio.Semaphore(self.fanout_concurrency)
 
-                async def _query_one_legacy(kb: VectorKBRegistration) -> tuple[VectorKBRegistration, list[Any]]:
+                def _legacy_select(kb: VectorKBRegistration, k: int) -> str:
                     cm = kb.column_mapping
                     validate_legacy_table_access(
                         schema_name=kb.schema_name,
@@ -2612,26 +2641,52 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         allowed_patterns=self.allowed_legacy_tables,
                         enforce_allowlist=True,
                     )
-                    n_vec_str = group_vec_lits[(kb.embedding_model_id, kb.embedding_dim)]
-                    async with sem:
-                        async with self._scoped_alias_conn(
-                            kb.postgres_dsn_alias, tenant_id
-                        ) as lconn:
-                            lrows = await lconn.fetch(
-                                # ids and distances only: text is read later, for the final results
-                                f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
-                                f'"{cm.embedding_column}" <=> $1::vector AS dist '
-                                f'FROM "{kb.schema_name}"."{kb.table_name}" '
-                                f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
-                                n_vec_str,
-                                top_k,  # hits are merged by distance, so top_k per KB is sufficient
-                            )
-                    return kb, lrows
+                    # ids and distances only: text is read later, for the final results
+                    return (
+                        f'(SELECT {k} AS k, "{cm.id_column}"::text AS cid, "{cm.doc_id_column}"::text AS did, '
+                        f'"{cm.embedding_column}" <=> $1::vector AS dist '
+                        f'FROM "{kb.schema_name}"."{kb.table_name}" '
+                        # hits are merged by distance, so top_k per KB is sufficient
+                        f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2)'
+                    )
 
-                leg_outcomes = await asyncio.gather(
-                    *[_query_one_legacy(kb) for kb in legacy_kbs],
-                    return_exceptions=True,
-                )
+                async def _query_legacy_batch(batch: list[VectorKBRegistration]) -> list[Any]:
+                    """
+                    One statement for a few KBs that share a database and an embedding model: a
+                    transaction per KB cost five round trips each, which capped an API process at
+                    ~15 searches/s. If the statement fails (a dropped table), each KB is retried on
+                    its own so one broken KB cannot hide the others.
+                    """
+                    n_vec_str = group_vec_lits[(batch[0].embedding_model_id, batch[0].embedding_dim)]
+                    async with sem:
+                        try:
+                            selects = [_legacy_select(kb, k) for k, kb in enumerate(batch)]
+                            async with self._scoped_alias_conn(batch[0].postgres_dsn_alias, tenant_id) as lconn:
+                                rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, top_k)
+                            return [(kb, [r for r in rows if r["k"] == k]) for k, kb in enumerate(batch)]
+                        except Exception as exc:
+                            if len(batch) == 1:
+                                return [exc]
+                    retried = await asyncio.gather(*[_query_legacy_batch([kb]) for kb in batch])
+                    return [o for outs in retried for o in outs]
+
+                by_source: dict[tuple[str, str, int], list[VectorKBRegistration]] = {}
+                for kb in legacy_kbs:
+                    by_source.setdefault(
+                        (kb.postgres_dsn_alias or "primary", kb.embedding_model_id, kb.embedding_dim), []
+                    ).append(kb)
+                per_stmt = 4  # measured: latency as low as one KB per statement, twice the throughput
+                leg_outcomes = [
+                    o
+                    for outs in await asyncio.gather(
+                        *[
+                            _query_legacy_batch(group[i : i + per_stmt])
+                            for group in by_source.values()
+                            for i in range(0, len(group), per_stmt)
+                        ]
+                    )
+                    for o in outs
+                ]
                 native_cids = [
                     f"{tenant_id}::{o[0].kb_id}::{lr['cid']}"
                     for o in leg_outcomes
@@ -2659,11 +2714,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         by_model.setdefault(
                             (outcome[0].embedding_model_id, outcome[0].embedding_dim), []
                         ).append((float(lr["dist"]), f"{tenant_id}::{outcome[0].kb_id}::{lr['cid']}"))
-                model_rank = {
-                    cid: pos
-                    for hits in by_model.values()
-                    for pos, (_, cid) in enumerate(sorted(hits), start=1)
-                }
+                model_rank = rank_hits_across_models(by_model)
                 common_text: dict[str, str] = {}
                 if len(by_model) > 1:
                     # Distances from different embedding models are not comparable, and ranking each
@@ -2685,21 +2736,17 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         for _, cid in sorted(hits)[:top_k]
                         if cid in pointer_acls
                     ]
-                    await self._resolve_reference_text(shortlist, tenant_id=tenant_id)
+                    await self._resolve_reference_text(shortlist, tenant_id=tenant_id, kbs=kbs)
                     shortlist = [c for c in shortlist if c.text]
                     if shortlist:
                         vecs = self.embedding_provider.embed_batch(
                             [c.text for c in shortlist], dim=len(query_embedding)
                         )
-                        order = sorted(
-                            zip((cosine_similarity(query_embedding, v) for v in vecs), shortlist),
-                            key=lambda pair: pair[0],
-                            reverse=True,
+                        common_text = {c.chunk_id: c.text for c in shortlist}
+                        model_rank = rank_hits_across_models(
+                            by_model,
+                            {c.chunk_id: cosine_similarity(query_embedding, v) for c, v in zip(shortlist, vecs)},
                         )
-                        common_text = {c.chunk_id: c.text for _, c in order}
-                        tail = len(order)
-                        model_rank = {cid: tail + pos for cid, pos in model_rank.items()}
-                        model_rank.update({c.chunk_id: pos for pos, (_, c) in enumerate(order, start=1)})
                 for outcome in leg_outcomes:
                     if isinstance(outcome, BaseException):
                         continue
@@ -2740,7 +2787,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 for res in results:
                     if res.text:
                         res.text = self._scrub(res.text)
-                await self._resolve_reference_text(results, tenant_id=tenant_id)
+                await self._resolve_reference_text(results, tenant_id=tenant_id, kbs=kbs)
 
         return results
 

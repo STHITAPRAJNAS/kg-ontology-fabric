@@ -145,18 +145,37 @@ class StructuredLLMExtractorAdapter:
             qualifiers["negated_or_prohibited"] = True
         return qualifiers
 
+    @staticmethod
+    def _ontology_brief(tbox: EnterpriseCompiledTBox) -> str:
+        """
+        Classes and predicates with their meaning and the classes each predicate joins. Given
+        names alone, models guessed between near-synonyms (LOCATED_IN for an organization's seat).
+        """
+        classes = [
+            f"- {name}" + (f": {c.description[:160]}" if c.description else "")
+            for name, c in sorted(tbox.classes.items())
+        ]
+        preds = [
+            f"- {name} ({' | '.join(r.domain_classes) or 'any'} -> {' | '.join(r.range_classes) or 'any'})"
+            + (f": {r.description[:160]}" if r.description else "")
+            for name, r in sorted(tbox.relations.items())
+        ]
+        return (
+            "Allowed Classes:\n" + "\n".join(classes)
+            + "\nAllowed Predicates (subject class -> object class):\n" + "\n".join(preds)
+            + "\nExtract every fact the text states for these predicates, between every pair of "
+            "names it holds for. Write names exactly as they appear in the text."
+        )
+
     def _build_extraction_prompt(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
     ) -> str:
-        allowed_classes = sorted(tbox.classes.keys())
-        allowed_preds = sorted(tbox.relations.keys())
         return (
             "Extract factual knowledge graph triples with optional N-ary qualifiers "
             "(condition, approved_by) strictly using these ontology classes and predicates.\n"
             'Return ONLY valid JSON matching: {"triples": [{"subject": str, "subject_class": str, '
             '"predicate": str, "object": str, "object_class": str, "confidence": float, "qualifiers": {}}]}.\n'
-            f"Allowed Classes: {allowed_classes}\n"
-            f"Allowed Predicates: {allowed_preds}\n\n"
+            f"{self._ontology_brief(tbox)}\n\n"
             f"Text:\n{chunk.text}"
         )
 
@@ -223,8 +242,7 @@ class StructuredLLMExtractorAdapter:
                 "Extract factual knowledge graph triples with optional N-ary qualifiers "
                 "(condition, approved_by) strictly using these ontology classes and predicates. "
                 "Return no triples when the text states no such fact.\n"
-                f"Allowed Classes: {sorted(tbox.classes.keys())}\n"
-                f"Allowed Predicates: {sorted(tbox.relations.keys())}"
+                f"{self._ontology_brief(tbox)}"
             ),
             output_config={"effort": "low"},
             messages=[{"role": "user", "content": f"Text:\n{chunk.text}"}],

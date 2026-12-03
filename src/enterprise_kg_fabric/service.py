@@ -172,7 +172,7 @@ class EnterpriseKGOntologyService:
         # and a crash or restart loses at most one batch (0 = one unbounded pass, the old behaviour).
         self.build_batch_chunks = max(0, int(os.getenv("KG_FABRIC_BUILD_BATCH_CHUNKS", "2000")))
         self.induction_sample_pool_per_kb = 2000
-        self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any]]] = {}
+        self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any], set[str]]] = {}
         self.job_heartbeat_interval_sec = max(0.2, float(job_heartbeat_interval_sec))
         self.job_stale_timeout_sec = max(2.0, float(job_stale_timeout_sec))
         self._job_submit_lock = asyncio.Lock()
@@ -2681,7 +2681,7 @@ class EnterpriseKGOntologyService:
         if limit <= 0 or len(kbs) <= limit:
             return kbs
         clusters, groups = await self._load_chunk_clusters(tenant_id)
-        clustered = {c.kb_id for c in clusters}
+        clustered = self._cluster_cache[tenant_id][3]
         candidates = {kb.kb_id for kb in kbs if kb.kb_id in clustered}
         np = _np()
         ranked: list[list[str]] = []
@@ -2714,7 +2714,7 @@ class EnterpriseKGOntologyService:
             by_space.setdefault((c.embedding_model_id, c.embedding_dim), []).append(i)
         for space, idxs in by_space.items():
             groups[space] = (idxs, normalize_rows([clusters[i].centroid for i in idxs]))
-        self._cluster_cache[tenant_id] = (time.monotonic(), clusters, groups)
+        self._cluster_cache[tenant_id] = (time.monotonic(), clusters, groups, {c.kb_id for c in clusters})
         return clusters, groups
 
     async def search_chunk_clusters(
