@@ -46,6 +46,23 @@ except ImportError:
                 self.opened_at = time.monotonic()
 
 
+_PLACEHOLDER_NAMES = frozenset(
+    "unknown none null n/a na unspecified undefined other various it they this that".split()
+)
+_PLACEHOLDER_PHRASES = ("not mentioned", "not explicitly", "not specified", "not stated", "not provided", "not applicable")
+
+
+def _is_grounded_entity_name(name: str, text_lower: str) -> bool:
+    """
+    Smaller models fill required fields with placeholders ("not explicitly mentioned") or invent
+    endpoints. A usable name is short, is not a placeholder, and shares a word with the passage.
+    """
+    n = name.strip().lower()
+    if not n or len(n) > 120 or n in _PLACEHOLDER_NAMES or any(p in n for p in _PLACEHOLDER_PHRASES):
+        return False
+    return any(w in text_lower for w in re.findall(r"[a-z0-9]{3,}", n)) or n in text_lower
+
+
 class _LLMStructuredTriple(BaseModel):
     subject: str
     subject_class: str
@@ -268,7 +285,13 @@ class StructuredLLMExtractorAdapter:
                 self.circuit_breaker.record_success()
                 entities: list[ExtractedEntityMention] = []
                 triples: list[ExtractedRelationTriple] = []
+                text_low = chunk.text.lower()
                 for t in payload.triples:
+                    if t.subject.strip().lower() == t.object.strip().lower() or not (
+                        _is_grounded_entity_name(t.subject, text_low)
+                        and _is_grounded_entity_name(t.object, text_low)
+                    ):
+                        continue  # placeholder or invented endpoint: not a fact about this passage
                     s_cls = tbox.resolve_class(t.subject_class)
                     o_cls = tbox.resolve_class(t.object_class)
                     pred = tbox.resolve_predicate(t.predicate)

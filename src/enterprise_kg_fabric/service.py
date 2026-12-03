@@ -2673,8 +2673,8 @@ class EnterpriseKGOntologyService:
         """
         Picks the existing KBs worth searching for a query, from the cluster centroids: the query is
         embedded once per embedding model, KBs are ranked by their closest cluster within each
-        model, and the models take turns filling `fanout_max_kbs` places (similarities from
-        different models are not comparable, ranks are). A KB without clusters is always searched,
+        model, and each model gets a share of the `fanout_max_kbs` places in proportion to the
+        clusters it holds (similarities from different models are not comparable). A KB without clusters is always searched,
         so a KB can never become invisible just because it has not been clustered yet.
         """
         limit = self.fanout_max_kbs
@@ -2695,12 +2695,12 @@ class EnterpriseKGOntologyService:
                     if len(order) >= limit:
                         break
             ranked.append(order)
-        chosen: list[str] = []
-        for rank in range(limit):
-            for order in ranked:
-                if rank < len(order) and order[rank] not in chosen and len(chosen) < limit:
-                    chosen.append(order[rank])
-        keep = set(chosen)
+        # places are shared out by how much each model holds (at least one each): equal turns gave
+        # a model with a tenth of the KBs half of the places
+        sizes = [len(idxs) for idxs, _ in groups.values()]
+        keep: set[str] = set()
+        for order, size in zip(ranked, sizes):
+            keep.update(order[: max(1, round(limit * size / max(1, sum(sizes))))])
         return [kb for kb in kbs if kb.kb_id in keep or kb.kb_id not in clustered]
 
     async def _load_chunk_clusters(self, tenant_id: str) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:

@@ -2664,6 +2664,42 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     for hits in by_model.values()
                     for pos, (_, cid) in enumerate(sorted(hits), start=1)
                 }
+                common_text: dict[str, str] = {}
+                if len(by_model) > 1:
+                    # Distances from different embedding models are not comparable, and ranking each
+                    # model separately gives a model holding 10% of the data half of every result
+                    # list. The best few hits of each model are re-scored against the query in one
+                    # space (the fabric's own embedding model) and ranked together.
+                    kb_of = {
+                        f"{tenant_id}::{o[0].kb_id}::{lr['cid']}": o[0]
+                        for o in leg_outcomes
+                        if not isinstance(o, BaseException)
+                        for lr in o[1]
+                    }
+                    shortlist = [
+                        RetrievedChunkContext(
+                            chunk_id=cid, kb_id=kb_of[cid].kb_id, domain_tag=kb_of[cid].domain_tag,
+                            doc_id="", text="", rrf_score=0.0,
+                        )
+                        for hits in by_model.values()
+                        for _, cid in sorted(hits)[:top_k]
+                        if cid in pointer_acls
+                    ]
+                    await self._resolve_reference_text(shortlist, tenant_id=tenant_id)
+                    shortlist = [c for c in shortlist if c.text]
+                    if shortlist:
+                        vecs = self.embedding_provider.embed_batch(
+                            [c.text for c in shortlist], dim=len(query_embedding)
+                        )
+                        order = sorted(
+                            zip((cosine_similarity(query_embedding, v) for v in vecs), shortlist),
+                            key=lambda pair: pair[0],
+                            reverse=True,
+                        )
+                        common_text = {c.chunk_id: c.text for _, c in order}
+                        tail = len(order)
+                        model_rank = {cid: tail + pos for cid, pos in model_rank.items()}
+                        model_rank.update({c.chunk_id: pos for pos, (_, c) in enumerate(order, start=1)})
                 for outcome in leg_outcomes:
                     if isinstance(outcome, BaseException):
                         continue
@@ -2691,7 +2727,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,
                                 doc_id=str(lr["did"]),
-                                text="",
+                                text=common_text.get(cid, ""),
                                 rrf_score=round(boost, 5),
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],

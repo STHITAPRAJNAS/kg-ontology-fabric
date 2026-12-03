@@ -4182,3 +4182,13 @@ async def test_queries_are_routed_to_the_best_matching_kbs_and_unclustered_kbs_s
     assert routed == {"kb_hr", "kb_new"}, routed
     svc.fanout_max_kbs = 2
     assert len(await svc._route_existing_kbs("t_route", "settlement ledger", kbs)) == 3
+
+
+def test_llm_placeholder_and_invented_entities_are_not_turned_into_facts() -> None:
+    """Facts whose endpoints are placeholders or absent from the passage are dropped (seen with a 7B local model)."""
+    from enterprise_kg_fabric.llm_extractor import _is_grounded_entity_name
+
+    text = "the b reactor at hanford was part of the manhattan project."
+    assert _is_grounded_entity_name("B Reactor", text) and _is_grounded_entity_name("Manhattan Project", text)
+    for junk in ("not explicitly mentioned", "Unknown", "N/A", "", "Eiffel Tower", "x" * 200):
+        assert not _is_grounded_entity_name(junk, text), junk
