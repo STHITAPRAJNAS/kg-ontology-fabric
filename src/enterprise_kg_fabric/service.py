@@ -187,6 +187,10 @@ class EnterpriseKGOntologyService:
             canonical_dim=canonical_embedding_dim,
             model_router=self.model_router,
         )
+        # Above this many existing KBs a query is routed to the best-matching ones instead of all (0 = all).
+        self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "16"))
+        if hasattr(self.vector_store, "kb_router"):
+            self.vector_store.kb_router = self._route_existing_kbs
         if hasattr(self.vector_store, "reference_text_scrubber"):
             self.vector_store.reference_text_scrubber = (
                 lambda text: self.pii_redactor.analyze_and_redact(text).scrubbed_text
@@ -2664,6 +2668,40 @@ class EnterpriseKGOntologyService:
             return rep.chunks_clustered
 
         return await self.submit_async_build_job(tenant_id, incremental=incremental, work=_work)
+
+    async def _route_existing_kbs(self, tenant_id: str, query: str, kbs: list[Any]) -> list[Any]:
+        """
+        Picks the existing KBs worth searching for a query, from the cluster centroids: the query is
+        embedded once per embedding model, KBs are ranked by their closest cluster within each
+        model, and the models take turns filling `fanout_max_kbs` places (similarities from
+        different models are not comparable, ranks are). A KB without clusters is always searched,
+        so a KB can never become invisible just because it has not been clustered yet.
+        """
+        limit = self.fanout_max_kbs
+        if limit <= 0 or len(kbs) <= limit:
+            return kbs
+        clusters, groups = await self._load_chunk_clusters(tenant_id)
+        clustered = {c.kb_id for c in clusters}
+        candidates = {kb.kb_id for kb in kbs if kb.kb_id in clustered}
+        np = _np()
+        ranked: list[list[str]] = []
+        for (model_id, dim), (idxs, matrix) in groups.items():
+            q = normalize_rows([self.model_router.embed_query_for_model(query, model_id, dim)])[0]
+            order: list[str] = []
+            for j in np.argsort(-(matrix @ q)):
+                kb_id = clusters[idxs[int(j)]].kb_id
+                if kb_id in candidates and kb_id not in order:
+                    order.append(kb_id)
+                    if len(order) >= limit:
+                        break
+            ranked.append(order)
+        chosen: list[str] = []
+        for rank in range(limit):
+            for order in ranked:
+                if rank < len(order) and order[rank] not in chosen and len(chosen) < limit:
+                    chosen.append(order[rank])
+        keep = set(chosen)
+        return [kb for kb in kbs if kb.kb_id in keep or kb.kb_id not in clustered]
 
     async def _load_chunk_clusters(self, tenant_id: str) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:
         cached = self._cluster_cache.get(tenant_id)
