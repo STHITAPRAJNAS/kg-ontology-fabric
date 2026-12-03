@@ -36,7 +36,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 17 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 19 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -81,6 +81,45 @@ class KGFabricMcpServer:
                         "max_graph_hops": {"type": "integer", "default": 2},
                         "top_k_chunks": {"type": "integer", "default": 6},
                         "as_of_iso": {"type": "string", "description": "Optional ISO timestamp for bi-temporal time-travel"},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "discover_knowledge",
+                "title": "Discover What The Organisation Knows About A Topic",
+                "description": (
+                    "Start here. One call returns the matching topics (clusters of related passages), "
+                    "knowledge-graph entities, passages, and the knowledge bases that hold them, all "
+                    "under the caller's access rights. Use the narrower search tools next."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 5},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "search_topic_clusters",
+                "title": "Topic-Level Search Over Clusters Of Related Passages",
+                "description": (
+                    "Finds clusters of similar passages by topic and returns each cluster's label, summary "
+                    "and references to its passages; include_chunks also returns its most central passages."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 5},
+                        "kb_filter": {"type": "array", "items": {"type": "string"}},
+                        "include_chunks": {"type": "integer", "default": 0},
                     },
                     "required": ["query"],
                 },
@@ -489,6 +528,8 @@ class KGFabricMcpServer:
                 "query_graph_rag",
                 "check_answerable",
                 "search_vector_chunks",
+                "discover_knowledge",
+                "search_topic_clusters",
                 "search_kg_entities",
                 "traverse_entity_subgraph",
                 "search_ppr_subgraph",
@@ -514,6 +555,25 @@ class KGFabricMcpServer:
                 use_llm_judge=bool(args.get("use_llm_judge", False)),
             )
             return report.model_dump()
+
+        if tool_name == "discover_knowledge":
+            return await self.service.discover_knowledge(
+                args["tenant_id"] if "tenant_id" in args else "enterprise_default",
+                str(args["query"]),
+                int(args.get("top_k", 5)),
+                args.get("caller_acl_groups"),
+            )
+
+        if tool_name == "search_topic_clusters":
+            clusters = await self.service.search_chunk_clusters(
+                args.get("tenant_id", "enterprise_default"),
+                str(args["query"]),
+                int(args.get("top_k", 5)),
+                args.get("kb_filter"),
+                args.get("caller_acl_groups"),
+                min(int(args.get("include_chunks", 0)), 20),
+            )
+            return {"clusters": clusters, "count": len(clusters)}
 
         if tool_name == "search_vector_chunks":
             chunks = await self.service.search_vector_chunks(ChunkSearchRequest(**args))
@@ -799,6 +859,30 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "top_k_chunks": top_k_chunks,
                 "as_of_iso": as_of_iso,
             },
+        )
+
+    @fastmcp.tool()
+    async def discover_knowledge(
+        query: str,
+        tenant_id: str = "enterprise_default",
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        """Start here: topics, entities, passages and the KBs that hold them for one question."""
+        return await mcp_engine.call_tool(
+            "discover_knowledge", {"tenant_id": tenant_id, "query": query, "top_k": top_k}
+        )
+
+    @fastmcp.tool()
+    async def search_topic_clusters(
+        query: str,
+        tenant_id: str = "enterprise_default",
+        top_k: int = 5,
+        include_chunks: int = 0,
+    ) -> dict[str, Any]:
+        """Topic-level search over clusters of related passages (labels, summaries, passage references)."""
+        return await mcp_engine.call_tool(
+            "search_topic_clusters",
+            {"tenant_id": tenant_id, "query": query, "top_k": top_k, "include_chunks": include_chunks},
         )
 
     @fastmcp.tool()

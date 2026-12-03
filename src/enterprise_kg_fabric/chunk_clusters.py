@@ -44,6 +44,7 @@ class ChunkClusterRecord(BaseModel):
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     neighbor_cluster_ids: list[str] = Field(default_factory=list)
     top_entity_ids: list[str] = Field(default_factory=list)
+    changes_since_training: int = 0  # members added or removed since the centroids were trained
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -57,6 +58,9 @@ class ChunkClusterBuildReport(BaseModel):
     seconds_assigning: float = 0.0
     seconds_labeling: float = 0.0
     seconds_total: float = 0.0
+    chunks_added: int = 0
+    chunks_removed: int = 0
+    kbs_retrained: list[str] = Field(default_factory=list)
     per_kb: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 

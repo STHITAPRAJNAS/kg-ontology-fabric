@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import random
 import re
@@ -30,6 +31,7 @@ from .auth import AuthEnforcer, get_current_principal
 from .chunk_clusters import (
     ChunkClusterBuildReport,
     ChunkClusterRecord,
+    _np,
     assign_to_centroids,
     choose_k,
     nearest_neighbors,
@@ -122,6 +124,9 @@ def _otel_span(name: str):
     if _TRACER is not None:
         return _TRACER.start_as_current_span(name)
     return nullcontext()
+
+
+logger = logging.getLogger(__name__)
 
 
 class EnterpriseKGOntologyService:
@@ -245,7 +250,10 @@ class EnterpriseKGOntologyService:
             "quality_audits_total": 0,
         }
         self._last_quality_scores: dict[str, float] = {}
-        self._warehouse_connectors: dict[tuple[str, str], WarehouseConnectorConfig] = {}
+        # share of a KB's rows one sync may retract; a larger gap looks like a broken source, not deletes
+        self.max_source_delete_fraction = float(os.getenv("KG_FABRIC_MAX_SOURCE_DELETE_FRACTION", "0.5"))
+        self.cluster_retrain_drift = float(os.getenv("KG_FABRIC_CLUSTER_RETRAIN_DRIFT", "0.3"))
+        self.last_source_retractions: dict[str, dict[str, Any]] = {}
         self._principal_enforcer = AuthEnforcer()
 
     def _enforce_service_principal(
@@ -400,7 +408,7 @@ class EnterpriseKGOntologyService:
                 target_tenants = list(tenant_ids)
             else:
                 kbs = await self.vector_store.list_registered_kbs(tenant_id=None)
-                conn_tenants = {tid for (tid, _) in self._warehouse_connectors.keys()}
+                conn_tenants = {c.tenant_id for c in await self.vector_store.list_warehouse_connectors()}
                 target_tenants = sorted({kb.tenant_id for kb in kbs} | conn_tenants)
 
             synced: dict[str, Any] = {}
@@ -413,8 +421,9 @@ class EnterpriseKGOntologyService:
                     continue
                 try:
                     connector_reports: dict[str, Any] = {}
-                    for (ctid, cid), ccfg in list(self._warehouse_connectors.items()):
-                        if ctid == tid and ccfg.enabled:
+                    for ccfg in await self.vector_store.list_warehouse_connectors(tid):
+                        cid = ccfg.connector_id
+                        if ccfg.enabled:
                             crep = await self.sync_warehouse_connector(
                                 tenant_id=tid, connector_id=cid, auto_build_graph=False
                             )
@@ -563,14 +572,7 @@ class EnterpriseKGOntologyService:
         deleted_chunk_ids = await self.vector_store.delete_document_chunks(
             safe_tenant, kb_id, doc_id
         )
-        remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant)
-        deleted_ent_ids, deleted_edges = await self.graph_store.delete_chunks_provenance(
-            tenant_id=safe_tenant,
-            chunk_ids=deleted_chunk_ids,
-            remaining_chunk_acls=remaining_acls,
-        )
-        await self.vector_store.delete_canonical_entity_embeddings(safe_tenant, deleted_ent_ids)
-        await self.vector_store.save_community_summaries(safe_tenant, [])
+        deleted_ent_ids, deleted_edges = await self._retract_chunks_from_graph(safe_tenant, deleted_chunk_ids)
         return {
             "tenant_id": safe_tenant,
             "kb_id": kb_id,
@@ -579,6 +581,48 @@ class EnterpriseKGOntologyService:
             "graph_entities_removed": len(deleted_ent_ids),
             "graph_edges_removed": deleted_edges,
         }
+
+    async def _retract_chunks_from_graph(
+        self, tenant_id: str, chunk_ids: Sequence[str]
+    ) -> tuple[list[str], int]:
+        """Removes what the graph knew only from `chunk_ids` (already gone from the vector store)."""
+        if not chunk_ids:
+            return [], 0
+        remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(tenant_id)
+        deleted_ent_ids, deleted_edges = await self.graph_store.delete_chunks_provenance(
+            tenant_id=tenant_id,
+            chunk_ids=list(chunk_ids),
+            remaining_chunk_acls=remaining_acls,
+        )
+        await self.vector_store.delete_canonical_entity_embeddings(tenant_id, deleted_ent_ids)
+        await self.vector_store.save_community_summaries(tenant_id, [])
+        return deleted_ent_ids, deleted_edges
+
+    async def retract_rows_deleted_at_source(
+        self, tenant_id: str, kb: VectorKBRegistration, force: bool = False
+    ) -> dict[str, Any]:
+        """
+        Rows deleted from an existing KB's source table are removed from the fabric: pointer rows,
+        graph facts that rested only on them, and their cluster memberships (on the next cluster
+        update). A sync that would retract more than `max_source_delete_fraction` of the KB is
+        refused unless `force`: a half-loaded or truncated source must not wipe the graph.
+        """
+        missing = await self.vector_store.find_deleted_source_chunk_ids(kb)
+        out: dict[str, Any] = {"kb_id": kb.kb_id, "missing_at_source": len(missing), "retracted": 0, "refused": False}
+        if missing:
+            total = await self.vector_store.count_kb_chunks(kb.kb_id, tenant_id=tenant_id)
+            if not force and len(missing) > self.max_source_delete_fraction * max(total, 1):
+                out["refused"] = True
+                logger.warning(
+                    "KB %s: %d of %d rows are missing at the source; over the %.0f%% limit, nothing retracted",
+                    kb.kb_id, len(missing), total, 100 * self.max_source_delete_fraction,
+                )
+            else:
+                gone = await self.vector_store.delete_chunks_by_ids(tenant_id, kb.kb_id, missing)
+                ents, edges = await self._retract_chunks_from_graph(tenant_id, gone)
+                out.update(retracted=len(gone), graph_entities_removed=len(ents), graph_edges_removed=edges)
+        self.last_source_retractions[kb.kb_id] = out
+        return out
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, Any]:
         """Complete GDPR / tenant offboarding purge across PostgreSQL/pgvector and Neo4j/Neptune."""
@@ -658,7 +702,10 @@ class EnterpriseKGOntologyService:
                 )
             except (PermissionError, Exception):
                 continue
+            changed = (await self.retract_rows_deleted_at_source(tenant_id, kb))["retracted"]
             if not legacy_chunks:
+                if changed:
+                    await self._update_clusters_if_built(tenant_id, kb.kb_id)
                 continue
             existing = await self.vector_store.fetch_kb_chunks(kb.kb_id, tenant_id=tenant_id)
             existing_hashes = {c.chunk_id: c.content_sha256 for c in existing}
@@ -686,7 +733,17 @@ class EnterpriseKGOntologyService:
                 )
                 if max_ts:
                     await self.vector_store.set_legacy_sync_cursor(kb.kb_id, max_ts)
+            if changed or delta_legacy:
+                await self._update_clusters_if_built(tenant_id, kb.kb_id)
         return hydrated_total
+
+    async def _update_clusters_if_built(self, tenant_id: str, kb_id: str) -> None:
+        """Keeps an existing cluster layer in step with a sync; never builds one unasked."""
+        try:
+            if any(c.kb_id == kb_id for c in await self.graph_store.list_chunk_clusters(tenant_id)):
+                await self.update_chunk_clusters(tenant_id, kb_ids=[kb_id])
+        except Exception:
+            logger.exception("Cluster update after sync failed for KB %s", kb_id)
 
     async def ingest_raw_documents(
         self,
@@ -1010,24 +1067,20 @@ class EnterpriseKGOntologyService:
 
             if ".." in _P(scoped.sqlite_path).parts:
                 raise ValueError("Path traversal ('..') is forbidden in sqlite_path.")
-        self._warehouse_connectors[(safe_tenant, scoped.connector_id)] = scoped
+        await self.vector_store.save_warehouse_connector(scoped)
         return scoped
 
     async def list_warehouse_connectors(
         self, tenant_id: str = "enterprise_default"
     ) -> list[WarehouseConnectorConfig]:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
-        return [
-            cfg
-            for (tid, _), cfg in sorted(self._warehouse_connectors.items())
-            if tid == safe_tenant
-        ]
+        return await self.vector_store.list_warehouse_connectors(safe_tenant)
 
     async def delete_warehouse_connector(
         self, tenant_id: str, connector_id: str
     ) -> bool:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
-        return self._warehouse_connectors.pop((safe_tenant, connector_id), None) is not None
+        return await self.vector_store.delete_warehouse_connector(safe_tenant, connector_id)
 
     async def sync_warehouse_connector(
         self,
@@ -1043,7 +1096,14 @@ class EnterpriseKGOntologyService:
         """
         with _otel_span("kg_fabric.sync_warehouse_connector"):
             safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
-            conn = self._warehouse_connectors.get((safe_tenant, connector_id))
+            conn = next(
+                (
+                    c
+                    for c in await self.vector_store.list_warehouse_connectors(safe_tenant)
+                    if c.connector_id == connector_id
+                ),
+                None,
+            )
             if conn is None:
                 raise KeyError(f"Warehouse connector '{connector_id}' not found for tenant '{safe_tenant}'.")
 
@@ -1115,7 +1175,7 @@ class EnterpriseKGOntologyService:
             synced_iso = utc_now_iso()
             conn.last_synced_at = synced_iso
             conn.last_schema_snapshot = new_snapshot
-            self._warehouse_connectors[(safe_tenant, connector_id)] = conn
+            await self.vector_store.save_warehouse_connector(conn)
 
             return ConnectorSyncReport(
                 connector_id=connector_id,
@@ -1684,8 +1744,12 @@ class EnterpriseKGOntologyService:
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
+        work: Any = None,
     ) -> SyncJobRecord:
         """
+        `work`, when given, is an async callable run in place of the graph build under the same
+        lease, heartbeat and cancellation; it returns the number of chunks it processed.
+
         Atomically enqueues at most ONE active background graph build job per tenant
         (across concurrent requests AND multiple replicas via PostgreSQL partial unique index
         + heartbeat leases), returning `SyncJobRecord(status=QUEUED)` immediately.
@@ -1749,7 +1813,10 @@ class EnterpriseKGOntologyService:
                     job.status = SyncJobStatus.RUNNING
                     job.heartbeat_at = utc_now_iso()
                     await self.vector_store.save_sync_job(job)
-                    if incremental and self.build_batch_chunks:
+                    if work is not None:
+                        report = None
+                        job.chunks_done = int(await work() or 0)
+                    elif incremental and self.build_batch_chunks:
                         while True:
                             report = await self.build_or_update_knowledge_graph(
                                 tenant_id=safe_tenant,
@@ -2470,6 +2537,134 @@ class EnterpriseKGOntologyService:
         report.seconds_total = round(time.perf_counter() - t_all, 2)
         return report
 
+    async def update_chunk_clusters(
+        self,
+        tenant_id: str = "enterprise_default",
+        kb_ids: list[str] | None = None,
+    ) -> ChunkClusterBuildReport:
+        """
+        Brings existing clusters in step with their KBs without retraining: chunks not yet in a
+        cluster join the nearest one with the same ACLs, chunks that no longer exist leave, and
+        centroids move accordingly. A KB whose clusters have changed by more than
+        `cluster_retrain_drift` since training is rebuilt in full. KBs never clustered are skipped.
+        """
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+        t_all = time.perf_counter()
+        report = ChunkClusterBuildReport(tenant_id=safe_tenant)
+        by_kb: dict[str, list[ChunkClusterRecord]] = {}
+        for rec in await self.graph_store.list_chunk_clusters(safe_tenant):
+            by_kb.setdefault(rec.kb_id, []).append(rec)
+        np = _np()
+        for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant):
+            recs = by_kb.get(kb.kb_id)
+            if not recs or (kb_ids and kb.kb_id not in kb_ids):
+                continue
+            sig_of = {r.cluster_id: ",".join(sorted(g.lower() for g in r.acl_groups)) for r in recs}
+            known = {m for r in recs for m in r.member_chunk_ids}
+            centroids = normalize_rows([r.centroid for r in recs])
+            sums = centroids * np.array([[max(r.size, 1)] for r in recs], dtype=np.float32)
+            joined: dict[int, list[str]] = {}
+            homeless: dict[str, list[tuple[str, list[float]]]] = {}
+            seen: set[str] = set()
+            async for ids, vecs, acls in self.vector_store.iter_kb_vectors(kb):
+                seen.update(ids)
+                fresh = [j for j, cid in enumerate(ids) if cid not in known]
+                if not fresh:
+                    continue
+                unit = normalize_rows([vecs[j] for j in fresh])
+                scores = unit @ centroids.T
+                for row, j in enumerate(fresh):
+                    sig = ",".join(sorted({str(g).lower() for g in acls[j]})) or "public"
+                    allowed = [i for i, r in enumerate(recs) if sig_of[r.cluster_id] == sig]
+                    if not allowed:  # an ACL combination this KB has not had before
+                        homeless.setdefault(sig, []).append((ids[j], vecs[j]))
+                        continue
+                    best = allowed[int(scores[row, allowed].argmax())]
+                    joined.setdefault(best, []).append(ids[j])
+                    sums[best] += unit[row]
+            added = sum(len(v) for v in joined.values()) + sum(len(v) for v in homeless.values())
+            removed = len(known - seen)
+            if not added and not removed:
+                continue
+            moved = normalize_rows(sums)
+            kept: list[ChunkClusterRecord] = []
+            for i, rec in enumerate(recs):
+                members = [m for m in rec.member_chunk_ids if m in seen] + joined.get(i, [])
+                if not members:
+                    continue
+                rec.changes_since_training += len(joined.get(i, [])) + (rec.size - (len(members) - len(joined.get(i, []))))
+                rec.member_chunk_ids = members
+                rec.size = len(members)
+                if rec.medoid_chunk_id not in seen:
+                    rec.medoid_chunk_id = members[0]
+                if i in joined:
+                    rec.centroid = [round(float(x), 5) for x in moved[i]]
+                rec.updated_at = utc_now_iso()
+                kept.append(rec)
+            for sig, rows in homeless.items():
+                ids_new = [cid for cid, _ in rows]
+                texts = [c.text for c in await self.vector_store.fetch_chunks_by_ids(safe_tenant, ids_new[:6])]
+                label = ", ".join(top_terms([t for t in texts if t], 5))
+                kept.append(
+                    ChunkClusterRecord(
+                        cluster_id=f"cl::{kb.kb_id}::n{hashlib.sha1(ids_new[0].encode()).hexdigest()[:8]}::"
+                        f"{hashlib.sha1(sig.encode()).hexdigest()[:6]}",
+                        tenant_id=safe_tenant,
+                        kb_id=kb.kb_id,
+                        embedding_model_id=kb.embedding_model_id,
+                        embedding_dim=len(rows[0][1]),
+                        size=len(rows),
+                        medoid_chunk_id=ids_new[0],
+                        member_chunk_ids=ids_new,
+                        centroid=[round(float(x), 5) for x in normalize_rows([np.mean(normalize_rows([v for _, v in rows]), axis=0)])[0]],
+                        label=label,
+                        summary=f"{len(rows)} similar passages about: {label}",
+                        acl_groups=sig.split(","),
+                        changes_since_training=len(rows),
+                    )
+                )
+            report.chunks_added += added
+            report.chunks_removed += removed
+            total = sum(r.size for r in kept)
+            if sum(r.changes_since_training for r in kept) > self.cluster_retrain_drift * max(total, 1):
+                sub = await self.rebuild_chunk_clusters(
+                    safe_tenant, kb_ids=[kb.kb_id], target_cluster_size=max(5, round(total / max(len(kept), 1)))
+                )
+                report.kbs_retrained.append(kb.kb_id)
+                report.clusters_built += sub.clusters_built
+            else:
+                live_ids = {r.cluster_id for r in kept}
+                for r in kept:
+                    r.neighbor_cluster_ids = [n for n in r.neighbor_cluster_ids if n in live_ids]
+                await self.graph_store.replace_chunk_clusters(safe_tenant, kb.kb_id, kept)
+                report.clusters_built += len(kept)
+            report.kbs_clustered += 1
+            report.chunks_clustered += total
+            report.per_kb[kb.kb_id] = {"chunks": total, "added": added, "removed": removed}
+        self._cluster_cache.pop(safe_tenant, None)
+        report.seconds_total = round(time.perf_counter() - t_all, 2)
+        return report
+
+    async def submit_chunk_cluster_job(
+        self,
+        tenant_id: str = "enterprise_default",
+        kb_ids: list[str] | None = None,
+        target_cluster_size: int = 50,
+        summarize_with_llm: bool = False,
+        incremental: bool = False,
+    ) -> SyncJobRecord:
+        """Runs a cluster rebuild (or incremental update) as a tracked, cancellable background job."""
+
+        async def _work() -> int:
+            rep = await (
+                self.update_chunk_clusters(tenant_id, kb_ids)
+                if incremental
+                else self.rebuild_chunk_clusters(tenant_id, kb_ids, target_cluster_size, summarize_with_llm)
+            )
+            return rep.chunks_clustered
+
+        return await self.submit_async_build_job(tenant_id, incremental=incremental, work=_work)
+
     async def _load_chunk_clusters(self, tenant_id: str) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:
         cached = self._cluster_cache.get(tenant_id)
         if cached and (time.monotonic() - cached[0]) < 300:
@@ -2524,6 +2719,69 @@ class EnterpriseKGOntologyService:
             if len(out) >= top_k:
                 break
         return out
+
+    async def discover_knowledge(
+        self,
+        tenant_id: str,
+        query: str,
+        top_k: int = 5,
+        caller_acl_groups: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """
+        One call that answers "what does the organisation know about this?": the matching topics
+        (chunk clusters), graph entities, and passages, plus the knowledge bases they live in, so
+        an agent can pick its next, narrower call. Each part is searched under the caller's ACLs;
+        a part that is not built yet comes back empty rather than failing the call.
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, caller_acl_groups)
+        topics, entities, passages = await asyncio.gather(
+            self.search_chunk_clusters(safe_tenant, query, top_k, caller_acl_groups=safe_acls),
+            self.search_kg_entities(
+                EntitySearchRequest(tenant_id=safe_tenant, query=query, top_k=top_k, caller_acl_groups=safe_acls)
+            ),
+            self.search_vector_chunks(
+                ChunkSearchRequest(tenant_id=safe_tenant, query=query, top_k=top_k, caller_acl_groups=safe_acls)
+            ),
+            return_exceptions=True,
+        )
+        unavailable: dict[str, str] = {}
+        parts: dict[str, list[Any]] = {}
+        for name, res in (("topics", topics), ("entities", entities), ("passages", passages)):
+            if isinstance(res, PermissionError):
+                raise res
+            if isinstance(res, BaseException):
+                unavailable[name] = f"{type(res).__name__}: {res}"
+                res = []
+            parts[name] = res
+        hits: Counter[str] = Counter()
+        hits.update(t["kb_id"] for t in parts["topics"])
+        hits.update(kb for e in parts["entities"] for kb in e.source_kb_ids)
+        hits.update(p.kb_id for p in parts["passages"])
+        regs = {kb.kb_id: kb for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)}
+        return {
+            "tenant_id": safe_tenant,
+            "query": query,
+            "topics": [
+                {k: t[k] for k in ("cluster_id", "kb_id", "label", "summary", "size", "score", "medoid_chunk_id")}
+                for t in parts["topics"]
+            ],
+            "entities": [e.model_dump(exclude={"acl_groups"}) for e in parts["entities"]],
+            "passages": [
+                p.model_dump(include={"chunk_id", "kb_id", "doc_id", "text", "rrf_score"}) for p in parts["passages"]
+            ],
+            "knowledge_bases": [
+                {
+                    "kb_id": kb_id,
+                    "hits": n,
+                    "domain_tag": regs[kb_id].domain_tag,
+                    "source_type": regs[kb_id].source_type.value,
+                    "embedding_model_id": regs[kb_id].embedding_model_id,
+                }
+                for kb_id, n in hits.most_common()
+                if kb_id in regs
+            ],
+            "unavailable": unavailable,
+        }
 
     async def search_vector_chunks(
         self, request: ChunkSearchRequest

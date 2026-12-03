@@ -136,6 +136,7 @@ class RebuildChunkClustersRequest(BaseModel):
     kb_ids: list[str] | None = None
     target_cluster_size: int = Field(default=50, ge=5, le=5000)
     summarize_with_llm: bool = False
+    incremental: bool = False  # only add new chunks and drop deleted ones; no retraining
 
 
 class ClusterSearchRequest(BaseModel):
@@ -754,6 +755,17 @@ def create_kg_fabric_app(
             tenant, req.query, req.top_k, req.kb_filter, acls, req.include_chunks
         )
 
+    @app.post("/v1/discover")
+    async def discover(
+        req: ClusterSearchRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        """Topics, entities, passages and the KBs holding them for one question, in one call."""
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        acls = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
+        return await svc.discover_knowledge(tenant, req.query, req.top_k, acls)
+
     @app.post("/v1/clusters/rebuild", response_model=ChunkClusterBuildReport)
     async def rebuild_clusters(
         req: RebuildChunkClustersRequest,
@@ -762,9 +774,27 @@ def create_kg_fabric_app(
         p = _unwrap_principal(principal)
         enforcer.require_role(p, "writer")
         tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        if req.incremental:
+            return await svc.update_chunk_clusters(tenant, req.kb_ids)
         return await svc.rebuild_chunk_clusters(
             tenant, req.kb_ids, req.target_cluster_size, req.summarize_with_llm
         )
+
+    @app.post("/v1/jobs/clusters", response_model=SyncJobRecord, status_code=202)
+    async def submit_cluster_job(
+        req: RebuildChunkClustersRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> SyncJobRecord:
+        """Same work as `/v1/clusters/rebuild`, in the background; poll `/v1/jobs/{job_id}`."""
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.submit_chunk_cluster_job(
+                tenant, req.kb_ids, req.target_cluster_size, req.summarize_with_llm, req.incremental
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/v1/search/entities", response_model=list[EntitySearchMatch])
     async def search_entities(
