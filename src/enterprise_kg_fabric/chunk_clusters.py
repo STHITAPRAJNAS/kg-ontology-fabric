@@ -117,7 +117,8 @@ def top_terms(texts: Sequence[str], limit: int = 6) -> list[str]:
     counts: Counter[str] = Counter()
     for text in texts:
         counts.update({w for w in re.findall(r"[a-z][a-z0-9-]{2,}", text.lower()) if w not in _STOPWORDS})
-    return [w for w, _ in counts.most_common(limit)]
+    # ties broken alphabetically: set order varies between processes, labels must not
+    return [w for w, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
 
 
 def nearest_neighbors(centroids: Any, top_n: int = 5) -> list[list[int]]:

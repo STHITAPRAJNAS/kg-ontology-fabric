@@ -3987,7 +3987,8 @@ async def test_chunk_cluster_layer_stores_references_and_respects_acls() -> None
     reader = AuthPrincipal(subject="u", tenant_id="t_cl", roles=["reader"], acl_groups=["public"])
     with principal_context(reader):
         hits = await svc.search_chunk_clusters("t_cl", "kubernetes autoscaling", top_k=3, include_chunks=2)
-        assert any(w in hits[0]["label"] for w in ("kubernetes", "helm", "ingress", "autoscaling"))
+        k8s_words = set(topics["k8s"].split())
+        assert k8s_words & set(hits[0]["label"].split(", ")), hits[0]["label"]
         assert "centroid" not in hits[0]
         assert hits[0]["chunks"] and "kubernetes" in hits[0]["chunks"][0]["text"]
         seen = await svc.search_chunk_clusters("t_cl", "merger secret plan", top_k=20, include_chunks=5)
