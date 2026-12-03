@@ -4149,3 +4149,36 @@ async def test_discover_knowledge_is_one_acl_safe_entry_point_for_agents() -> No
     assert [kb["kb_id"] for kb in out["knowledge_bases"]] == ["kb_pay"]
     assert "merger" not in str(out) and "merger" not in str(topics), "an agent cannot widen its own access"
     assert topics["clusters"][0]["chunks"], "topic search can return the central passages"
+
+
+async def test_queries_are_routed_to_the_best_matching_kbs_and_unclustered_kbs_stay_visible() -> None:
+    """With more KBs than the fan-out limit, a query goes to the KBs whose clusters match it best."""
+    pytest.importorskip("numpy")
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+
+    topics = {
+        "kb_pay": "payment router settlement ledger reconciliation chargeback",
+        "kb_k8s": "kubernetes pod autoscaling ingress controller helm",
+        "kb_hr": "employee onboarding leave policy payroll benefits",
+    }
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    await svc.ingest_raw_documents([
+        RawDocumentInput(doc_id=f"{kb}{i}", kb_id=kb, tenant_id="t_route", domain_tag="x", title=f"{kb}{i}",
+                         content=f"{words} note {i}.")
+        for kb, words in topics.items() for i in range(10)
+    ])
+    await svc.rebuild_chunk_clusters("t_route", target_cluster_size=5)
+    await svc.ingest_raw_documents([
+        RawDocumentInput(doc_id="n0", kb_id="kb_new", tenant_id="t_route", domain_tag="x", title="n0",
+                         content="a brand new knowledge base nobody has clustered yet."),
+    ])
+    kbs = await svc.vector_store.list_registered_kbs("t_route")
+
+    assert await svc._route_existing_kbs("t_route", "helm ingress", kbs) == kbs, "no limit set: every KB is searched"
+    svc.fanout_max_kbs = 1
+    routed = {kb.kb_id for kb in await svc._route_existing_kbs("t_route", "kubernetes pod autoscaling helm", kbs)}
+    assert routed == {"kb_k8s", "kb_new"}, routed
+    routed = {kb.kb_id for kb in await svc._route_existing_kbs("t_route", "payroll and leave policy", kbs)}
+    assert routed == {"kb_hr", "kb_new"}, routed
+    svc.fanout_max_kbs = 2
+    assert len(await svc._route_existing_kbs("t_route", "settlement ledger", kbs)) == 3

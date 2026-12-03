@@ -1213,6 +1213,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._pool: Any = None
         self._alias_pools: dict[str, Any] = {}
         self._advisory_lock_conns: dict[int, Any] = {}
+        self._source_id_types: dict[str, str] = {}
+        # async (tenant_id, query_text, existing_kbs) -> the existing KBs worth searching; set by the service
+        self.kb_router: Any = None
+        self.fanout_concurrency = max(1, int(os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "8")))
 
     async def _get_pool_for_alias(self, alias: str | None = None) -> Any:
         key = (alias or "primary").strip()
@@ -1417,6 +1421,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
         return res.endswith(" 1")
 
+    async def _source_id_type(self, kb: VectorKBRegistration) -> str:
+        """
+        The SQL type of the source table's key column, read from the catalog (never from a caller).
+        Comparing in that type, instead of casting every key to text, keeps the key's index usable.
+        """
+        cached = self._source_id_types.get(kb.kb_id)
+        if cached:
+            return cached
+        async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as src:
+            id_type = await src.fetchval(
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+                "WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped",
+                f'"{kb.schema_name}"."{kb.table_name}"',
+                kb.column_mapping.id_column,
+            )
+        if not id_type:
+            raise RuntimeError(f"Source table for KB '{kb.kb_id}' is missing.")
+        self._source_id_types[kb.kb_id] = id_type
+        return id_type
+
     async def find_deleted_source_chunk_ids(
         self, kb: VectorKBRegistration, page_size: int = 10_000
     ) -> list[str]:
@@ -1435,16 +1459,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             enforce_allowlist=True,
         )
         source = f'"{kb.schema_name}"."{kb.table_name}"'
-        async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as src:
-            # the key's own type (from the catalog, not from the caller) keeps its index usable
-            id_type = await src.fetchval(
-                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-                "WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped",
-                source,
-                cm.id_column,
-            )
-        if not id_type:
-            raise RuntimeError(f"Source table for KB '{kb.kb_id}' is missing; refusing to treat its rows as deleted.")
+        id_type = await self._source_id_type(kb)  # raises if the table is gone: never "all deleted"
         prefix = f"{kb.tenant_id}::{kb.kb_id}::"
         missing: list[str] = []
         last = ""
@@ -2077,11 +2092,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 continue
             row_ids = [it.chunk_id.split("::", 2)[2] for it in pending]
             vec_sel = f', "{cm.embedding_column}"::text AS emb' if with_vectors else ""
+            id_type = await self._source_id_type(kb)
             async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as conn:
                 rows = await conn.fetch(
                     f'SELECT "{cm.id_column}"::text AS cid, "{cm.text_column}" AS txt{vec_sel} '
                     f'FROM "{kb.schema_name}"."{kb.table_name}" '
-                    f'WHERE "{cm.id_column}"::text = ANY($1::text[])',
+                    f'WHERE "{cm.id_column}" = ANY($1::text[]::{id_type}[])',
                     row_ids,
                 )
             by_row = {r["cid"]: r for r in rows}
@@ -2571,6 +2587,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 and (kb_filter is None or kb.kb_id in kb_filter)
                 and (domain_filter is None or kb.domain_tag in domain_filter)
             ]
+            if legacy_kbs and kb_filter is None and self.kb_router is not None:
+                legacy_kbs = await self.kb_router(tenant_id, query_text, legacy_kbs)
             if legacy_kbs:
                 fused_map: dict[str, RetrievedChunkContext] = {r.chunk_id: r for r in results}
                 model_groups = {(kb.embedding_model_id, kb.embedding_dim) for kb in legacy_kbs}
@@ -2579,7 +2597,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     k: "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
                     for k, vec in group_vecs.items()
                 }
-                sem = asyncio.Semaphore(4)
+                sem = asyncio.Semaphore(self.fanout_concurrency)
 
                 async def _query_one_legacy(kb: VectorKBRegistration) -> tuple[VectorKBRegistration, list[Any]]:
                     cm = kb.column_mapping
@@ -2589,9 +2607,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         column_names=[
                             cm.id_column,
                             cm.doc_id_column,
-                            cm.text_column,
                             cm.embedding_column,
-                            cm.metadata_column,
                         ],
                         allowed_patterns=self.allowed_legacy_tables,
                         enforce_allowlist=True,
@@ -2602,8 +2618,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             kb.postgres_dsn_alias, tenant_id
                         ) as lconn:
                             lrows = await lconn.fetch(
+                                # ids and distances only: text is read later, for the final results
                                 f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
-                                f'"{cm.text_column}" AS txt, "{cm.metadata_column}" AS meta, '
                                 f'"{cm.embedding_column}" <=> $1::vector AS dist '
                                 f'FROM "{kb.schema_name}"."{kb.table_name}" '
                                 f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2',
@@ -2675,7 +2691,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,
                                 doc_id=str(lr["did"]),
-                                text=str(lr["txt"]),
+                                text="",
                                 rrf_score=round(boost, 5),
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],
@@ -2683,10 +2699,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 results = sorted(
                     fused_map.values(), key=lambda x: x.rrf_score, reverse=True
                 )[:top_k]
-                # Scrub only what is returned: scrubbing every candidate from every KB was the
-                # largest CPU cost of a search (200 texts scrubbed to return 10).
+                # Text is read (and scrubbed) only for what is returned: with hundreds of KBs the
+                # candidates outnumber the results by two orders of magnitude.
                 for res in results:
-                    res.text = self._scrub(res.text)
+                    if res.text:
+                        res.text = self._scrub(res.text)
+                await self._resolve_reference_text(results, tenant_id=tenant_id)
 
         return results
 
