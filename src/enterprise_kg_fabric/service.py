@@ -110,6 +110,7 @@ from .vector_clustering import (
     SemanticFeatureHashEmbeddingProvider,
     cosine_similarity,
     create_embedding_provider_from_env,
+    run_blocking,
 )
 
 try:
@@ -2338,7 +2339,7 @@ class EnterpriseKGOntologyService:
                     if any(tok in n or n in tok for n in names):
                         covered_tokens.add(tok)
 
-        q_vec = self.embedding_provider.embed_text(request.query, dim=self.canonical_dim)
+        q_vec = await run_blocking(self.embedding_provider.embed_text, request.query, self.canonical_dim)
         chunk_hits = await self.vector_store.hybrid_search_chunks(
             tenant_id=safe_tenant,
             query_text=request.query,
@@ -2686,7 +2687,7 @@ class EnterpriseKGOntologyService:
         np = _np()
         ranked: list[list[str]] = []
         for (model_id, dim), (idxs, matrix) in groups.items():
-            q = normalize_rows([self.model_router.embed_query_for_model(query, model_id, dim)])[0]
+            q = normalize_rows([await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)])[0]
             order: list[str] = []
             for j in np.argsort(-(matrix @ q)):
                 kb_id = clusters[idxs[int(j)]].kb_id
@@ -2735,7 +2736,7 @@ class EnterpriseKGOntologyService:
         clusters, groups = await self._load_chunk_clusters(safe_tenant)
         scored: list[tuple[float, int]] = []
         for (model_id, dim), (idxs, matrix) in groups.items():
-            q = normalize_rows([self.model_router.embed_query_for_model(query, model_id, dim)])[0]
+            q = normalize_rows([await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)])[0]
             scored.extend(zip((matrix @ q).tolist(), idxs))
         scored.sort(reverse=True)
         out: list[dict[str, Any]] = []
@@ -2827,7 +2828,7 @@ class EnterpriseKGOntologyService:
         safe_tenant, safe_acls = self._enforce_service_principal(
             request.tenant_id, request.caller_acl_groups
         )
-        q_vec = self.embedding_provider.embed_text(request.query, dim=self.canonical_dim)
+        q_vec = await run_blocking(self.embedding_provider.embed_text, request.query, self.canonical_dim)
         chunks = await self.vector_store.hybrid_search_chunks(
             tenant_id=safe_tenant,
             query_text=request.query,
@@ -2875,7 +2876,7 @@ class EnterpriseKGOntologyService:
             request.tenant_id, request.caller_acl_groups
         )
         q_lower = request.query.strip().lower()
-        q_vec = self.embedding_provider.embed_text(request.query, dim=self.canonical_dim)
+        q_vec = await run_blocking(self.embedding_provider.embed_text, request.query, self.canonical_dim)
 
         # Combine indexed lexical graph lookup + pgvector HNSW canonical entity similarity (no full scan!)
         candidates_by_id: dict[str, Any] = {}
@@ -2921,8 +2922,8 @@ class EnterpriseKGOntologyService:
                 elif q_lower and (q_lower in nl or nl in q_lower):
                     lexical_boost = max(lexical_boost, 0.75)
 
-            ent_vec = ent.embedding or self.embedding_provider.embed_text(
-                f"{ent.ontology_class} {ent.canonical_name}", dim=self.canonical_dim
+            ent_vec = ent.embedding or await run_blocking(
+                self.embedding_provider.embed_text, f"{ent.ontology_class} {ent.canonical_name}", self.canonical_dim
             )
             vec_sim = max(0.0, cosine_similarity(q_vec, ent_vec))
             score = round(0.65 * lexical_boost + 0.35 * vec_sim, 4) if lexical_boost > 0 else round(vec_sim, 4)

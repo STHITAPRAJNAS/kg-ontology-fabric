@@ -3,6 +3,11 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [0.3.0] - 2026-11-23
+### Fixed — A Slow Embedding Call No Longer Stalls Other Requests (2026-12-03)
+- **Query embedding runs in a worker thread** when the service runs inside an event loop (the API and MCP servers). Before, the call ran on the event loop itself, so while one request waited on an embedding API every other request waited too. Callers that step coroutines without an event loop still get a plain call. The local sentence-transformers model is guarded by a lock, since its tokenizer is not safe to share between threads.
+- Measured through the API on 1,000,000 passages in 200 KBs (routed to 16), with an embedding call that takes 100 ms like a remote API: 16 concurrent searches **3.0 -> 12.5 searches/s**, median latency 4.3 s -> 1.2 s. With the local embedding model the two are equal within noise.
+- Limits: ingestion and entity resolution during graph builds still embed on the event loop (background jobs, not request paths).
+
 ### Changed — Search Throughput, and Extraction Scored Against Labels (2026-12-03)
 - **A search across existing KBs sends fewer than half the SQL round trips (about 45, was 115).** KBs that share a database and an embedding model are queried four to a statement instead of one transaction each, and the text of the final results is read with one statement per database instead of one transaction per KB. If a combined statement fails (a dropped source table), each KB is retried on its own, so one broken KB cannot hide the others (checked live by dropping a table).
 - Measured on the same 1,000,000 passages in 200 KBs, routed to 16: one API process now serves about **30 searches/s** (was 13-15), and a single search takes 47 ms median (MRR@10 0.319 and recall@10 0.656, unchanged). The two-model tenant is unchanged in quality (MRR@10 0.322, recall@10 0.651).

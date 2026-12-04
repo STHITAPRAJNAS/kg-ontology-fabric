@@ -28,6 +28,7 @@ from ..vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
     cosine_similarity,
+    run_blocking,
 )
 
 
@@ -2621,7 +2622,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             if legacy_kbs:
                 fused_map: dict[str, RetrievedChunkContext] = {r.chunk_id: r for r in results}
                 model_groups = {(kb.embedding_model_id, kb.embedding_dim) for kb in legacy_kbs}
-                group_vecs = self.model_router.embed_query_per_model_group(query_text, model_groups)
+                group_vecs = await run_blocking(
+                    self.model_router.embed_query_per_model_group, query_text, model_groups
+                )
                 group_vec_lits = {
                     k: "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
                     for k, vec in group_vecs.items()
@@ -2739,8 +2742,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     await self._resolve_reference_text(shortlist, tenant_id=tenant_id, kbs=kbs)
                     shortlist = [c for c in shortlist if c.text]
                     if shortlist:
-                        vecs = self.embedding_provider.embed_batch(
-                            [c.text for c in shortlist], dim=len(query_embedding)
+                        vecs = await run_blocking(
+                            self.embedding_provider.embed_batch, [c.text for c in shortlist], len(query_embedding)
                         )
                         common_text = {c.chunk_id: c.text for c in shortlist}
                         model_rank = rank_hits_across_models(
