@@ -4,10 +4,29 @@ import hashlib
 import math
 import os
 import re
+import threading
 from abc import ABC, abstractmethod
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence, TypeVar
 
 from .models import VectorChunkRecord
+
+
+_T = TypeVar("_T")
+
+
+async def run_blocking(fn: Callable[..., _T], *args: Any) -> _T:
+    """
+    Runs a blocking call (an embedding request to a model or a remote API) in a worker thread, so
+    one slow call does not stall every other request on the event loop. Callers that step
+    coroutines by hand, without an event loop, get a plain call.
+    """
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn(*args)
+    return await asyncio.to_thread(fn, *args)
 
 
 def cosine_similarity(v1: Sequence[float], v2: Sequence[float]) -> float:
@@ -269,6 +288,8 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
         self._model: Any = None
         self._last_batch_cache: tuple[int, list[list[float]]] | None = None
         self._text_vec_cache: dict[str, list[float]] = {}
+        # queries are embedded from worker threads; the tokenizer is not safe to share between them
+        self._encode_lock = threading.Lock()
 
     def _ensure_model(self) -> Any:
         if self._model is None:
@@ -282,8 +303,8 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
         try:
             raw_list = self._text_vec_cache.get(text)
             if raw_list is None:
-                model = self._ensure_model()
-                vec = model.encode(text, normalize_embeddings=True, show_progress_bar=False)
+                with self._encode_lock:
+                    vec = self._ensure_model().encode(text, normalize_embeddings=True, show_progress_bar=False)
                 raw_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
                 if len(self._text_vec_cache) >= 512:
                     self._text_vec_cache.clear()
@@ -305,13 +326,13 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
             if self._last_batch_cache is not None and self._last_batch_cache[0] == batch_sig:
                 raw_rows = self._last_batch_cache[1]
             else:
-                model = self._ensure_model()
-                arr = model.encode(
-                    list(texts),
-                    batch_size=self.batch_size,
-                    normalize_embeddings=True,
-                    show_progress_bar=False,
-                )
+                with self._encode_lock:
+                    arr = self._ensure_model().encode(
+                        list(texts),
+                        batch_size=self.batch_size,
+                        normalize_embeddings=True,
+                        show_progress_bar=False,
+                    )
                 raw_rows = arr.tolist() if hasattr(arr, "tolist") else [list(v) for v in arr]
                 self._last_batch_cache = (batch_sig, raw_rows)
             return [_fit_vector_dim(row, target_dim) for row in raw_rows]

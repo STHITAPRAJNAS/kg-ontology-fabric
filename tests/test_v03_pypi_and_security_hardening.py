@@ -4230,3 +4230,30 @@ def test_extraction_prompt_explains_the_ontology_to_the_model() -> None:
     assert "- Organization: A company or agency." in brief and "- Location\n" in brief
     assert "- ORG_BASED_IN (Organization -> Location): Where the organization has its seat." in brief
     assert "- RELATED_TO (any -> any)" in brief
+
+
+def test_query_embedding_runs_off_the_event_loop() -> None:
+    """A slow embedding call (a remote API) must not stall other requests on the event loop."""
+    import asyncio
+    import threading
+
+    from enterprise_kg_fabric import ChunkSearchRequest, SemanticFeatureHashEmbeddingProvider
+
+    class RecordingProvider(SemanticFeatureHashEmbeddingProvider):
+        threads: list[threading.Thread] = []
+
+        def embed_text(self, text: str, dim: int | None = None) -> list[float]:
+            if text == "where was it embedded":
+                self.threads.append(threading.current_thread())
+            return super().embed_text(text, dim=dim)
+
+    svc = EnterpriseKGOntologyService(embedding_provider=RecordingProvider(default_dim=256))
+    req = ChunkSearchRequest(tenant_id="t_loop", query="where was it embedded", top_k=3)
+
+    asyncio.run(svc.search_vector_chunks(req))
+    assert RecordingProvider.threads[0] is not threading.main_thread()
+
+    # callers that step coroutines by hand (no event loop) still work, with a plain call
+    RecordingProvider.threads.clear()
+    run_coroutine_sync(svc.search_vector_chunks(req))
+    assert RecordingProvider.threads[0] is threading.main_thread()
