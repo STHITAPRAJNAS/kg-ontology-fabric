@@ -43,6 +43,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_sync_jobs",
     "kg_dlq_chunks",
     "kg_community_summaries",
+    "kg_warehouse_connectors",
 }
 
 
@@ -846,6 +847,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._entity_index[eid]
             ent_removed += 1
         tbox_removed = 1 if self._tboxes.pop(tenant_id, None) is not None else 0
+        self._connectors = {k: v for k, v in self._connectors.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -1648,6 +1650,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 "DELETE FROM kg_community_summaries WHERE tenant_id = $1",
                 tenant_id,
             )
+            await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,

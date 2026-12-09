@@ -4257,3 +4257,55 @@ def test_query_embedding_runs_off_the_event_loop() -> None:
     RecordingProvider.threads.clear()
     run_coroutine_sync(svc.search_vector_chunks(req))
     assert RecordingProvider.threads[0] is threading.main_thread()
+
+
+async def test_revoked_access_reaches_clusters_and_deletes_leave_nothing_behind() -> None:
+    """ACL revocation hides topic clusters at once; KB and tenant deletes remove clusters and connectors."""
+    pytest.importorskip("numpy")
+    from fastapi import HTTPException
+
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+    from enterprise_kg_fabric.adapters.pgvector_store import _FORBIDDEN_LEGACY_TABLES
+    from enterprise_kg_fabric.auth import AuthPrincipal, reset_current_principal, set_current_principal
+    from enterprise_kg_fabric.catalog_ingestor import WarehouseConnectorConfig
+
+    async def as_(principal, coro_fn):
+        token = set_current_principal(principal)
+        try:
+            return await coro_fn()
+        finally:
+            reset_current_principal(token)
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    await svc.ingest_raw_documents([
+        RawDocumentInput(
+            doc_id=f"d{i}", kb_id="kb1", tenant_id="t_rev", domain_tag="sre", title=f"d{i}",
+            content=f"payment router settlement ledger reconciliation note {i}.", acl_groups=["public"],
+        )
+        for i in range(12)
+    ])
+    await svc.rebuild_chunk_clusters("t_rev", target_cluster_size=6)
+    public = AuthPrincipal(subject="u", tenant_id="t_rev", roles=["reader"], acl_groups=["public"])
+    finance = AuthPrincipal(subject="f", tenant_id="t_rev", roles=["reader"], acl_groups=["finance"])
+    search = lambda: svc.search_chunk_clusters("t_rev", "payment settlement", top_k=5)  # noqa: E731
+    assert await as_(public, search), "cached before the revocation"
+
+    await svc.sync_acl_grants("t_rev", [{"kb_id": "kb1", "acl_groups": ["finance"]}])
+    assert await as_(public, search) == [], "revoked cluster still served"
+    assert await as_(finance, search)
+
+    await svc.unregister_kb("t_rev", "kb1")
+    assert await svc.graph_store.list_chunk_clusters("t_rev") == []
+    assert await as_(finance, search) == []
+
+    await svc.register_warehouse_connector(WarehouseConnectorConfig(
+        connector_id="c1", tenant_id="t_rev", platform="postgres", host_or_dsn_env="KG_FABRIC_CONN_DSN",
+    ))
+    listed = await as_(public, lambda: svc.list_warehouse_connectors("t_rev"))
+    assert listed[0].host_or_dsn_env == "redacted"
+    writer = AuthPrincipal(subject="w", tenant_id="t_rev", roles=["writer"], acl_groups=["public"])
+    with pytest.raises(HTTPException):
+        await as_(writer, lambda: svc.delete_warehouse_connector("t_rev", "c1"))
+    await svc.purge_tenant("t_rev")
+    assert await svc.list_warehouse_connectors("t_rev") == []
+    assert "kg_warehouse_connectors" in _FORBIDDEN_LEGACY_TABLES

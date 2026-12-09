@@ -367,6 +367,7 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
     async def purge_tenant(self, tenant_id: str) -> int:
         ent_count = len(self._entities.pop(tenant_id, {}))
         self._edges.pop(tenant_id, None)
+        self._chunk_clusters = {k: v for k, v in self._chunk_clusters.items() if k[0] != tenant_id}
         self._tboxes.pop(tenant_id, None)
         return ent_count
 

@@ -304,11 +304,13 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
             raw_list = self._text_vec_cache.get(text)
             if raw_list is None:
                 with self._encode_lock:
-                    vec = self._ensure_model().encode(text, normalize_embeddings=True, show_progress_bar=False)
-                raw_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
-                if len(self._text_vec_cache) >= 512:
-                    self._text_vec_cache.clear()
-                self._text_vec_cache[text] = raw_list
+                    raw_list = self._text_vec_cache.get(text)
+                    if raw_list is None:
+                        vec = self._ensure_model().encode(text, normalize_embeddings=True, show_progress_bar=False)
+                        raw_list = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+                        if len(self._text_vec_cache) >= 512:
+                            self._text_vec_cache.clear()
+                        self._text_vec_cache[text] = raw_list
             return _fit_vector_dim(raw_list, target_dim)
         except Exception:
             if self.fallback_on_error:
@@ -322,19 +324,20 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
         try:
             # Reuse raw Transformer forward pass when caller immediately projects the identical
             # text batch to both native_kb_dim and canonical_dim (2x ingest speedup!)
-            batch_sig = hash((len(texts), texts[0], texts[-1], texts[len(texts) // 2]))
-            if self._last_batch_cache is not None and self._last_batch_cache[0] == batch_sig:
-                raw_rows = self._last_batch_cache[1]
-            else:
-                with self._encode_lock:
+            batch_sig = hash(tuple(texts))
+            with self._encode_lock:
+                cached = self._last_batch_cache
+                if cached is not None and cached[0] == batch_sig:
+                    raw_rows = cached[1]
+                else:
                     arr = self._ensure_model().encode(
                         list(texts),
                         batch_size=self.batch_size,
                         normalize_embeddings=True,
                         show_progress_bar=False,
                     )
-                raw_rows = arr.tolist() if hasattr(arr, "tolist") else [list(v) for v in arr]
-                self._last_batch_cache = (batch_sig, raw_rows)
+                    raw_rows = arr.tolist() if hasattr(arr, "tolist") else [list(v) for v in arr]
+                    self._last_batch_cache = (batch_sig, raw_rows)
             return [_fit_vector_dim(row, target_dim) for row in raw_rows]
         except Exception:
             if self.fallback_on_error:

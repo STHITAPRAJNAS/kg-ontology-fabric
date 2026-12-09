@@ -16,7 +16,7 @@ from .models import (
     OntologyStatus,
     QueryRouteDecision,
 )
-from .vector_clustering import EmbeddingProvider
+from .vector_clustering import EmbeddingProvider, run_blocking
 
 
 class EnterpriseHybridGraphRAGEngine:
@@ -269,13 +269,13 @@ class EnterpriseHybridGraphRAGEngine:
             persisted = await self.vector_store.load_community_summaries(request.tenant_id)
             top_c = 4 if route == QueryRouteDecision.GLOBAL_SENSEMAKING else 3
             if persisted:
-                global_res = self.graph_analytics.query_persisted_communities(
+                global_res = await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
                     tenant_id=request.tenant_id,
                     query=request.query,
                     persisted_communities=persisted,
                     top_k_communities=top_c,
                     caller_acl_groups=request.caller_acl_groups,
-                )
+                ))
             else:
                 all_entities = await self.graph_store.get_all_entities(request.tenant_id)
                 all_edges = await self.graph_store.get_all_edges(request.tenant_id, active_only=True)
@@ -287,14 +287,14 @@ class EnterpriseHybridGraphRAGEngine:
                 )
                 if built_comms:
                     await self.vector_store.save_community_summaries(request.tenant_id, built_comms)
-                global_res = self.graph_analytics.query_persisted_communities(
+                global_res = await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
                     tenant_id=request.tenant_id,
                     query=request.query,
                     persisted_communities=built_comms,
                     top_k_communities=top_c,
                     caller_acl_groups=request.caller_acl_groups,
                     engine_used=eng,
-                )
+                ))
 
             if route == QueryRouteDecision.GLOBAL_SENSEMAKING:
                 contributing_kbs = sorted(
@@ -318,7 +318,7 @@ class EnterpriseHybridGraphRAGEngine:
             ]
             drift_global_header = global_res.synthesized_global_answer
 
-        q_vec = self.embedding_provider.embed_text(request.query, dim=self.canonical_dim)
+        q_vec = await run_blocking(self.embedding_provider.embed_text, request.query, self.canonical_dim)
 
         # Path 1 & 2: Multi-KB Hybrid RRF Chunk Search (fetch wider candidate pool for MMR + PPR fusion)
         candidate_pool_k = max(request.top_k_chunks * 2, 10)

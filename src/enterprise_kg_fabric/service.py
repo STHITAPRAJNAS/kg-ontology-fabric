@@ -564,6 +564,9 @@ class EnterpriseKGOntologyService:
         )
         await self.vector_store.delete_canonical_entity_embeddings(safe_tenant, deleted_ent_ids)
         await self.vector_store.save_community_summaries(safe_tenant, [])
+        if await self.graph_store.list_chunk_clusters(safe_tenant):
+            await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, [])
+        self._cluster_cache.pop(safe_tenant, None)
         return {
             "tenant_id": safe_tenant,
             "kb_id": kb_id,
@@ -636,6 +639,7 @@ class EnterpriseKGOntologyService:
         graph_nodes_removed = await self.graph_store.purge_tenant(safe_tenant)
         self._tboxes.pop(safe_tenant, None)
         self._last_quality_scores.pop(safe_tenant, None)
+        self._cluster_cache.pop(safe_tenant, None)
         self._sync_jobs = {
             jid: j for jid, j in self._sync_jobs.items() if j.tenant_id != safe_tenant
         }
@@ -1079,12 +1083,19 @@ class EnterpriseKGOntologyService:
         self, tenant_id: str = "enterprise_default"
     ) -> list[WarehouseConnectorConfig]:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
-        return await self.vector_store.list_warehouse_connectors(safe_tenant)
+        conns = await self.vector_store.list_warehouse_connectors(safe_tenant)
+        p = get_current_principal()
+        if p is not None and not p.is_platform_admin:
+            hidden = ("host_or_dsn_env", "token_or_password_env", "client_id_env", "client_secret_env", "sqlite_path")
+            return [c.model_copy(update={f: "redacted" for f in hidden if getattr(c, f)}) for c in conns]
+        return conns
 
     async def delete_warehouse_connector(
         self, tenant_id: str, connector_id: str
     ) -> bool:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+        if get_current_principal() is not None:  # same rule as registering one
+            self._principal_enforcer.require_platform_admin(get_current_principal())
         return await self.vector_store.delete_warehouse_connector(safe_tenant, connector_id)
 
     async def sync_warehouse_connector(
@@ -1695,6 +1706,7 @@ class EnterpriseKGOntologyService:
                     chunk_ids=unique_chunks,
                     chunk_acl_map=chunk_acl_map,
                 )
+                await self._resync_cluster_acls(safe_tenant, set(unique_chunks), chunk_acl_map)
                 if refresh_communities:
                     await self.refresh_tenant_communities(safe_tenant)
 
@@ -1706,6 +1718,32 @@ class EnterpriseKGOntologyService:
                 "edges_updated": edge_updated,
                 "synced_at": utc_now_iso(),
             }
+
+    async def _resync_cluster_acls(
+        self, tenant_id: str, changed: set[str], chunk_acl_map: dict[str, list[str]]
+    ) -> None:
+        """
+        A cluster stays visible only to groups that can see every member: its label, summary and
+        member ids describe all of them. A cluster whose members no longer share a group is hidden
+        until the next cluster update splits it.
+        """
+        by_kb: dict[str, list[ChunkClusterRecord]] = {}
+        for rec in await self.graph_store.list_chunk_clusters(tenant_id):
+            by_kb.setdefault(rec.kb_id, []).append(rec)
+        for kb_id, recs in by_kb.items():
+            touched = False
+            for rec in recs:
+                if changed.isdisjoint(rec.member_chunk_ids):
+                    continue
+                shared: set[str] | None = None
+                for cid in rec.member_chunk_ids:
+                    groups = set(chunk_acl_map.get(cid, rec.acl_groups))
+                    shared = groups if shared is None else shared & groups
+                rec.acl_groups = sorted(shared or set()) or ["__no_shared_acl__"]
+                touched = True
+            if touched:
+                await self.graph_store.replace_chunk_clusters(tenant_id, kb_id, recs)
+        self._cluster_cache.pop(tenant_id, None)
 
     # -------------------------------------------------------------------------
     # Async Sync Job Control Plane & Dead-Letter Queue (DLQ)
@@ -2734,13 +2772,17 @@ class EnterpriseKGOntologyService:
         """
         safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, caller_acl_groups)
         clusters, groups = await self._load_chunk_clusters(safe_tenant)
-        scored: list[tuple[float, int]] = []
+        # raw cosine is not comparable across models (bge scores run higher than MiniLM), so each
+        # model's clusters are interleaved by rank, in proportion to how many clusters it has
+        scored: list[tuple[float, float, int]] = []
         for (model_id, dim), (idxs, matrix) in groups.items():
             q = normalize_rows([await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)])[0]
-            scored.extend(zip((matrix @ q).tolist(), idxs))
-        scored.sort(reverse=True)
+            sims = (matrix @ q).tolist()
+            order = sorted(range(len(idxs)), key=lambda j: -sims[j])
+            scored.extend((rank / len(idxs), sims[j], idxs[j]) for rank, j in enumerate(order))
+        scored.sort(key=lambda t: (t[0], -t[1]))
         out: list[dict[str, Any]] = []
-        for score, i in scored:
+        for _, score, i in scored:
             c = clusters[i]
             if (kb_filter and c.kb_id not in kb_filter) or not _is_acl_allowed(c.acl_groups, safe_acls):
                 continue
@@ -3019,13 +3061,13 @@ class EnterpriseKGOntologyService:
         self._metrics["global_searches_total"] += 1
         persisted = await self.vector_store.load_community_summaries(safe_tenant)
         if persisted:
-            return self.graph_analytics.query_persisted_communities(
+            return await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
                 tenant_id=safe_tenant,
                 query=request.query,
                 persisted_communities=persisted,
                 top_k_communities=request.top_k_communities,
                 caller_acl_groups=safe_acls,
-            )
+            ))
         all_entities = await self.graph_store.get_all_entities(safe_tenant)
         all_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
         built_comms, eng = self.graph_analytics.detect_communities_and_summarize(
@@ -3036,14 +3078,14 @@ class EnterpriseKGOntologyService:
         )
         if built_comms:
             await self.vector_store.save_community_summaries(safe_tenant, built_comms)
-        return self.graph_analytics.query_persisted_communities(
+        return await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
             tenant_id=safe_tenant,
             query=request.query,
             persisted_communities=built_comms,
             top_k_communities=request.top_k_communities,
             caller_acl_groups=safe_acls,
             engine_used=eng,
-        )
+        ))
 
     async def run_eval_suite(
         self, tenant_id: str, cases: Sequence[EvalTestCase]
