@@ -1,5 +1,7 @@
 # Session Handoff — `enterprise-kg-ontology-fabric`
 
+> **Current state (2026-12-09)**: 19 MCP tools, 8 RLS tables, 45 offline tests. Since the entry below: reference-only storage of existing KBs, topic clusters and `/v1/discover`, KB routing across 200 KBs, cross-model ranking, `/v1/ontology/seed`, the `anthropic` provider and `OPENAI_BASE_URL` for local models, and the 1M MS MARCO and CoNLL04 measurements. `CHANGELOG.md` has the details; the entry below is the 2026-12-02 handoff, kept as written.
+
 1. **Last Updated**: 2026-12-02 12:22 EST (`Windows`)
 2. **Current Goal & Status**:
    - Completed **Relational Schema-to-Domain-Ontology Inducer (`schema_ontology_inducer.py`) + Saved Warehouse Auto-Hydration Connectors & Schema-Drift Retraction** on top of the 5 Enterprise Hyperscale Upgrades, Databricks/Snowflake/dbt Auto-Ontology Connector, and SOTA HippoRAG 2 Retrieval (no PyPI tag pushed yet):

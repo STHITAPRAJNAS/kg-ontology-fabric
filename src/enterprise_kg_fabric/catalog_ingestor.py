@@ -1460,16 +1460,7 @@ class DataPlatformCatalogIngestor:
         """
         import asyncpg  # type: ignore[import-not-found]
 
-        internal_skip = {
-            "unified_rag_chunks",
-            "kb_federation_registry",
-            "kb_ingestion_watermarks",
-            "canonical_entity_embeddings",
-            "enterprise_tbox_registry",
-            "kg_sync_jobs",
-            "kg_dlq_chunks",
-            "kg_community_summaries",
-        }
+        from .adapters.pgvector_store import _FORBIDDEN_LEGACY_TABLES as internal_skip
         schemas = list(schema_names or ["public"])
         for s in schemas:
             if not _SAFE_SQL_IDENT.match(s):
