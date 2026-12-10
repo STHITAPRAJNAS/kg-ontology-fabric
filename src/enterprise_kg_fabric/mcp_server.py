@@ -13,6 +13,7 @@ from .ontology_governance import (
     CommentOntologyProposalRequest,
     CreateOntologyProposalRequest,
     DataContractIngestionRequest,
+    MergeOntologyProposalRequest,
     OntologyBlastRadiusRequest,
     OntologyProposalEdits,
     compute_tbox_diff,
@@ -44,7 +45,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 22 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 25 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -59,10 +60,12 @@ class KGFabricMcpServer:
         "build_or_update_knowledge_graph",
         "propose_ontology_changes",
         "ingest_data_contract",
+        "close_ontology_proposal",
     }
     _ADMIN_TOOLS = {
         "promote_quarantined_ontology",
         "review_ontology_concept",
+        "merge_ontology_proposal",
     }
     _PLATFORM_ADMIN_TOOLS = {
         "execute_readonly_opencypher",
@@ -470,6 +473,11 @@ class KGFabricMcpServer:
                         "title": {"type": "string", "default": "Agent Ontology Proposal"},
                         "description": {"type": "string", "default": ""},
                         "induce_from_kbs": {"type": "boolean", "default": False},
+                        "kb_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Limit induce_from_kbs to these KBs.",
+                        },
                         "comment": {"type": "string"},
                         "target_concept": {"type": "string"},
                         "edits": {"type": "object"},
@@ -506,6 +514,60 @@ class KGFabricMcpServer:
                             "default": ["public"],
                         },
                     },
+                },
+            },
+            {
+                "name": "get_ontology_proposals",
+                "title": "List Ontology Proposals Or Read One With Its Diff",
+                "description": (
+                    "Without proposal_id: lists the tenant's ontology proposals (optionally by status). "
+                    "With proposal_id: returns that proposal and its diff against the live ontology."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "proposal_id": {"type": "string"},
+                        "status": {"type": "string", "enum": ["OPEN", "MERGED", "CLOSED"]},
+                    },
+                },
+            },
+            {
+                "name": "merge_ontology_proposal",
+                "title": "Merge An Ontology Proposal Into The Live Ontology (Admin)",
+                "description": (
+                    "Merges an OPEN proposal into the live ontology. In-use classes or relations it retires "
+                    "must be relinked via relink_classes / relink_relations. Merging an already-merged "
+                    "proposal whose staged documents failed to ingest retries that ingest."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "proposal_id": {"type": "string"},
+                        "reason": {"type": "string", "default": ""},
+                        "relink_classes": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "relink_relations": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "force": {"type": "boolean", "default": False},
+                    },
+                    "required": ["proposal_id"],
+                },
+            },
+            {
+                "name": "close_ontology_proposal",
+                "title": "Close An Ontology Proposal Without Merging",
+                "description": "Closes an OPEN ontology proposal; the live ontology is not changed.",
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "proposal_id": {"type": "string"},
+                        "reason": {"type": "string", "default": ""},
+                    },
+                    "required": ["proposal_id"],
                 },
             },
         ]
@@ -628,6 +690,7 @@ class KGFabricMcpServer:
                 "search_ppr_subgraph",
                 "query_global_communities",
                 "check_ontology_blast_radius",
+                "get_ontology_proposals",
             }:
                 raw_acls = args.get("caller_acl_groups")
                 args["caller_acl_groups"] = self._enforcer.enforce_acl_groups(
@@ -775,6 +838,7 @@ class KGFabricMcpServer:
                     title=str(args.get("title") or "Agent Ontology Proposal"),
                     description=str(args.get("description") or ""),
                     induce_from_kbs=bool(args.get("induce_from_kbs", False)),
+                    kb_ids=args.get("kb_ids") or None,
                     edits=parsed_edits or OntologyProposalEdits(),
                 )
             )
@@ -788,6 +852,31 @@ class KGFabricMcpServer:
                 DataContractIngestionRequest.model_validate(args)
             )
             return rep.model_dump()
+
+        if tool_name == "get_ontology_proposals":
+            tenant_id = args.get("tenant_id", "enterprise_default")
+            acls = args.get("caller_acl_groups")
+            if not args.get("proposal_id"):
+                props = await self.service.list_ontology_proposals(tenant_id, args.get("status"), acls)
+                return {"proposals": [p.model_dump() for p in props]}
+            pid = str(args["proposal_id"])
+            prop = await self.service.get_ontology_proposal(tenant_id, pid, acls)
+            if prop is None:
+                raise KeyError(f"Ontology proposal not found: {pid}")
+            diff = await self.service.get_ontology_proposal_diff(tenant_id, pid, acls)
+            return {"proposal": prop.model_dump(), "diff": diff.model_dump()}
+
+        if tool_name == "merge_ontology_proposal":
+            pid = str(args.pop("proposal_id"))
+            return await self.service.merge_ontology_proposal(
+                pid, MergeOntologyProposalRequest.model_validate({k: v for k, v in args.items() if v is not None})
+            )
+
+        if tool_name == "close_ontology_proposal":
+            prop = await self.service.close_ontology_proposal(
+                args.get("tenant_id", "enterprise_default"), str(args["proposal_id"]), str(args.get("reason") or "")
+            )
+            return prop.model_dump()
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
@@ -1302,6 +1391,7 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         title: str = "Agent Ontology Proposal",
         description: str = "",
         induce_from_kbs: bool = False,
+        kb_ids: list[str] | None = None,
         comment: str | None = None,
         target_concept: str | None = None,
         edits: dict[str, Any] | None = None,
@@ -1315,6 +1405,7 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "title": title,
                 "description": description,
                 "induce_from_kbs": induce_from_kbs,
+                "kb_ids": kb_ids,
                 "comment": comment,
                 "target_concept": target_concept,
                 "edits": edits,
@@ -1345,6 +1436,48 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "proposal_title": proposal_title,
                 "default_acl_groups": default_acl_groups or ["public"],
             },
+        )
+
+    @fastmcp.tool()
+    async def get_ontology_proposals(
+        tenant_id: str = "enterprise_default",
+        proposal_id: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        """Lists ontology proposals, or returns one proposal with its diff against the live ontology."""
+        return await mcp_engine.call_tool(
+            "get_ontology_proposals", {"tenant_id": tenant_id, "proposal_id": proposal_id, "status": status}
+        )
+
+    @fastmcp.tool()
+    async def merge_ontology_proposal(
+        proposal_id: str,
+        tenant_id: str = "enterprise_default",
+        reason: str = "",
+        relink_classes: dict[str, str] | None = None,
+        relink_relations: dict[str, str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Admin: merges an ontology proposal into the live ontology (or retries its staged document ingest)."""
+        return await mcp_engine.call_tool(
+            "merge_ontology_proposal",
+            {
+                "tenant_id": tenant_id,
+                "proposal_id": proposal_id,
+                "reason": reason,
+                "relink_classes": relink_classes,
+                "relink_relations": relink_relations,
+                "force": force,
+            },
+        )
+
+    @fastmcp.tool()
+    async def close_ontology_proposal(
+        proposal_id: str, tenant_id: str = "enterprise_default", reason: str = ""
+    ) -> dict[str, Any]:
+        """Closes an open ontology proposal without merging it."""
+        return await mcp_engine.call_tool(
+            "close_ontology_proposal", {"tenant_id": tenant_id, "proposal_id": proposal_id, "reason": reason}
         )
 
     return fastmcp

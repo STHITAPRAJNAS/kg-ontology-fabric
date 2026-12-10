@@ -490,9 +490,6 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         raise NotImplementedError
 
-    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
-        raise NotImplementedError
-
     async def rename_entity_ontology_class(
         self, tenant_id: str, old_class: str, new_class: str
     ) -> int:
@@ -692,9 +689,6 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         ]
         items.sort(key=lambda x: x.updated_at, reverse=True)
         return items
-
-    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
-        return self._proposals.pop((tenant_id, proposal_id), None) is not None
 
     async def rename_entity_ontology_class(
         self, tenant_id: str, old_class: str, new_class: str
@@ -1572,15 +1566,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             OntologyProposalRecord.model_validate(self._parse_json_safe(r["proposal_json"]))
             for r in rows
         ]
-
-    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
-        async with self._scoped_conn(tenant_id) as conn:
-            res = await conn.execute(
-                "DELETE FROM kg_ontology_proposals WHERE tenant_id = $1 AND proposal_id = $2",
-                tenant_id,
-                proposal_id,
-            )
-        return res.endswith(" 1")
 
     async def rename_entity_ontology_class(
         self, tenant_id: str, old_class: str, new_class: str

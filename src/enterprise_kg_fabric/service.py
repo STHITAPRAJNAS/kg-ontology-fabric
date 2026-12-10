@@ -2251,17 +2251,11 @@ class EnterpriseKGOntologyService:
                 )
             elif action == "reject":
                 if req.enforce_blast_radius and not req.relink_to:
-                    br = await self.compute_ontology_blast_radius(
-                        OntologyBlastRadiusRequest(
-                            tenant_id=safe_tenant,
-                            concept_kind="CLASS",
-                            concept_name=req.concept_name,
-                            proposed_action="deprecate",
-                            caller_acl_groups=None,
+                    if await self._in_use(safe_tenant, "CLASS", req.concept_name):
+                        raise ValueError(
+                            f"'{req.concept_name}' is in use; pass relink_to, or check "
+                            "/v1/ontology/blast-radius for what uses it."
                         )
-                    )
-                    if not br.safe_to_remove_without_relink:
-                        raise ValueError(br.warning)
                 if req.relink_to:
                     if (
                         req.relink_to not in tbox.classes
@@ -2321,17 +2315,11 @@ class EnterpriseKGOntologyService:
                 )
             elif action == "reject":
                 if req.enforce_blast_radius and not req.relink_to:
-                    br = await self.compute_ontology_blast_radius(
-                        OntologyBlastRadiusRequest(
-                            tenant_id=safe_tenant,
-                            concept_kind="RELATION",
-                            concept_name=req.concept_name,
-                            proposed_action="deprecate",
-                            caller_acl_groups=None,
+                    if await self._in_use(safe_tenant, "RELATION", req.concept_name):
+                        raise ValueError(
+                            f"'{req.concept_name}' is in use; pass relink_to, or check "
+                            "/v1/ontology/blast-radius for what uses it."
                         )
-                    )
-                    if not br.safe_to_remove_without_relink:
-                        raise ValueError(br.warning)
                 if req.relink_to:
                     if (
                         req.relink_to not in tbox.relations
@@ -2429,12 +2417,37 @@ class EnterpriseKGOntologyService:
         tbox = await self.load_or_get_tbox(safe_tenant)
         entities = await self.graph_store.get_all_entities(safe_tenant)
         active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
-        return compute_blast_radius_from_graph(
-            request=scoped_req,
-            tbox=tbox,
-            entities=entities,
-            active_edges=active_edges,
+        shown = compute_blast_radius_from_graph(
+            request=scoped_req, tbox=tbox, entities=entities, active_edges=active_edges
         )
+        if safe_acls is None or not shown.safe_to_remove_without_relink:
+            return shown
+        # A concept used only by assets the caller cannot see is still unsafe to remove; say so
+        # without naming those assets.
+        full = compute_blast_radius_from_graph(
+            request=scoped_req.model_copy(update={"caller_acl_groups": None}),
+            tbox=tbox, entities=entities, active_edges=active_edges,
+        )
+        if full.safe_to_remove_without_relink:
+            return shown
+        return shown.model_copy(update={
+            "safe_to_remove_without_relink": False,
+            "recommended_action": "Relink to another concept before removing it.",
+            "warning": f"'{shown.concept_name}' is used by assets outside your access; removing it needs a relink.",
+        })
+
+    async def _in_use(self, tenant_id: str, concept_kind: str, concept_name: str) -> bool:
+        """Unfiltered usage check for governance decisions (never returned to the caller)."""
+        report = compute_blast_radius_from_graph(
+            request=OntologyBlastRadiusRequest(
+                tenant_id=tenant_id, concept_kind=concept_kind, concept_name=concept_name,
+                caller_acl_groups=None,
+            ),
+            tbox=await self.load_or_get_tbox(tenant_id),
+            entities=await self.graph_store.get_all_entities(tenant_id),
+            active_edges=await self.graph_store.get_all_edges(tenant_id, active_only=True),
+        )
+        return not report.safe_to_remove_without_relink
 
     async def create_ontology_proposal(
         self, request: CreateOntologyProposalRequest
@@ -2681,6 +2694,8 @@ class EnterpriseKGOntologyService:
         prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
         if prop is None:
             raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
+        if prop.status == OntologyProposalStatus.MERGED and prop.staged_ingest_pending:
+            return await self._ingest_merged_proposal_documents(prop, request)
         if prop.status != OntologyProposalStatus.OPEN:
             raise ValueError(
                 f"Proposal '{proposal_id}' has status '{prop.status.value}' and cannot be merged."
@@ -2884,28 +2899,56 @@ class EnterpriseKGOntologyService:
         prop.merged_by = actor
         prop.merged_tbox_version = merged_tbox.version
         prop.updated_at = utc_now_iso()
+        # Saved as pending first, so a failed ingest below can be retried by merging again.
+        prop.staged_ingest_pending = bool(request.ingest_staged_documents and prop.staged_documents)
         await self.vector_store.save_ontology_proposal(prop)
 
-        staged_docs_ingested = 0
-        staged_chunks_created = 0
-        if request.ingest_staged_documents and prop.staged_documents:
-            created = await self.ingest_raw_documents(prop.staged_documents)
-            staged_docs_ingested = len(prop.staged_documents)
-            staged_chunks_created = len(created)
-            if request.auto_build_graph and created:
-                await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+        result = await self._ingest_merged_proposal_documents(prop, request)
+        result.update(
+            changes_applied=diff.total_changes,
+            relinked_graph_items=relinked_graph_items,
+            blast_radius_checks=blast_reports,
+        )
+        return result
 
+    async def _ingest_merged_proposal_documents(
+        self, prop: OntologyProposalRecord, request: MergeOntologyProposalRequest
+    ) -> dict[str, Any]:
+        """Ingest a merged proposal's staged documents, then clear its pending flag."""
+        docs = prop.staged_documents if prop.staged_ingest_pending else []
+        if docs:
+            self._principal_enforcer.require_role(get_current_principal(), "writer")
+        created = await self.ingest_raw_documents(docs) if docs else []
+        if request.auto_build_graph and created:
+            await self.build_or_update_knowledge_graph(tenant_id=prop.tenant_id, incremental=True)
+        if prop.staged_ingest_pending:
+            prop.staged_ingest_pending = False
+            prop.updated_at = utc_now_iso()
+            await self.vector_store.save_ontology_proposal(prop)
         return {
-            "proposal_id": proposal_id,
-            "tenant_id": safe_tenant,
+            "proposal_id": prop.proposal_id,
+            "tenant_id": prop.tenant_id,
             "status": prop.status.value,
-            "new_tbox_version": merged_tbox.version,
-            "changes_applied": diff.total_changes,
-            "relinked_graph_items": relinked_graph_items,
-            "staged_documents_ingested": staged_docs_ingested,
-            "staged_chunks_created": staged_chunks_created,
-            "blast_radius_checks": blast_reports,
+            "new_tbox_version": prop.merged_tbox_version,
+            "changes_applied": 0,
+            "relinked_graph_items": 0,
+            "staged_documents_ingested": len(docs),
+            "staged_chunks_created": len(created),
+            "blast_radius_checks": [],
         }
+
+    @staticmethod
+    def _parse_contract(
+        raw: dict[str, Any], fmt: str, safe_tenant: str, request: DataContractIngestionRequest
+    ) -> tuple[Any, ...]:
+        """(contract_id, title, owner_team, tables, classes, docs, terms, slas, metrics)."""
+        kw = {"raw": raw, "tenant_id": safe_tenant, "kb_id": request.kb_id,
+              "default_acl_groups": request.default_acl_groups}
+        if fmt == "odcs":
+            cid, title, owner, tables, classes, docs, terms, slas = parse_odcs_contract(**kw)
+            return cid, title, owner, tables, classes, docs, terms, slas, 0
+        cid, title, tables, classes, docs, terms, metrics = parse_osi_semantic_model(**kw)
+        return cid, title, "", tables, classes, docs, terms, 0, metrics
 
     async def ingest_data_contract(
         self, request: DataContractIngestionRequest
@@ -2924,41 +2967,12 @@ class EnterpriseKGOntologyService:
 
         raw = load_contract_dict(request.payload, request.yaml_text)
         fmt = detect_contract_format(raw, request.contract_format)
-
-        if fmt == "odcs":
-            (
-                contract_id,
-                title,
-                owner_team,
-                tables,
-                semantic_classes,
-                contract_docs,
-                terms_count,
-                sla_count,
-            ) = parse_odcs_contract(
-                raw=raw,
-                tenant_id=safe_tenant,
-                kb_id=request.kb_id,
-                default_acl_groups=request.default_acl_groups,
-            )
-            metrics_count = 0
-        else:
-            (
-                contract_id,
-                title,
-                tables,
-                semantic_classes,
-                contract_docs,
-                terms_count,
-                metrics_count,
-            ) = parse_osi_semantic_model(
-                raw=raw,
-                tenant_id=safe_tenant,
-                kb_id=request.kb_id,
-                default_acl_groups=request.default_acl_groups,
-            )
-            owner_team = ""
-            sla_count = 0
+        try:
+            parsed = self._parse_contract(raw, fmt, safe_tenant, request)
+        except (TypeError, AttributeError, RecursionError) as exc:
+            raise ValueError(f"Malformed {fmt.upper()} contract: {str(exc)[:200]}") from exc
+        (contract_id, title, owner_team, tables, semantic_classes, contract_docs,
+         terms_count, sla_count, metrics_count) = parsed
 
         base_tbox = await self.load_or_get_tbox(safe_tenant)
         cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
