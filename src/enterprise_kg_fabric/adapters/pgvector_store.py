@@ -44,6 +44,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_dlq_chunks",
     "kg_community_summaries",
     "kg_warehouse_connectors",
+    "kg_ontology_proposals",
 }
 
 
@@ -261,6 +262,18 @@ CREATE TABLE IF NOT EXISTS kg_community_summaries (
     PRIMARY KEY (tenant_id, community_id)
 );
 
+CREATE TABLE IF NOT EXISTS kg_ontology_proposals (
+    tenant_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    proposal_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, proposal_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_ontology_proposals_tenant
+    ON kg_ontology_proposals (tenant_id, status, updated_at DESC);
+
 -- Fail-Closed Row-Level Security (RLS) across all multi-tenant tables
 -- Enforced automatically for non-superuser app roles (`NOBYPASSRLS`) via `SET LOCAL app.current_tenant_id`
 ALTER TABLE kb_federation_registry ENABLE ROW LEVEL SECURITY;
@@ -271,6 +284,7 @@ ALTER TABLE kg_sync_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_ontology_proposals ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -351,6 +365,17 @@ CREATE POLICY rls_community_summaries_tenant ON kg_community_summaries
 
 DROP POLICY IF EXISTS rls_warehouse_connectors_tenant ON kg_warehouse_connectors;
 CREATE POLICY rls_warehouse_connectors_tenant ON kg_warehouse_connectors
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_ontology_proposals_tenant ON kg_ontology_proposals;
+CREATE POLICY rls_ontology_proposals_tenant ON kg_ontology_proposals
     USING (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -453,6 +478,25 @@ class PgVectorStorePort(ABC):
 
     async def delete_warehouse_connector(self, tenant_id: str, connector_id: str) -> bool:
         raise NotImplementedError
+
+    async def save_ontology_proposal(self, proposal: Any) -> None:
+        raise NotImplementedError
+
+    async def get_ontology_proposal(self, tenant_id: str, proposal_id: str) -> Any | None:
+        raise NotImplementedError
+
+    async def list_ontology_proposals(
+        self, tenant_id: str, status: str | None = None
+    ) -> list[Any]:
+        raise NotImplementedError
+
+    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
+        raise NotImplementedError
+
+    async def rename_entity_ontology_class(
+        self, tenant_id: str, old_class: str, new_class: str
+    ) -> int:
+        return 0
 
     async def find_deleted_source_chunk_ids(
         self, kb: VectorKBRegistration, page_size: int = 10_000
@@ -629,6 +673,38 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._legacy_cursors: dict[str, str] = {}
         self._advisory_locks: set[int] = set()
         self._connectors: dict[tuple[str, str], Any] = {}
+        self._proposals: dict[tuple[str, str], Any] = {}
+
+    async def save_ontology_proposal(self, proposal: Any) -> None:
+        self._proposals[(proposal.tenant_id, proposal.proposal_id)] = proposal.model_copy(deep=True)
+
+    async def get_ontology_proposal(self, tenant_id: str, proposal_id: str) -> Any | None:
+        rec = self._proposals.get((tenant_id, proposal_id))
+        return rec.model_copy(deep=True) if rec is not None else None
+
+    async def list_ontology_proposals(
+        self, tenant_id: str, status: str | None = None
+    ) -> list[Any]:
+        items = [
+            p.model_copy(deep=True)
+            for (tid, _), p in self._proposals.items()
+            if tid == tenant_id and (status is None or p.status.value == status.upper())
+        ]
+        items.sort(key=lambda x: x.updated_at, reverse=True)
+        return items
+
+    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
+        return self._proposals.pop((tenant_id, proposal_id), None) is not None
+
+    async def rename_entity_ontology_class(
+        self, tenant_id: str, old_class: str, new_class: str
+    ) -> int:
+        updated = 0
+        for (tid, _), ent in self._entity_index.items():
+            if tid == tenant_id and ent.ontology_class == old_class:
+                ent.ontology_class = new_class
+                updated += 1
+        return updated
 
     async def save_warehouse_connector(self, config: Any) -> None:
         self._connectors[(config.tenant_id, config.connector_id)] = config.model_copy(deep=True)
@@ -848,6 +924,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             ent_removed += 1
         tbox_removed = 1 if self._tboxes.pop(tenant_id, None) is not None else 0
         self._connectors = {k: v for k, v in self._connectors.items() if k[0] != tenant_id}
+        self._proposals = {k: v for k, v in self._proposals.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -1443,6 +1520,88 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
         return res.endswith(" 1")
 
+    async def save_ontology_proposal(self, proposal: Any) -> None:
+        async with self._scoped_conn(proposal.tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO kg_ontology_proposals (tenant_id, proposal_id, status, proposal_json, updated_at)
+                VALUES ($1, $2, $3, $4::jsonb, NOW())
+                ON CONFLICT (tenant_id, proposal_id)
+                DO UPDATE SET
+                    status = EXCLUDED.status,
+                    proposal_json = EXCLUDED.proposal_json,
+                    updated_at = NOW()
+                """,
+                proposal.tenant_id,
+                proposal.proposal_id,
+                proposal.status.value,
+                proposal.model_dump_json(),
+            )
+
+    async def get_ontology_proposal(self, tenant_id: str, proposal_id: str) -> Any | None:
+        from ..ontology_governance import OntologyProposalRecord
+
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                "SELECT proposal_json FROM kg_ontology_proposals WHERE tenant_id = $1 AND proposal_id = $2",
+                tenant_id,
+                proposal_id,
+            )
+            if not row:
+                return None
+            return OntologyProposalRecord.model_validate(self._parse_json_safe(row["proposal_json"]))
+
+    async def list_ontology_proposals(
+        self, tenant_id: str, status: str | None = None
+    ) -> list[Any]:
+        from ..ontology_governance import OntologyProposalRecord
+
+        norm_status = status.upper() if status else None
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT proposal_json
+                FROM kg_ontology_proposals
+                WHERE tenant_id = $1 AND ($2::text IS NULL OR status = $2)
+                ORDER BY updated_at DESC
+                """,
+                tenant_id,
+                norm_status,
+            )
+        return [
+            OntologyProposalRecord.model_validate(self._parse_json_safe(r["proposal_json"]))
+            for r in rows
+        ]
+
+    async def delete_ontology_proposal(self, tenant_id: str, proposal_id: str) -> bool:
+        async with self._scoped_conn(tenant_id) as conn:
+            res = await conn.execute(
+                "DELETE FROM kg_ontology_proposals WHERE tenant_id = $1 AND proposal_id = $2",
+                tenant_id,
+                proposal_id,
+            )
+        return res.endswith(" 1")
+
+    async def rename_entity_ontology_class(
+        self, tenant_id: str, old_class: str, new_class: str
+    ) -> int:
+        async with self._scoped_conn(tenant_id) as conn:
+            cnt = await conn.fetchval(
+                """
+                WITH u AS (
+                    UPDATE canonical_entity_embeddings
+                    SET ontology_class = $3, updated_at = NOW()
+                    WHERE tenant_id = $1 AND ontology_class = $2
+                    RETURNING 1
+                )
+                SELECT count(*) FROM u
+                """,
+                tenant_id,
+                old_class,
+                new_class,
+            )
+        return int(cnt or 0)
+
     async def _source_id_type(self, kb: VectorKBRegistration) -> str:
         """
         The SQL type of the source table's key column, read from the catalog (never from a caller).
@@ -1651,6 +1810,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenant_id,
             )
             await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_ontology_proposals WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,
@@ -2491,6 +2651,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::vector)
                     ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
                         canonical_name = EXCLUDED.canonical_name,
+                        ontology_class = EXCLUDED.ontology_class,
                         source_kb_ids = EXCLUDED.source_kb_ids,
                         embedding = EXCLUDED.embedding,
                         updated_at = NOW()

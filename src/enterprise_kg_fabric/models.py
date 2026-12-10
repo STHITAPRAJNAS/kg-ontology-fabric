@@ -176,6 +176,14 @@ class OntologyConceptReviewRequest(BaseModel):
     target_name: str | None = Field(
         default=None, description="Target canonical class/relation name when action='merge'"
     )
+    relink_to: str | None = Field(
+        default=None,
+        description="Optional target canonical class/relation to re-point existing graph entities/edges when action='reject'",
+    )
+    enforce_blast_radius: bool = Field(
+        default=False,
+        description="When True, blocks rejecting/deprecating a concept with non-zero blast radius unless relink_to is supplied.",
+    )
     reason: str = ""
 
 

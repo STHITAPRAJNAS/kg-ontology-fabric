@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -53,6 +53,30 @@ from .schema_ontology_inducer import (
     RelationalSchemaOntologyInducer,
     SchemaOntologyInductionRequest,
     SchemaOntologyInductionResult,
+)
+from .ontology_governance import (
+    CommentOntologyProposalRequest,
+    CreateOntologyProposalRequest,
+    DataContractIngestionReport,
+    DataContractIngestionRequest,
+    MergeOntologyProposalRequest,
+    OntologyBlastRadiusReport,
+    OntologyBlastRadiusRequest,
+    OntologyProposalRecord,
+    OntologyProposalStatus,
+    OntologyTBoxDiff,
+    apply_comment_and_revise_proposal,
+    apply_edits_to_draft_tbox,
+    build_contract_draft_tbox,
+    compute_blast_radius_from_graph,
+    compute_tbox_diff,
+    detect_contract_format,
+    export_osi_semantic_model_yaml,
+    load_contract_dict,
+    parse_odcs_contract,
+    parse_osi_semantic_model,
+    rebase_proposal_onto_live,
+    snapshot_base_tbox,
 )
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .entity_resolution import CrossKBEntityResolver
@@ -1284,7 +1308,12 @@ class EnterpriseKGOntologyService:
         for alias, canon in prior.relation_alias_to_canonical.items():
             new.relation_alias_to_canonical.setdefault(alias, canon)
         new.audit_trail = list(prior.audit_trail)
-        status_for = {"APPROVE": OntologyStatus.APPROVED, "SEED": OntologyStatus.APPROVED, "REJECT": OntologyStatus.DEPRECATED}
+        status_for = {
+            "APPROVE": OntologyStatus.APPROVED,
+            "SEED": OntologyStatus.APPROVED,
+            "REJECT": OntologyStatus.DEPRECATED,
+            "DEPRECATE": OntologyStatus.DEPRECATED,
+        }
         for entry in prior.audit_trail:  # oldest first: the latest decision wins
             concepts: dict[str, Any] = new.classes if entry.concept_kind == "CLASS" else new.relations
             aliases = (
@@ -2221,10 +2250,44 @@ class EnterpriseKGOntologyService:
                     safe_tenant, "CLASS", req.concept_name, OntologyStatus.APPROVED
                 )
             elif action == "reject":
-                src_cls.status = OntologyStatus.DEPRECATED
-                graph_items_updated = await self.graph_store.update_concept_governance_bucket(
-                    safe_tenant, "CLASS", req.concept_name, OntologyStatus.DEPRECATED
-                )
+                if req.enforce_blast_radius and not req.relink_to:
+                    br = await self.compute_ontology_blast_radius(
+                        OntologyBlastRadiusRequest(
+                            tenant_id=safe_tenant,
+                            concept_kind="CLASS",
+                            concept_name=req.concept_name,
+                            proposed_action="deprecate",
+                            caller_acl_groups=None,
+                        )
+                    )
+                    if not br.safe_to_remove_without_relink:
+                        raise ValueError(br.warning)
+                if req.relink_to:
+                    if (
+                        req.relink_to not in tbox.classes
+                        or req.relink_to == req.concept_name
+                        or tbox.classes[req.relink_to].status == OntologyStatus.DEPRECATED
+                    ):
+                        raise ValueError(f"Valid target class required for relink_to: {req.relink_to}")
+                    tgt_cls = tbox.classes[req.relink_to]
+                    for syn in [req.concept_name, *src_cls.synonyms]:
+                        if syn != req.relink_to and syn not in tgt_cls.synonyms:
+                            tgt_cls.synonyms.append(syn)
+                        norm = syn.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+                        if norm:
+                            tbox.class_alias_to_canonical[norm] = req.relink_to
+                    src_cls.status = OntologyStatus.DEPRECATED
+                    graph_items_updated = await self.graph_store.rename_concept_in_graph(
+                        safe_tenant, "CLASS", req.concept_name, req.relink_to
+                    )
+                    await self.vector_store.rename_entity_ontology_class(
+                        safe_tenant, req.concept_name, req.relink_to
+                    )
+                else:
+                    src_cls.status = OntologyStatus.DEPRECATED
+                    graph_items_updated = await self.graph_store.update_concept_governance_bucket(
+                        safe_tenant, "CLASS", req.concept_name, OntologyStatus.DEPRECATED
+                    )
             elif action == "merge":
                 if not req.target_name or req.target_name not in tbox.classes:
                     raise ValueError(f"Valid target_name class required for merge: {req.target_name}")
@@ -2244,6 +2307,9 @@ class EnterpriseKGOntologyService:
                 graph_items_updated = await self.graph_store.rename_concept_in_graph(
                     safe_tenant, "CLASS", req.concept_name, req.target_name
                 )
+                await self.vector_store.rename_entity_ontology_class(
+                    safe_tenant, req.concept_name, req.target_name
+                )
         else:
             if req.concept_name not in tbox.relations:
                 raise KeyError(f"Ontology relation not found: {req.concept_name}")
@@ -2254,10 +2320,41 @@ class EnterpriseKGOntologyService:
                     safe_tenant, "RELATION", req.concept_name, OntologyStatus.APPROVED
                 )
             elif action == "reject":
-                src_rel.status = OntologyStatus.DEPRECATED
-                graph_items_updated = await self.graph_store.update_concept_governance_bucket(
-                    safe_tenant, "RELATION", req.concept_name, OntologyStatus.DEPRECATED
-                )
+                if req.enforce_blast_radius and not req.relink_to:
+                    br = await self.compute_ontology_blast_radius(
+                        OntologyBlastRadiusRequest(
+                            tenant_id=safe_tenant,
+                            concept_kind="RELATION",
+                            concept_name=req.concept_name,
+                            proposed_action="deprecate",
+                            caller_acl_groups=None,
+                        )
+                    )
+                    if not br.safe_to_remove_without_relink:
+                        raise ValueError(br.warning)
+                if req.relink_to:
+                    if (
+                        req.relink_to not in tbox.relations
+                        or req.relink_to == req.concept_name
+                        or tbox.relations[req.relink_to].status == OntologyStatus.DEPRECATED
+                    ):
+                        raise ValueError(f"Valid target relation required for relink_to: {req.relink_to}")
+                    tgt_rel = tbox.relations[req.relink_to]
+                    for syn in [req.concept_name, *src_rel.synonyms]:
+                        if syn != req.relink_to and syn not in tgt_rel.synonyms:
+                            tgt_rel.synonyms.append(syn)
+                        norm = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                        if norm:
+                            tbox.relation_alias_to_canonical[norm] = req.relink_to
+                    src_rel.status = OntologyStatus.DEPRECATED
+                    graph_items_updated = await self.graph_store.rename_concept_in_graph(
+                        safe_tenant, "RELATION", req.concept_name, req.relink_to
+                    )
+                else:
+                    src_rel.status = OntologyStatus.DEPRECATED
+                    graph_items_updated = await self.graph_store.update_concept_governance_bucket(
+                        safe_tenant, "RELATION", req.concept_name, OntologyStatus.DEPRECATED
+                    )
             elif action == "merge":
                 if not req.target_name or req.target_name not in tbox.relations:
                     raise ValueError(f"Valid target_name relation required for merge: {req.target_name}")
@@ -2310,6 +2407,678 @@ class EnterpriseKGOntologyService:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
         tbox = await self.load_or_get_tbox(safe_tenant)
         return list(reversed(tbox.audit_trail))[:limit]
+
+    # -------------------------------------------------------------------------
+    # Ontology Draft Proposals, Visual Diffs, Blast Radius & Data Contracts
+    # -------------------------------------------------------------------------
+
+    async def compute_ontology_blast_radius(
+        self, request: OntologyBlastRadiusRequest
+    ) -> OntologyBlastRadiusReport:
+        """
+        Pre-merge blast-radius check for deprecating, merging, or modifying a TBox class or
+        predicate. Traces affected physical DataTables, DataColumns, DataContracts, OwnerTeams,
+        dependent TBox predicates, and ABox entities/edges within the caller's ABAC scope.
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            request.tenant_id, request.caller_acl_groups, required_role="reader"
+        )
+        scoped_req = request.model_copy(
+            update={"tenant_id": safe_tenant, "caller_acl_groups": safe_acls}
+        )
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        entities = await self.graph_store.get_all_entities(safe_tenant)
+        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        return compute_blast_radius_from_graph(
+            request=scoped_req,
+            tbox=tbox,
+            entities=entities,
+            active_edges=active_edges,
+        )
+
+    async def create_ontology_proposal(
+        self, request: CreateOntologyProposalRequest
+    ) -> OntologyProposalRecord:
+        """
+        Creates an isolated draft ontology proposal branch (`kg_ontology_proposals`) from
+        explicit SME/agent edits and/or non-destructive KB induction without mutating the live TBox.
+        """
+        safe_tenant, _ = self._enforce_service_principal(request.tenant_id, required_role="writer")
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_writer"
+
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        draft_tbox = base_tbox.model_copy(deep=True)
+        source = request.source
+
+        if request.induce_from_kbs:
+            await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant, kb_ids=request.kb_ids)
+            registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+            target_kb_ids = (
+                set(request.kb_ids) if request.kb_ids else {kb.kb_id for kb in registered_kbs}
+            )
+            chunks_by_kb: dict[str, list[Any]] = {}
+            for kb in registered_kbs:
+                if kb.kb_id not in target_kb_ids:
+                    continue
+                chks = await self.vector_store.fetch_kb_chunks(
+                    kb.kb_id, only_unindexed_or_changed=False, tenant_id=safe_tenant
+                )
+                if len(chks) > self.induction_sample_pool_per_kb:
+                    chks = sorted(chks, key=lambda c: c.content_sha256)[: self.induction_sample_pool_per_kb]
+                await self.vector_store.resolve_reference_text(chks, tenant_id=safe_tenant)
+                if chks:
+                    chunks_by_kb[kb.kb_id] = chks
+            induced_tbox, _ = self.ontology_inducer.induce_enterprise_tbox(
+                chunks_by_kb=chunks_by_kb,
+                tenant_id=safe_tenant,
+                tbox_version=base_tbox.version,
+            )
+            self._carry_over_prior_tbox(induced_tbox, base_tbox)
+            draft_tbox = induced_tbox
+            if source == "manual":
+                source = "document_induction"
+
+        pending_c_merges: dict[str, str] = {}
+        pending_r_merges: dict[str, str] = {}
+        apply_edits_to_draft_tbox(
+            draft_tbox=draft_tbox,
+            edits=request.edits,
+            pending_class_merges=pending_c_merges,
+            pending_relation_merges=pending_r_merges,
+        )
+
+        proposal = OntologyProposalRecord(
+            tenant_id=safe_tenant,
+            title=request.title.strip() or "Ontology Draft Proposal",
+            description=request.description.strip(),
+            source=source,
+            status=OntologyProposalStatus.OPEN,
+            base_tbox_version=base_tbox.version,
+            base_tbox=snapshot_base_tbox(base_tbox),
+            draft_tbox=draft_tbox,
+            pending_class_merges=pending_c_merges,
+            pending_relation_merges=pending_r_merges,
+            created_by=actor,
+        )
+        await self.vector_store.save_ontology_proposal(proposal)
+        return proposal
+
+    @staticmethod
+    def _filter_proposal_staged_docs(
+        proposal: OntologyProposalRecord, safe_acls: list[str] | None
+    ) -> OntologyProposalRecord:
+        if safe_acls is None or not proposal.staged_documents:
+            return proposal
+        visible_docs = [
+            d for d in proposal.staged_documents if _is_acl_allowed(d.acl_groups, safe_acls)
+        ]
+        if len(visible_docs) == len(proposal.staged_documents):
+            return proposal
+        return proposal.model_copy(update={"staged_documents": visible_docs})
+
+    async def list_ontology_proposals(
+        self,
+        tenant_id: str = "enterprise_default",
+        status: str | None = None,
+        caller_acl_groups: list[str] | None = None,
+    ) -> list[OntologyProposalRecord]:
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            tenant_id, caller_acl_groups, required_role="reader"
+        )
+        raw_list = await self.vector_store.list_ontology_proposals(safe_tenant, status=status)
+        return [self._filter_proposal_staged_docs(p, safe_acls) for p in raw_list]
+
+    async def get_ontology_proposal(
+        self,
+        tenant_id: str,
+        proposal_id: str,
+        caller_acl_groups: list[str] | None = None,
+    ) -> OntologyProposalRecord | None:
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            tenant_id, caller_acl_groups, required_role="reader"
+        )
+        prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
+        if prop is None:
+            return None
+        return self._filter_proposal_staged_docs(prop, safe_acls)
+
+    async def get_ontology_proposal_diff(
+        self, tenant_id: str, proposal_id: str
+    ) -> OntologyTBoxDiff:
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
+        prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
+        if prop is None:
+            raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        return compute_tbox_diff(base_tbox, prop)
+
+    @asynccontextmanager
+    async def _proposal_lock(self, tenant_id: str):  # type: ignore[no-untyped-def]
+        digest = hashlib.sha256(f"kg_fabric_proposals:{tenant_id}".encode("utf-8")).digest()
+        key = int.from_bytes(digest[:7], byteorder="big", signed=False)
+        for _ in range(50):
+            if await self.vector_store.try_acquire_advisory_lock(key):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise RuntimeError(f"Another ontology proposal change for '{tenant_id}' is in progress; retry.")
+        try:
+            yield
+        finally:
+            await self.vector_store.release_advisory_lock(key)
+
+    async def comment_on_ontology_proposal(
+        self, proposal_id: str, request: CommentOntologyProposalRequest
+    ) -> dict[str, Any]:
+        safe_tenant, _ = self._enforce_service_principal(request.tenant_id, required_role="writer")
+        async with self._proposal_lock(safe_tenant):
+            return await self._comment_on_ontology_proposal(proposal_id, request)
+
+    async def _comment_on_ontology_proposal(
+        self, proposal_id: str, request: CommentOntologyProposalRequest
+    ) -> dict[str, Any]:
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            request.tenant_id, required_role="writer"
+        )
+        prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
+        if prop is None:
+            raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
+        if prop.status != OntologyProposalStatus.OPEN:
+            raise ValueError(f"Proposal '{proposal_id}' is '{prop.status.value}' and can no longer be revised.")
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_steward"
+
+        use_llm = bool(
+            request.auto_apply_comment
+            and request.edits is None
+            and getattr(self.kg_extractor, "use_live_llm", False)
+            and getattr(self.kg_extractor, "generate_text_sync", None) is not None
+        )
+        llm_fn = getattr(self.kg_extractor, "generate_text_sync", None) if use_llm else None
+        cmt = await run_blocking(
+            apply_comment_and_revise_proposal,
+            prop,
+            request,
+            actor,
+            llm_fn,
+        )
+        await self.vector_store.save_ontology_proposal(prop)
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        diff = compute_tbox_diff(base_tbox, prop)
+        return {
+            "proposal": self._filter_proposal_staged_docs(prop, safe_acls).model_dump(),
+            "comment": cmt.model_dump(),
+            "diff": diff.model_dump(),
+        }
+
+    async def close_ontology_proposal(
+        self, tenant_id: str, proposal_id: str, reason: str = ""
+    ) -> OntologyProposalRecord:
+        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
+        async with self._proposal_lock(safe_tenant):
+            return await self._close_ontology_proposal(safe_tenant, proposal_id, reason)
+
+    async def _close_ontology_proposal(
+        self, tenant_id: str, proposal_id: str, reason: str = ""
+    ) -> OntologyProposalRecord:
+        safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, required_role="writer")
+        prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
+        if prop is None:
+            raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
+        if prop.status != OntologyProposalStatus.OPEN:
+            raise ValueError(f"Proposal '{proposal_id}' is already '{prop.status.value}'.")
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_writer"
+        if reason.strip():
+            apply_comment_and_revise_proposal(
+                prop,
+                CommentOntologyProposalRequest(
+                    tenant_id=safe_tenant,
+                    comment=f"[CLOSED] {reason.strip()}",
+                    auto_apply_comment=False,
+                ),
+                author=actor,
+            )
+        prop.status = OntologyProposalStatus.CLOSED
+        prop.updated_at = utc_now_iso()
+        await self.vector_store.save_ontology_proposal(prop)
+        return self._filter_proposal_staged_docs(prop, safe_acls)
+
+    async def merge_ontology_proposal(
+        self, proposal_id: str, request: MergeOntologyProposalRequest
+    ) -> dict[str, Any]:
+        safe_tenant, _ = self._enforce_service_principal(request.tenant_id, required_role="admin")
+        async with self._proposal_lock(safe_tenant):
+            return await self._merge_ontology_proposal(proposal_id, request)
+
+    async def _merge_ontology_proposal(
+        self, proposal_id: str, request: MergeOntologyProposalRequest
+    ) -> dict[str, Any]:
+        """
+        Admin-gated merge of an OPEN ontology proposal branch into the tenant's live TBox:
+          1. Computes live diff & tenant-wide blast radius on every deprecated/removed concept.
+          2. Blocks destructive removal of in-use concepts unless `relink_classes`/`relink_relations`
+             (or `force=True`) is supplied.
+          3. Relinks existing Neo4j/Neptune nodes/edges + PostgreSQL `canonical_entity_embeddings`,
+             bumps TBox version, records audit trail entries, and ingests any staged contract docs.
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(request.tenant_id, required_role="admin")
+        prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
+        if prop is None:
+            raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
+        if prop.status != OntologyProposalStatus.OPEN:
+            raise ValueError(
+                f"Proposal '{proposal_id}' has status '{prop.status.value}' and cannot be merged."
+            )
+        # Ingesting staged documents needs the writer role too; check before mutating anything so a
+        # missing role can never leave a merged TBox with un-ingested contract documents.
+        if request.ingest_staged_documents and prop.staged_documents:
+            self._principal_enforcer.require_role(get_current_principal(), "writer")
+
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        diff = compute_tbox_diff(base_tbox, prop)
+
+        class_relinks = {**prop.pending_class_merges, **request.relink_classes}
+        rel_relinks = {**prop.pending_relation_merges, **request.relink_relations}
+
+        # Three-way rebase: only concepts this branch changed are applied on top of the live TBox
+        merged_tbox, conflicts = rebase_proposal_onto_live(base_tbox, prop)
+        if conflicts and not request.force:
+            raise ValueError(
+                f"Proposal '{proposal_id}' conflicts with live ontology changes made since it was "
+                f"created: {conflicts}. Revise the proposal or merge with force=True."
+            )
+
+        for relinks in (class_relinks, rel_relinks):
+            if chained := sorted(set(relinks) & set(relinks.values())):
+                raise ValueError(f"Relink targets must not themselves be relinked: {chained}")
+        for old_c, tgt_c in class_relinks.items():
+            if old_c == tgt_c:
+                raise ValueError(f"Cannot relink class '{old_c}' to itself.")
+            tgt_def = merged_tbox.classes.get(tgt_c)
+            if tgt_def is None or tgt_def.status == OntologyStatus.DEPRECATED:
+                raise ValueError(
+                    f"Relink target class '{tgt_c}' for '{old_c}' must exist and not be DEPRECATED."
+                )
+        for old_r, tgt_r in rel_relinks.items():
+            if old_r == tgt_r:
+                raise ValueError(f"Cannot relink relation '{old_r}' to itself.")
+            tgt_rdef = merged_tbox.relations.get(tgt_r)
+            if tgt_rdef is None or tgt_rdef.status == OntologyStatus.DEPRECATED:
+                raise ValueError(
+                    f"Relink target relation '{tgt_r}' for '{old_r}' must exist and not be DEPRECATED."
+                )
+
+        entities = await self.graph_store.get_all_entities(safe_tenant)
+        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        blast_reports: list[dict[str, Any]] = []
+
+        for dep_cls in diff.deprecated_classes:
+            tgt = class_relinks.get(dep_cls)
+            br_req = OntologyBlastRadiusRequest(
+                    tenant_id=safe_tenant,
+                    concept_kind="CLASS",
+                    concept_name=dep_cls,
+                    proposed_action="merge" if tgt else "deprecate",
+                    target_name=tgt,
+                    caller_acl_groups=None,
+            )
+            br = compute_blast_radius_from_graph(
+                br_req,
+                tbox=base_tbox,
+                entities=entities,
+                active_edges=active_edges,
+            )
+            blast_reports.append(
+                br.model_dump()
+                if safe_acls is None
+                else compute_blast_radius_from_graph(
+                    br_req.model_copy(update={"caller_acl_groups": safe_acls}),
+                    tbox=base_tbox, entities=entities, active_edges=active_edges,
+                ).model_dump()
+            )
+            if not br.safe_to_remove_without_relink and not tgt and not request.force:
+                raise ValueError(
+                    f"{br.warning} Provide `relink_classes={{'{dep_cls}': '<TargetClass>'}}` or `force=True`."
+                )
+
+        for dep_rel in diff.deprecated_relations:
+            tgt_r = rel_relinks.get(dep_rel)
+            br_req = OntologyBlastRadiusRequest(
+                    tenant_id=safe_tenant,
+                    concept_kind="RELATION",
+                    concept_name=dep_rel,
+                    proposed_action="merge" if tgt_r else "deprecate",
+                    target_name=tgt_r,
+                    caller_acl_groups=None,
+            )
+            br = compute_blast_radius_from_graph(
+                br_req,
+                tbox=base_tbox,
+                entities=entities,
+                active_edges=active_edges,
+            )
+            blast_reports.append(
+                br.model_dump()
+                if safe_acls is None
+                else compute_blast_radius_from_graph(
+                    br_req.model_copy(update={"caller_acl_groups": safe_acls}),
+                    tbox=base_tbox, entities=entities, active_edges=active_edges,
+                ).model_dump()
+            )
+            if not br.safe_to_remove_without_relink and not tgt_r and not request.force:
+                raise ValueError(
+                    f"{br.warning} Provide `relink_relations={{'{dep_rel}': '<TargetPredicate>'}}` or `force=True`."
+                )
+
+        # Apply relinks & deprecations to Neo4j/Neptune + Postgres entity embeddings + merged_tbox
+        relinked_graph_items = 0
+        for old_c, tgt_c in class_relinks.items():
+            old_obj = merged_tbox.classes.pop(old_c, None) or base_tbox.classes.get(old_c)
+            tgt_obj = merged_tbox.classes[tgt_c]
+            for syn in [old_c, *(old_obj.synonyms if old_obj else [])]:
+                if syn != tgt_c and syn not in tgt_obj.synonyms:
+                    tgt_obj.synonyms.append(syn)
+                norm = syn.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+                if norm:
+                    merged_tbox.class_alias_to_canonical[norm] = tgt_c
+            for rel in merged_tbox.relations.values():
+                rel.domain_classes = list(
+                    dict.fromkeys(tgt_c if c == old_c else c for c in rel.domain_classes)
+                )
+                rel.range_classes = list(
+                    dict.fromkeys(tgt_c if c == old_c else c for c in rel.range_classes)
+                )
+            relinked_graph_items += await self.graph_store.rename_concept_in_graph(
+                safe_tenant, "CLASS", old_c, tgt_c
+            )
+            await self.vector_store.rename_entity_ontology_class(safe_tenant, old_c, tgt_c)
+
+        for dep_c in diff.deprecated_classes:
+            if dep_c in class_relinks:
+                continue
+            if dep_c in merged_tbox.classes:
+                merged_tbox.classes[dep_c].status = OntologyStatus.DEPRECATED
+            await self.graph_store.update_concept_governance_bucket(
+                safe_tenant, "CLASS", dep_c, OntologyStatus.DEPRECATED
+            )
+
+        for old_r, tgt_r in rel_relinks.items():
+            old_robj = merged_tbox.relations.pop(old_r, None) or base_tbox.relations.get(old_r)
+            tgt_robj = merged_tbox.relations[tgt_r]
+            for syn in [old_r, *(old_robj.synonyms if old_robj else [])]:
+                if syn != tgt_r and syn not in tgt_robj.synonyms:
+                    tgt_robj.synonyms.append(syn)
+                norm = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                if norm:
+                    merged_tbox.relation_alias_to_canonical[norm] = tgt_r
+            relinked_graph_items += await self.graph_store.rename_concept_in_graph(
+                safe_tenant, "RELATION", old_r, tgt_r
+            )
+
+        for dep_r in diff.deprecated_relations:
+            if dep_r in rel_relinks:
+                continue
+            if dep_r in merged_tbox.relations:
+                merged_tbox.relations[dep_r].status = OntologyStatus.DEPRECATED
+            await self.graph_store.update_concept_governance_bucket(
+                safe_tenant, "RELATION", dep_r, OntologyStatus.DEPRECATED
+            )
+
+        # Bump TBox version & record audit entries
+        parts = merged_tbox.version.split(".")
+        if len(parts) == 3 and parts[1].isdigit():
+            merged_tbox.version = f"{parts[0]}.{int(parts[1]) + 1}.0"
+        merged_tbox.updated_at = utc_now_iso()
+
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_admin"
+        audit_reason = request.reason.strip() or f"Merged proposal {proposal_id} ({prop.title})"
+
+        for item in diff.items:
+            if item.concept_kind == "CLASS" and item.name in class_relinks:
+                act, tgt_n = "MERGE", class_relinks[item.name]
+            elif item.concept_kind == "RELATION" and item.name in rel_relinks:
+                act, tgt_n = "MERGE", rel_relinks[item.name]
+            elif item.change_type == "MERGED":
+                act, tgt_n = "MERGE", item.target_name
+            elif item.change_type == "DEPRECATED":
+                act, tgt_n = "REJECT", None
+            else:
+                cnt_map = merged_tbox.classes if item.concept_kind == "CLASS" else merged_tbox.relations
+                c_obj = cnt_map.get(item.name)
+                act = (
+                    "APPROVE"
+                    if (c_obj is not None and c_obj.status == OntologyStatus.APPROVED)
+                    else "CANDIDATE"
+                )
+                tgt_n = None
+            merged_tbox.audit_trail.append(
+                OntologyAuditEntry(
+                    entry_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    tenant_id=safe_tenant,
+                    action=act,
+                    concept_kind=item.concept_kind,
+                    concept_name=item.name,
+                    target_name=tgt_n,
+                    actor=actor,
+                    reason=audit_reason,
+                    tbox_version=merged_tbox.version,
+                )
+            )
+
+        self._tboxes[safe_tenant] = merged_tbox
+        await self.vector_store.save_tbox(merged_tbox)
+        await self.graph_store.persist_ontology_tbox(merged_tbox)
+
+        prop.status = OntologyProposalStatus.MERGED
+        prop.merged_by = actor
+        prop.merged_tbox_version = merged_tbox.version
+        prop.updated_at = utc_now_iso()
+        await self.vector_store.save_ontology_proposal(prop)
+
+        staged_docs_ingested = 0
+        staged_chunks_created = 0
+        if request.ingest_staged_documents and prop.staged_documents:
+            created = await self.ingest_raw_documents(prop.staged_documents)
+            staged_docs_ingested = len(prop.staged_documents)
+            staged_chunks_created = len(created)
+            if request.auto_build_graph and created:
+                await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+
+        return {
+            "proposal_id": proposal_id,
+            "tenant_id": safe_tenant,
+            "status": prop.status.value,
+            "new_tbox_version": merged_tbox.version,
+            "changes_applied": diff.total_changes,
+            "relinked_graph_items": relinked_graph_items,
+            "staged_documents_ingested": staged_docs_ingested,
+            "staged_chunks_created": staged_chunks_created,
+            "blast_radius_checks": blast_reports,
+        }
+
+    async def ingest_data_contract(
+        self, request: DataContractIngestionRequest
+    ) -> DataContractIngestionReport:
+        """
+        Ingests an Open Data Contract Standard (ODCS v3 / Data Contract Specification) or
+        Open Semantic Interchange (OSI v1.0) YAML/JSON contract.
+        When `stage_as_proposal=True` (default), stages all induced TBox classes/predicates
+        and physical catalog/contract documents on a draft `OntologyProposalRecord` branch.
+        """
+        safe_tenant, _ = self._enforce_service_principal(
+            request.tenant_id, required_role="writer" if request.stage_as_proposal else "admin"
+        )
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_writer"
+
+        raw = load_contract_dict(request.payload, request.yaml_text)
+        fmt = detect_contract_format(raw, request.contract_format)
+
+        if fmt == "odcs":
+            (
+                contract_id,
+                title,
+                owner_team,
+                tables,
+                semantic_classes,
+                contract_docs,
+                terms_count,
+                sla_count,
+            ) = parse_odcs_contract(
+                raw=raw,
+                tenant_id=safe_tenant,
+                kb_id=request.kb_id,
+                default_acl_groups=request.default_acl_groups,
+            )
+            metrics_count = 0
+        else:
+            (
+                contract_id,
+                title,
+                tables,
+                semantic_classes,
+                contract_docs,
+                terms_count,
+                metrics_count,
+            ) = parse_osi_semantic_model(
+                raw=raw,
+                tenant_id=safe_tenant,
+                kb_id=request.kb_id,
+                default_acl_groups=request.default_acl_groups,
+            )
+            owner_team = ""
+            sla_count = 0
+
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
+        draft_tbox, schema_docs, induced_cls_cnt, induced_rel_cnt = build_contract_draft_tbox(
+            base_tbox=base_tbox,
+            tenant_id=safe_tenant,
+            kb_id=request.kb_id,
+            platform_label=fmt,
+            tables=tables,
+            semantic_classes=semantic_classes,
+            catalog_classes=cat_classes,
+            catalog_relations=cat_relations,
+            default_acl_groups=request.default_acl_groups,
+        )
+
+        catalog_docs, _ = (
+            DataPlatformCatalogIngestor.compile_catalog_to_raw_documents(
+                CatalogIngestionRequest(
+                    tenant_id=safe_tenant,
+                    kb_id=request.kb_id,
+                    platform=fmt,
+                    tables=tables,
+                    default_acl_groups=request.default_acl_groups,
+                    auto_build_graph=False,
+                )
+            )
+            if tables
+            else ([], {})
+        )
+        all_docs = [*catalog_docs, *contract_docs, *schema_docs]
+        cols_total = sum(len(t.columns) for t in tables)
+        fks_total = sum(len(t.foreign_keys) for t in tables)
+
+        if request.stage_as_proposal:
+            prop_title = (
+                request.proposal_title.strip()
+                or f"{fmt.upper()} Contract Proposal: {title} ({contract_id})"
+            )
+            proposal = OntologyProposalRecord(
+                tenant_id=safe_tenant,
+                title=prop_title,
+                description=f"Staged from {fmt.upper()} contract '{contract_id}' ({len(tables)} tables).",
+                source="odcs_contract" if fmt == "odcs" else "osi_yaml",
+                status=OntologyProposalStatus.OPEN,
+                base_tbox_version=base_tbox.version,
+                base_tbox=snapshot_base_tbox(base_tbox),
+                draft_tbox=draft_tbox,
+                staged_documents=all_docs,
+                created_by=actor,
+            )
+            await self.vector_store.save_ontology_proposal(proposal)
+            return DataContractIngestionReport(
+                tenant_id=safe_tenant,
+                kb_id=request.kb_id,
+                detected_format=fmt,
+                contract_id=contract_id,
+                contract_title=title,
+                owner_team=owner_team,
+                staged_as_proposal=True,
+                proposal_id=proposal.proposal_id,
+                tables_parsed=len(tables),
+                columns_parsed=cols_total,
+                foreign_keys_parsed=fks_total,
+                business_terms_parsed=terms_count,
+                metrics_parsed=metrics_count,
+                sla_rules_parsed=sla_count,
+                domain_classes_induced=induced_cls_cnt,
+                domain_relations_induced=induced_rel_cnt,
+                documents_ingested=0,
+                chunks_created=0,
+            )
+
+        # Direct ingestion path (`stage_as_proposal=False`)
+        parts = draft_tbox.version.split(".")
+        if len(parts) == 3 and parts[1].isdigit():
+            draft_tbox.version = f"{parts[0]}.{int(parts[1]) + 1}.0"
+        self._tboxes[safe_tenant] = draft_tbox
+        await self.vector_store.save_tbox(draft_tbox)
+        await self.graph_store.persist_ontology_tbox(draft_tbox)
+
+        created_chunks = await self.ingest_raw_documents(all_docs) if all_docs else []
+        if request.auto_build_graph and created_chunks:
+            await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+
+        return DataContractIngestionReport(
+            tenant_id=safe_tenant,
+            kb_id=request.kb_id,
+            detected_format=fmt,
+            contract_id=contract_id,
+            contract_title=title,
+            owner_team=owner_team,
+            staged_as_proposal=False,
+            proposal_id=None,
+            tables_parsed=len(tables),
+            columns_parsed=cols_total,
+            foreign_keys_parsed=fks_total,
+            business_terms_parsed=terms_count,
+            metrics_parsed=metrics_count,
+            sla_rules_parsed=sla_count,
+            domain_classes_induced=induced_cls_cnt,
+            domain_relations_induced=induced_rel_cnt,
+            documents_ingested=len(all_docs),
+            chunks_created=len(created_chunks),
+        )
+
+    async def export_ontology_osi_yaml(
+        self,
+        tenant_id: str = "enterprise_default",
+        caller_acl_groups: list[str] | None = None,
+    ) -> str:
+        """
+        Exports the tenant's live ontology, mapped warehouse tables, columns, metrics,
+        and semantic FK relationships in Open Semantic Interchange (`osi_semantic_interchange` v1.0)
+        YAML format, filtered by `caller_acl_groups`.
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            tenant_id, caller_acl_groups, required_role="reader"
+        )
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        entities = await self.graph_store.get_all_entities(safe_tenant)
+        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        return export_osi_semantic_model_yaml(
+            tenant_id=safe_tenant,
+            tbox=tbox,
+            entities=entities,
+            active_edges=active_edges,
+            caller_acl_groups=safe_acls,
+        )
 
     async def query_graph_rag(self, request: GraphRAGQueryRequest) -> GraphRAGQueryResponse:
         with _otel_span("kg_fabric.query_graph_rag"):

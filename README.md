@@ -29,7 +29,7 @@ Designed to **reuse proven industry libraries** when installed while providing d
 | **HippoRAG 2 Bipartite Passage–Entity PPR + Hub-Fanout Gate** | `graph_analytics.py`, `rag_engine.py`, `POST /v1/search/ppr`, MCP `search_ppr_subgraph` | `networkx.pagerank` (`max_iter=150` + sparse fallback), bipartite entity–passage random walk with dense-sparse reset & `fetch_chunks_by_ids` provenance recovery, plus `O(1)` Neo4j degree-header Hub-Fanout Gate (`COUNT { (b)-[:KG_RELATION]-() } <= 30`) |
 | **Microsoft GraphRAG Leiden Global + `HYBRID_DRIFT` Search** | `graph_analytics.py`, `adaptive_router.py`, `POST /v1/search/global`, MCP `query_global_communities` | Build-time persisted `leidenalg` + `python-igraph` / `networkx` Louvain communities with ABAC entity stripping; `HYBRID_DRIFT` primes macro themes and drills down into local entities & passages |
 | **Adaptive 5-Route Router + Multi-Seed MMR & Cross-Encoder Reranker** | `adaptive_router.py`, `rag_engine.py`, `llama_index_bridge.py` | `sentence-transformers` (`CrossEncoder` + batched `encode`), Maximal Marginal Relevance ($\lambda=0.78$) + multi-entity seed coverage anti-starvation, and Contextual Retrieval `[Domain \| KB \| Section]` chunk headers |
-| **Multi-Tenant Auth, Fail-Closed RLS & ABAC Trimming** | `auth.py`, `adapters/pgvector_store.py`, `adapters/graph_stores.py` | Pure-ASGI JWT (`>=32B` HS256 or OIDC/JWKS RS256/ES256 requiring `iss`+`aud`), API Key, BYOA hooks, bounded rate limiter (`429`), PostgreSQL 16 `NOBYPASSRLS` RLS (8 tables), cross-tenant KB/chunk overwrite guards, Neo4j `READ_ACCESS` sessions, end-to-end `caller_acl_groups` |
+| **Multi-Tenant Auth, Fail-Closed RLS & ABAC Trimming** | `auth.py`, `adapters/pgvector_store.py`, `adapters/graph_stores.py` | Pure-ASGI JWT (`>=32B` HS256 or OIDC/JWKS RS256/ES256 requiring `iss`+`aud`), API Key, BYOA hooks, bounded rate limiter (`429`), PostgreSQL 16 `NOBYPASSRLS` RLS (9 tables), cross-tenant KB/chunk overwrite guards, Neo4j `READ_ACCESS` sessions, end-to-end `caller_acl_groups` |
 | **4-Dimension Ontology & KG Quality Scorecard** | `quality_auditor.py`, `GET /v1/quality/report`, MCP `audit_kg_quality` | W3C `pyshacl`, schema utilization, domain/range compliance, sampled faithfulness (deterministic or writer/admin-gated LLM-as-a-Judge), ER duplicate/over-merge detection, orphan/GCC/modularity metrics + Vector-vs-GraphRAG lift in `POST /v1/eval/run` |
 | **Multimodal, Tabular & Multi-DB Legacy Vector Federation** | `multimodal_ingestor.py`, `adapters/pgvector_store.py`, `vector_clustering.py` | **IBM Docling** (`DocumentConverter`), Markdown/CSV table-to-triples parser, batched neural encoding (`embed_batch`), `O(N)` token-blocked ER, concurrent native-vector RRF fan-out across allowlisted legacy tables & `KG_FABRIC_PG_DSN_ALIASES` |
 | **Persistent Multi-Pod TBox, Atomic Async Jobs/DLQ & Sync Worker** | `adapters/pgvector_store.py`, `service.py` | PostgreSQL `enterprise_tbox_registry`, `kg_sync_jobs` (partial unique active-tenant index + distributed `heartbeat_at` leases + `0ms` cancel), `kg_dlq_chunks`, multi-replica `pg_try_advisory_lock` sync worker, `DELETE` & GDPR purge APIs |
@@ -39,6 +39,7 @@ Designed to **reuse proven industry libraries** when installed while providing d
 | **Reference-Only Storage of Existing KBs** | `adapters/pgvector_store.py` | Registered pgvector tables are not copied: the fabric keeps pointer rows and reads text and vectors from the source table by primary key. Rows deleted at the source are retracted (refused above `KG_FABRIC_MAX_SOURCE_DELETE_FRACTION`) |
 | **Topic Clusters & One-Call Discovery** | `chunk_clusters.py`, `POST /v1/search/clusters`, `POST /v1/discover`, MCP `discover_knowledge` / `search_topic_clusters` | Spherical k-means over source vectors, no LLM needed; clusters never mix ACLs and follow ACL syncs. Also routes each query to the best-matching KBs (`KG_FABRIC_FANOUT_MAX_KBS`) and ranks hits from different embedding models in one space |
 | **Expert-Seeded Ontology & Measured Extraction** | `POST /v1/ontology/seed`, `llm_extractor.py`, `examples/score_llm_extraction_on_labelled_data.py` | Seed classes and relations with descriptions; the prompt explains them to the model. CoNLL04 relaxed F1: `claude-haiku-5-5` 0.60–0.63, `qwen2.5:7b`/`14b` 0.44–0.46. Search on 1M MS MARCO passages in 200 KBs: MRR@10 0.32 (see `CHANGELOG.md`) |
+| **Ontology Change Proposals, Blast Radius & Data Contracts** | `ontology_governance.py`, `/v1/ontology/proposals`, `/v1/ontology/blast-radius`, `/v1/contracts/ingest`, MCP `propose_ontology_changes` / `check_ontology_blast_radius` / `ingest_data_contract` | Ontology edits go through a reviewed proposal (diff, comments, admin merge). Before a class or relation is retired, the blast radius lists the tables, columns, contracts and owner teams that use it, under the caller's ACLs; in-use concepts must be relinked, and relinking moves the graph entities and the Postgres entity index together. ODCS v3 and OSI semantic models import as proposals; OSI export round-trips |
 | **Co-Hosted FastAPI + MCP Server (`2025-11-25`)** | `mcp_server.py`, `POST /mcp`, `/mcp/http`, `/v1/mcp/call` | `mcp` v2 (`MCPServer`) & v1 (`FastMCP`) — **19 MCP Tools (100% HTTP + `stdio` parity), 4 Resources, 2 Prompts**, `GET /metrics` (Prometheus), `GET /ui` writable Governance Console |
 
 ---
@@ -74,7 +75,7 @@ On `10,104` real vector chunks (`31` live Wikipedia articles across `8` heteroge
 
 ## 2. Architecture Overview
 
-> **Interactive Design & Architecture Explorer**: Open [`docs/design_and_architecture.html`](./docs/design_and_architecture.html) in any browser for a self-contained visual walkthrough of the 6-stage pipeline, SVG data-flow topology, Adaptive 4-Path Query Router simulator, Multi-Tenant Security & Concurrency matrix, and full Postgres/Neo4j schema & 19-tool MCP catalog.
+> **Interactive Design & Architecture Explorer**: Open [`docs/design_and_architecture.html`](./docs/design_and_architecture.html) in any browser for a self-contained visual walkthrough of the 6-stage pipeline, SVG data-flow topology, Adaptive 4-Path Query Router simulator, Multi-Tenant Security & Concurrency matrix, and full Postgres/Neo4j schema & 22-tool MCP catalog.
 
 ```text
 +---------------------------------------------------------------------------------------+
@@ -186,7 +187,7 @@ docker compose up -d --wait
 python examples/live_docker_large_scale_all_surfaces_e2e.py
 python examples/live_docker_10k_volume_and_retrieval_ablation.py
 
-# Run full offline pytest suite (45 tests, no Docker required) & ruff lint:
+# Run full offline pytest suite (48 tests, no Docker required) & ruff lint:
 pip install -e ".[dev,mcp,auth]"
 ruff check src tests
 pytest tests/ -v
