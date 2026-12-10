@@ -123,6 +123,10 @@ class OntologyProposalRecord(BaseModel):
         description="Optional catalog/contract documents staged to ingest when this proposal is merged.",
     )
     comments: list[OntologyProposalComment] = Field(default_factory=list)
+    acl_groups: list[str] = Field(
+        default_factory=lambda: ["public"],
+        description="Who may see the proposal at all; a proposal staged from a restricted contract inherits its groups.",
+    )
     created_by: str = "system"
     merged_by: str | None = None
     merged_tbox_version: str | None = None

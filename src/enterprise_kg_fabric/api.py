@@ -1278,7 +1278,9 @@ def create_kg_fabric_app(
         p = _unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
         try:
-            return await svc.get_ontology_proposal_diff(tenant_id=tenant, proposal_id=proposal_id)
+            return await svc.get_ontology_proposal_diff(
+                tenant_id=tenant, proposal_id=proposal_id, caller_acl_groups=enforcer.enforce_acl_groups(p, None)
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

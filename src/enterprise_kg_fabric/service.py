@@ -2505,9 +2505,15 @@ class EnterpriseKGOntologyService:
         return proposal
 
     @staticmethod
+    def _proposal_hidden(proposal: OntologyProposalRecord, safe_acls: list[str] | None) -> bool:
+        """Its title, description and draft ontology describe a contract the caller may not see."""
+        return safe_acls is not None and not _is_acl_allowed(proposal.acl_groups, safe_acls)
+
+    @staticmethod
     def _filter_proposal_staged_docs(
         proposal: OntologyProposalRecord, safe_acls: list[str] | None
     ) -> OntologyProposalRecord:
+        # callers check _proposal_hidden first; this trims what is left
         if safe_acls is None or not proposal.staged_documents:
             return proposal
         visible_docs = [
@@ -2527,7 +2533,7 @@ class EnterpriseKGOntologyService:
             tenant_id, caller_acl_groups, required_role="reader"
         )
         raw_list = await self.vector_store.list_ontology_proposals(safe_tenant, status=status)
-        return [self._filter_proposal_staged_docs(p, safe_acls) for p in raw_list]
+        return [self._filter_proposal_staged_docs(p, safe_acls) for p in raw_list if not self._proposal_hidden(p, safe_acls)]
 
     async def get_ontology_proposal(
         self,
@@ -2539,16 +2545,16 @@ class EnterpriseKGOntologyService:
             tenant_id, caller_acl_groups, required_role="reader"
         )
         prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
-        if prop is None:
+        if prop is None or self._proposal_hidden(prop, safe_acls):
             return None
         return self._filter_proposal_staged_docs(prop, safe_acls)
 
     async def get_ontology_proposal_diff(
-        self, tenant_id: str, proposal_id: str
+        self, tenant_id: str, proposal_id: str, caller_acl_groups: list[str] | None = None
     ) -> OntologyTBoxDiff:
-        safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
+        safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, caller_acl_groups, required_role="reader")
         prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
-        if prop is None:
+        if prop is None or self._proposal_hidden(prop, safe_acls):
             raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
         base_tbox = await self.load_or_get_tbox(safe_tenant)
         return compute_tbox_diff(base_tbox, prop)
@@ -2582,7 +2588,7 @@ class EnterpriseKGOntologyService:
             request.tenant_id, required_role="writer"
         )
         prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
-        if prop is None:
+        if prop is None or self._proposal_hidden(prop, safe_acls):
             raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
         if prop.status != OntologyProposalStatus.OPEN:
             raise ValueError(f"Proposal '{proposal_id}' is '{prop.status.value}' and can no longer be revised.")
@@ -2624,7 +2630,7 @@ class EnterpriseKGOntologyService:
     ) -> OntologyProposalRecord:
         safe_tenant, safe_acls = self._enforce_service_principal(tenant_id, required_role="writer")
         prop = await self.vector_store.get_ontology_proposal(safe_tenant, proposal_id)
-        if prop is None:
+        if prop is None or self._proposal_hidden(prop, safe_acls):
             raise KeyError(f"Ontology proposal '{proposal_id}' not found for tenant '{safe_tenant}'.")
         if prop.status != OntologyProposalStatus.OPEN:
             raise ValueError(f"Proposal '{proposal_id}' is already '{prop.status.value}'.")
@@ -2730,17 +2736,14 @@ class EnterpriseKGOntologyService:
                 entities=entities,
                 active_edges=active_edges,
             )
-            blast_reports.append(
-                br.model_dump()
-                if safe_acls is None
-                else compute_blast_radius_from_graph(
-                    br_req.model_copy(update={"caller_acl_groups": safe_acls}),
-                    tbox=base_tbox, entities=entities, active_edges=active_edges,
-                ).model_dump()
+            shown = br if safe_acls is None else compute_blast_radius_from_graph(
+                br_req.model_copy(update={"caller_acl_groups": safe_acls}),
+                tbox=base_tbox, entities=entities, active_edges=active_edges,
             )
+            blast_reports.append(shown.model_dump())
             if not br.safe_to_remove_without_relink and not tgt and not request.force:
                 raise ValueError(
-                    f"{br.warning} Provide `relink_classes={{'{dep_cls}': '<TargetClass>'}}` or `force=True`."
+                    f"Destructive deprecate blocked: '{dep_cls}' is in use. {shown.warning} Provide `relink_classes={{'{dep_cls}': '<TargetClass>'}}` or `force=True`."
                 )
 
         for dep_rel in diff.deprecated_relations:
@@ -2759,17 +2762,14 @@ class EnterpriseKGOntologyService:
                 entities=entities,
                 active_edges=active_edges,
             )
-            blast_reports.append(
-                br.model_dump()
-                if safe_acls is None
-                else compute_blast_radius_from_graph(
-                    br_req.model_copy(update={"caller_acl_groups": safe_acls}),
-                    tbox=base_tbox, entities=entities, active_edges=active_edges,
-                ).model_dump()
+            shown = br if safe_acls is None else compute_blast_radius_from_graph(
+                br_req.model_copy(update={"caller_acl_groups": safe_acls}),
+                tbox=base_tbox, entities=entities, active_edges=active_edges,
             )
+            blast_reports.append(shown.model_dump())
             if not br.safe_to_remove_without_relink and not tgt_r and not request.force:
                 raise ValueError(
-                    f"{br.warning} Provide `relink_relations={{'{dep_rel}': '<TargetPredicate>'}}` or `force=True`."
+                    f"Destructive deprecate blocked: '{dep_rel}' is in use. {shown.warning} Provide `relink_relations={{'{dep_rel}': '<TargetPredicate>'}}` or `force=True`."
                 )
 
         # Apply relinks & deprecations to Neo4j/Neptune + Postgres entity embeddings + merged_tbox
@@ -2999,6 +2999,7 @@ class EnterpriseKGOntologyService:
                 base_tbox=snapshot_base_tbox(base_tbox),
                 draft_tbox=draft_tbox,
                 staged_documents=all_docs,
+                acl_groups=list(request.default_acl_groups or ["public"]),
                 created_by=actor,
             )
             await self.vector_store.save_ontology_proposal(proposal)

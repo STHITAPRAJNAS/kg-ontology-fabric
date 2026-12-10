@@ -4708,8 +4708,10 @@ models:
         public_reader,
         lambda: svc.get_ontology_proposal("t_ent", sec_rep.proposal_id),  # type: ignore[arg-type]
     )
-    assert pub_view_prop is not None
-    assert pub_view_prop.staged_documents == [], "restricted staged contract docs leaked to public reader"
+    assert pub_view_prop is None, "proposal staged from a restricted contract is visible to a public reader"
+    pub_list = await as_principal(public_reader, lambda: svc.list_ontology_proposals("t_ent"))
+    assert sec_rep.proposal_id not in {pp.proposal_id for pp in pub_list}
+    assert "Treasury" not in str([pp.model_dump() for pp in pub_list])
 
     # Admin without writer cannot merge a proposal with staged docs, and nothing is mutated
     from fastapi import HTTPException as _HTTPExc
