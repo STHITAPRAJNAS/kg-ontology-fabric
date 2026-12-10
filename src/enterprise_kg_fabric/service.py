@@ -2506,8 +2506,16 @@ class EnterpriseKGOntologyService:
 
     @staticmethod
     def _proposal_hidden(proposal: OntologyProposalRecord, safe_acls: list[str] | None) -> bool:
-        """Its title, description and draft ontology describe a contract the caller may not see."""
-        return safe_acls is not None and not _is_acl_allowed(proposal.acl_groups, safe_acls)
+        """
+        Its title, description and draft ontology describe a contract the caller may not see.
+        Checked against every staged document too, so rows saved before `acl_groups` existed
+        (which load as public) stay hidden when their contract was restricted.
+        """
+        if safe_acls is None:
+            return False
+        return not _is_acl_allowed(proposal.acl_groups, safe_acls) or any(
+            not _is_acl_allowed(d.acl_groups, safe_acls) for d in proposal.staged_documents
+        )
 
     @staticmethod
     def _filter_proposal_staged_docs(
