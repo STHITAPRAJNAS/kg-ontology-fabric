@@ -32,6 +32,17 @@ from .schema_ontology_inducer import (
     SchemaOntologyInductionRequest,
     SchemaOntologyInductionResult,
 )
+from .ontology_governance import (
+    CommentOntologyProposalRequest,
+    CreateOntologyProposalRequest,
+    DataContractIngestionReport,
+    DataContractIngestionRequest,
+    MergeOntologyProposalRequest,
+    OntologyBlastRadiusReport,
+    OntologyBlastRadiusRequest,
+    OntologyProposalRecord,
+    OntologyTBoxDiff,
+)
 from .mcp_server import KGFabricMcpServer
 from .models import (
     AnswerabilityCheckRequest,
@@ -165,6 +176,11 @@ class ACLGrantSyncRequest(BaseModel):
     refresh_communities: bool = False
 
 
+class CloseOntologyProposalRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    reason: str = ""
+
+
 def _unwrap_principal(value: Any) -> AuthPrincipal | None:
     return value if isinstance(value, AuthPrincipal) else None
 
@@ -208,12 +224,33 @@ _GOVERNANCE_UI_HTML = """<!doctype html>
         <input id="revTarget" placeholder="Target (for merge)" style="width:140px;" />
         <input id="revReason" placeholder="Reason" style="width:140px;" />
       </div>
-      <div style="display:flex; gap:6px; margin-bottom:8px;">
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+        <button onclick="checkBlastRadius()" style="background:#d97706;border-color:#d97706;">Blast Radius</button>
         <button onclick="submitReview('approve')">Approve</button>
         <button onclick="submitReview('reject')" style="background:#dc2626;border-color:#dc2626;">Reject</button>
         <button onclick="submitReview('merge')" style="background:#7c3aed;border-color:#7c3aed;">Merge</button>
       </div>
       <pre id="revResult">Ready for review actions</pre>
+    </div>
+    <div class="card">
+      <h3>Ontology Draft Proposals &amp; Visual Diff</h3>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+        <select id="propSelect" onchange="loadProposalDiff()" style="padding:8px;border-radius:6px;background:#0f172a;color:#f8fafc;border:1px solid #475569;min-width:190px;">
+          <option value="">(Click Refresh to load proposals)</option>
+        </select>
+        <button onclick="loadProposals()">Reload</button>
+      </div>
+      <div id="propVisualDiff" style="background:#020617;padding:10px;border-radius:6px;max-height:220px;overflow:auto;font-size:12px;margin-bottom:8px;color:#94a3b8;">Select a proposal to inspect visual diff</div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+        <input id="propTarget" placeholder="Target concept (opt)" style="width:130px;" />
+        <input id="propComment" placeholder="Comment or directive (e.g. description: ...)" style="flex:1;min-width:160px;" />
+        <button onclick="submitProposalComment()">Comment / Revise</button>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+        <input id="propRelink" placeholder='Optional relink JSON e.g. {"OldClass":"NewClass"}' style="flex:1;min-width:180px;" />
+        <button onclick="mergeSelectedProposal()" style="background:#16a34a;border-color:#16a34a;">Merge Proposal</button>
+      </div>
+      <pre id="propResult">Proposal actions ready</pre>
     </div>
     <div class="card"><h3>Compiled TBox Ontology</h3><pre id="tbox">Click Refresh</pre></div>
     <div class="card"><h3>Ontology Audit Trail</h3><pre id="audit">Click Refresh</pre></div>
@@ -231,6 +268,162 @@ _GOVERNANCE_UI_HTML = """<!doctype html>
         const res = await fetch(url, {headers: authHeaders()});
         document.getElementById(elId).textContent = JSON.stringify(await res.json(), null, 2);
       } catch (e) { document.getElementById(elId).textContent = String(e); }
+    }
+    async function checkBlastRadius() {
+      const tid = document.getElementById('tenant').value || 'enterprise_default';
+      const body = {
+        tenant_id: tid,
+        concept_kind: document.getElementById('revKind').value,
+        concept_name: document.getElementById('revConcept').value.trim(),
+        proposed_action: document.getElementById('revTarget').value.trim() ? 'merge' : 'deprecate',
+        target_name: document.getElementById('revTarget').value.trim() || null,
+      };
+      try {
+        const res = await fetch('/v1/ontology/blast-radius', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', ...authHeaders()},
+          body: JSON.stringify(body),
+        });
+        document.getElementById('revResult').textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (e) { document.getElementById('revResult').textContent = String(e); }
+    }
+    function renderDiffItemsDom(container, diff) {
+      container.replaceChildren();
+      if (!diff || !Array.isArray(diff.items) || diff.items.length === 0) {
+        container.textContent = 'No TBox differences against current live ontology.';
+        return;
+      }
+      const colors = {
+        ADDED: ['#064e3b', '#6ee7b7', '+ ADDED'],
+        MODIFIED: ['#78350f', '#fcd34d', '~ MODIFIED'],
+        DEPRECATED: ['#7f1d1d', '#fca5a5', '- DEPRECATED'],
+        MERGED: ['#4c1d95', '#c4b5fd', 'MERGED'],
+      };
+      for (const it of diff.items) {
+        const row = document.createElement('div');
+        row.style.cssText = 'border:1px solid #334155;border-radius:6px;padding:8px;margin-bottom:6px;background:#0f172a;';
+        const [bg, fg, lbl] = colors[it.change_type] || ['#1e293b', '#e2e8f0', it.change_type];
+        const badge = document.createElement('span');
+        badge.style.cssText = `background:${bg};color:${fg};padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;`;
+        badge.textContent = lbl;
+        row.appendChild(badge);
+        const kindSpan = document.createElement('span');
+        kindSpan.style.cssText = 'color:#94a3b8;font-size:11px;margin-left:6px;';
+        kindSpan.textContent = `[${it.concept_kind}] `;
+        row.appendChild(kindSpan);
+        if (it.change_type === 'DEPRECATED' || it.change_type === 'MERGED') {
+          const delName = document.createElement('del');
+          delName.style.color = '#fca5a5';
+          delName.textContent = it.name;
+          row.appendChild(delName);
+          if (it.target_name) {
+            const arr = document.createElement('strong');
+            arr.style.color = '#f8fafc';
+            arr.textContent = ' -> ' + it.target_name;
+            row.appendChild(arr);
+          }
+        } else {
+          const nm = document.createElement('strong');
+          nm.style.color = '#f8fafc';
+          nm.textContent = it.name;
+          row.appendChild(nm);
+        }
+        if (it.old_description && it.old_description !== it.new_description) {
+          const dOld = document.createElement('div');
+          const delEl = document.createElement('del');
+          delEl.style.color = '#fca5a5';
+          delEl.textContent = it.old_description;
+          dOld.appendChild(delEl);
+          row.appendChild(dOld);
+        }
+        if (it.new_description && it.old_description !== it.new_description) {
+          const dNew = document.createElement('div');
+          const insEl = document.createElement('ins');
+          insEl.style.cssText = 'color:#86efac;text-decoration:none;';
+          insEl.textContent = '+ ' + it.new_description;
+          dNew.appendChild(insEl);
+          row.appendChild(dNew);
+        }
+        container.appendChild(row);
+      }
+    }
+    async function loadProposals() {
+      const tid = encodeURIComponent(document.getElementById('tenant').value || 'enterprise_default');
+      const sel = document.getElementById('propSelect');
+      try {
+        const res = await fetch('/v1/ontology/proposals?tenant_id=' + tid, {headers: authHeaders()});
+        const list = await res.json();
+        const prev = sel.value;
+        sel.replaceChildren();
+        if (!Array.isArray(list) || list.length === 0) {
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = '(No proposals for tenant)';
+          sel.appendChild(opt);
+          document.getElementById('propVisualDiff').textContent = 'No proposals found.';
+          return;
+        }
+        for (const p of list) {
+          const opt = document.createElement('option');
+          opt.value = p.proposal_id;
+          opt.textContent = `[${p.status}] ${p.title} (${p.proposal_id})`;
+          sel.appendChild(opt);
+        }
+        if (prev && list.some(p => p.proposal_id === prev)) sel.value = prev;
+        await loadProposalDiff();
+      } catch (e) { document.getElementById('propResult').textContent = String(e); }
+    }
+    async function loadProposalDiff() {
+      const pid = document.getElementById('propSelect').value;
+      const tid = encodeURIComponent(document.getElementById('tenant').value || 'enterprise_default');
+      const box = document.getElementById('propVisualDiff');
+      if (!pid) { box.textContent = 'Select a proposal to inspect visual diff'; return; }
+      try {
+        const res = await fetch(`/v1/ontology/proposals/${encodeURIComponent(pid)}/diff?tenant_id=${tid}`, {headers: authHeaders()});
+        const diff = await res.json();
+        renderDiffItemsDom(box, diff);
+      } catch (e) { box.textContent = String(e); }
+    }
+    async function submitProposalComment() {
+      const pid = document.getElementById('propSelect').value;
+      if (!pid) return;
+      const tid = document.getElementById('tenant').value || 'enterprise_default';
+      const body = {
+        tenant_id: tid,
+        comment: document.getElementById('propComment').value.trim(),
+        target_concept: document.getElementById('propTarget').value.trim() || null,
+        auto_apply_comment: true,
+      };
+      try {
+        const res = await fetch(`/v1/ontology/proposals/${encodeURIComponent(pid)}/comments`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', ...authHeaders()},
+          body: JSON.stringify(body),
+        });
+        const out = await res.json();
+        document.getElementById('propResult').textContent = JSON.stringify(out.comment || out, null, 2);
+        if (out.diff) renderDiffItemsDom(document.getElementById('propVisualDiff'), out.diff);
+      } catch (e) { document.getElementById('propResult').textContent = String(e); }
+    }
+    async function mergeSelectedProposal() {
+      const pid = document.getElementById('propSelect').value;
+      if (!pid) return;
+      const tid = document.getElementById('tenant').value || 'enterprise_default';
+      let relinkClasses = {};
+      const rawRelink = document.getElementById('propRelink').value.trim();
+      if (rawRelink) {
+        try { relinkClasses = JSON.parse(rawRelink); }
+        catch (err) { document.getElementById('propResult').textContent = 'Invalid relink JSON: ' + err; return; }
+      }
+      try {
+        const res = await fetch(`/v1/ontology/proposals/${encodeURIComponent(pid)}/merge`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json', ...authHeaders()},
+          body: JSON.stringify({tenant_id: tid, relink_classes: relinkClasses}),
+        });
+        document.getElementById('propResult').textContent = JSON.stringify(await res.json(), null, 2);
+        refreshAll();
+      } catch (e) { document.getElementById('propResult').textContent = String(e); }
     }
     async function submitReview(action) {
       const tid = document.getElementById('tenant').value || 'enterprise_default';
@@ -261,6 +454,7 @@ _GOVERNANCE_UI_HTML = """<!doctype html>
       loadJson('/v1/ontology/audit?tenant_id=' + tid, 'audit');
       loadJson('/v1/jobs?tenant_id=' + tid, 'jobs');
       loadJson('/v1/jobs/dlq?tenant_id=' + tid, 'dlq');
+      loadProposals();
     }
     loadJson('/health', 'health');
   </script>
@@ -676,6 +870,17 @@ def create_kg_fabric_app(
         await svc.load_or_get_tbox(tenant)
         return svc.export_ontology_turtle(tenant)
 
+    @app.get("/v1/ontology/export.osi.yaml", response_class=PlainTextResponse)
+    async def export_osi_yaml(
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> PlainTextResponse:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        yaml_str = await svc.export_ontology_osi_yaml(tenant_id=tenant, caller_acl_groups=acls)
+        return PlainTextResponse(content=yaml_str, media_type="application/x-yaml")
+
     @app.post("/v1/ontology/promote")
     async def promote_ontology(
         req: PromoteOntologyRequest,
@@ -1011,6 +1216,136 @@ def create_kg_fabric_app(
         return await svc.get_ontology_audit_trail(
             tenant_id=tenant, limit=max(1, min(limit, 500))
         )
+
+    @app.post("/v1/ontology/blast-radius", response_model=OntologyBlastRadiusReport)
+    async def check_ontology_blast_radius(
+        req: OntologyBlastRadiusRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OntologyBlastRadiusReport:
+        p = _unwrap_principal(principal)
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
+        return await svc.compute_ontology_blast_radius(req)
+
+    @app.post("/v1/ontology/proposals", response_model=OntologyProposalRecord)
+    async def create_ontology_proposal(
+        req: CreateOntologyProposalRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OntologyProposalRecord:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.create_ontology_proposal(req)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/ontology/proposals", response_model=list[OntologyProposalRecord])
+    async def list_ontology_proposals(
+        tenant_id: str = "enterprise_default",
+        status: str | None = None,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[OntologyProposalRecord]:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        return await svc.list_ontology_proposals(
+            tenant_id=tenant, status=status, caller_acl_groups=acls
+        )
+
+    @app.get("/v1/ontology/proposals/{proposal_id}", response_model=OntologyProposalRecord)
+    async def get_ontology_proposal(
+        proposal_id: str,
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OntologyProposalRecord:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        prop = await svc.get_ontology_proposal(
+            tenant_id=tenant, proposal_id=proposal_id, caller_acl_groups=acls
+        )
+        if prop is None:
+            raise HTTPException(status_code=404, detail=f"Ontology proposal not found: {proposal_id}")
+        return prop
+
+    @app.get("/v1/ontology/proposals/{proposal_id}/diff", response_model=OntologyTBoxDiff)
+    async def get_ontology_proposal_diff(
+        proposal_id: str,
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OntologyTBoxDiff:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        try:
+            return await svc.get_ontology_proposal_diff(
+                tenant_id=tenant, proposal_id=proposal_id, caller_acl_groups=enforcer.enforce_acl_groups(p, None)
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/v1/ontology/proposals/{proposal_id}/comments")
+    async def comment_on_ontology_proposal(
+        proposal_id: str,
+        req: CommentOntologyProposalRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.comment_on_ontology_proposal(proposal_id=proposal_id, request=req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/ontology/proposals/{proposal_id}/merge")
+    async def merge_ontology_proposal(
+        proposal_id: str,
+        req: MergeOntologyProposalRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "admin")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.merge_ontology_proposal(proposal_id=proposal_id, request=req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/ontology/proposals/{proposal_id}/close", response_model=OntologyProposalRecord)
+    async def close_ontology_proposal(
+        proposal_id: str,
+        req: CloseOntologyProposalRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OntologyProposalRecord:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.close_ontology_proposal(
+                tenant_id=tenant, proposal_id=proposal_id, reason=req.reason
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/contracts/ingest", response_model=DataContractIngestionReport)
+    async def ingest_data_contract(
+        req: DataContractIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> DataContractIngestionReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.ingest_data_contract(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/eval/run", response_model=EvalSuiteReport)
     async def run_eval(

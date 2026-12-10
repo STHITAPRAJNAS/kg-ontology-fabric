@@ -9,6 +9,14 @@ from importlib.metadata import version as _pkg_version
 
 from .auth import AuthEnforcer, get_current_principal
 from .catalog_ingestor import CatalogIngestionRequest
+from .ontology_governance import (
+    CommentOntologyProposalRequest,
+    CreateOntologyProposalRequest,
+    DataContractIngestionRequest,
+    OntologyBlastRadiusRequest,
+    OntologyProposalEdits,
+    compute_tbox_diff,
+)
 from .schema_ontology_inducer import SchemaOntologyInductionRequest
 from .models import (
     AnswerabilityCheckRequest,
@@ -36,7 +44,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 19 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 22 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -49,6 +57,8 @@ class KGFabricMcpServer:
         "induce_ontology_from_schema",
         "induce_and_align_ontology",
         "build_or_update_knowledge_graph",
+        "propose_ontology_changes",
+        "ingest_data_contract",
     }
     _ADMIN_TOOLS = {
         "promote_quarantined_ontology",
@@ -415,6 +425,89 @@ class KGFabricMcpServer:
                     "required": ["tables"],
                 },
             },
+            {
+                "name": "check_ontology_blast_radius",
+                "title": "Pre-Merge Ontology Blast-Radius Check",
+                "description": (
+                    "Checks all physical DataTables, DataColumns, DataContracts, OwnerTeams, dependent "
+                    "TBox relations, and active KG entities/edges impacted before deprecating or merging "
+                    "an ontology class or predicate, filtered by the caller's ABAC rights."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "concept_kind": {"type": "string", "enum": ["CLASS", "RELATION"]},
+                        "concept_name": {"type": "string"},
+                        "proposed_action": {
+                            "type": "string",
+                            "enum": ["deprecate", "merge", "modify"],
+                            "default": "deprecate",
+                        },
+                        "target_name": {"type": "string"},
+                    },
+                    "required": ["concept_kind", "concept_name"],
+                },
+            },
+            {
+                "name": "propose_ontology_changes",
+                "title": "Create Or Revise An Isolated Draft Ontology Proposal Branch",
+                "description": (
+                    "Stages ontology additions, edits, merges, or deprecations (or comments/revises an existing "
+                    "`proposal_id`) on an isolated draft TBox branch without mutating the live ontology, and "
+                    "returns the structured + visual diff for steward review before admin merge."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "proposal_id": {
+                            "type": "string",
+                            "description": "If provided, appends a review comment/revision to this existing proposal.",
+                        },
+                        "title": {"type": "string", "default": "Agent Ontology Proposal"},
+                        "description": {"type": "string", "default": ""},
+                        "induce_from_kbs": {"type": "boolean", "default": False},
+                        "comment": {"type": "string"},
+                        "target_concept": {"type": "string"},
+                        "edits": {"type": "object"},
+                    },
+                },
+            },
+            {
+                "name": "ingest_data_contract",
+                "title": "Ingest Open Data Contract (ODCS v3) Or Open Semantic Interchange (OSI) YAML/JSON",
+                "description": (
+                    "Parses an Open Data Contract Standard (ODCS v3 / Data Contract Specification) or Open "
+                    "Semantic Interchange (OSI v1.0) YAML/JSON specification into DataContract governance "
+                    "triples, physical table/column/FK metadata, and domain TBox classes (staged as a draft "
+                    "ontology proposal by default)."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "kb_id": {"type": "string", "default": "kb_data_contracts"},
+                        "contract_format": {
+                            "type": "string",
+                            "enum": ["auto", "odcs", "osi"],
+                            "default": "auto",
+                        },
+                        "yaml_text": {"type": "string"},
+                        "payload": {"type": "object"},
+                        "stage_as_proposal": {"type": "boolean", "default": True},
+                        "proposal_title": {"type": "string", "default": ""},
+                        "default_acl_groups": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "default": ["public"],
+                        },
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -534,6 +627,7 @@ class KGFabricMcpServer:
                 "traverse_entity_subgraph",
                 "search_ppr_subgraph",
                 "query_global_communities",
+                "check_ontology_blast_radius",
             }:
                 raw_acls = args.get("caller_acl_groups")
                 args["caller_acl_groups"] = self._enforcer.enforce_acl_groups(
@@ -648,6 +742,52 @@ class KGFabricMcpServer:
                 SchemaOntologyInductionRequest.model_validate(args)
             )
             return res.model_dump()
+
+        if tool_name == "check_ontology_blast_radius":
+            rep = await self.service.compute_ontology_blast_radius(
+                OntologyBlastRadiusRequest.model_validate(args)
+            )
+            return rep.model_dump()
+
+        if tool_name == "propose_ontology_changes":
+            tenant_id = args.get("tenant_id", "enterprise_default")
+            proposal_id = args.get("proposal_id")
+            raw_edits = args.get("edits")
+            parsed_edits = (
+                OntologyProposalEdits.model_validate(raw_edits)
+                if isinstance(raw_edits, dict)
+                else None
+            )
+            if proposal_id:
+                return await self.service.comment_on_ontology_proposal(
+                    proposal_id=str(proposal_id),
+                    request=CommentOntologyProposalRequest(
+                        tenant_id=tenant_id,
+                        comment=str(args.get("comment") or "Agent revision"),
+                        target_concept=args.get("target_concept"),
+                        auto_apply_comment=True,
+                        edits=parsed_edits,
+                    ),
+                )
+            prop = await self.service.create_ontology_proposal(
+                CreateOntologyProposalRequest(
+                    tenant_id=tenant_id,
+                    title=str(args.get("title") or "Agent Ontology Proposal"),
+                    description=str(args.get("description") or ""),
+                    induce_from_kbs=bool(args.get("induce_from_kbs", False)),
+                    edits=parsed_edits or OntologyProposalEdits(),
+                )
+            )
+            # The writer that created the branch gets its diff back directly (no separate reader gate).
+            live_tbox = await self.service.load_or_get_tbox(prop.tenant_id)
+            diff = compute_tbox_diff(live_tbox, prop)
+            return {"proposal": prop.model_dump(), "diff": diff.model_dump()}
+
+        if tool_name == "ingest_data_contract":
+            rep = await self.service.ingest_data_contract(
+                DataContractIngestionRequest.model_validate(args)
+            )
+            return rep.model_dump()
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
@@ -1132,6 +1272,78 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "infer_implicit_foreign_keys": infer_implicit_foreign_keys,
                 "quarantine_novel_concepts": quarantine_novel_concepts,
                 "auto_build_graph": auto_build_graph,
+            },
+        )
+
+    @fastmcp.tool()
+    async def check_ontology_blast_radius(
+        concept_kind: str,
+        concept_name: str,
+        tenant_id: str = "enterprise_default",
+        proposed_action: str = "deprecate",
+        target_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Checks physical DataTables, DataColumns, DataContracts, OwnerTeams, and KG nodes/edges affected by an ontology change."""
+        return await mcp_engine.call_tool(
+            "check_ontology_blast_radius",
+            {
+                "tenant_id": tenant_id,
+                "concept_kind": concept_kind,
+                "concept_name": concept_name,
+                "proposed_action": proposed_action,
+                "target_name": target_name,
+            },
+        )
+
+    @fastmcp.tool()
+    async def propose_ontology_changes(
+        tenant_id: str = "enterprise_default",
+        proposal_id: str | None = None,
+        title: str = "Agent Ontology Proposal",
+        description: str = "",
+        induce_from_kbs: bool = False,
+        comment: str | None = None,
+        target_concept: str | None = None,
+        edits: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Creates or revises an isolated draft ontology proposal branch and returns its visual TBox diff."""
+        return await mcp_engine.call_tool(
+            "propose_ontology_changes",
+            {
+                "tenant_id": tenant_id,
+                "proposal_id": proposal_id,
+                "title": title,
+                "description": description,
+                "induce_from_kbs": induce_from_kbs,
+                "comment": comment,
+                "target_concept": target_concept,
+                "edits": edits,
+            },
+        )
+
+    @fastmcp.tool()
+    async def ingest_data_contract(
+        tenant_id: str = "enterprise_default",
+        kb_id: str = "kb_data_contracts",
+        contract_format: str = "auto",
+        yaml_text: str | None = None,
+        payload: dict[str, Any] | None = None,
+        stage_as_proposal: bool = True,
+        proposal_title: str = "",
+        default_acl_groups: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Ingests an Open Data Contract Standard (ODCS v3) or Open Semantic Interchange (OSI v1.0) YAML/JSON contract."""
+        return await mcp_engine.call_tool(
+            "ingest_data_contract",
+            {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "contract_format": contract_format,
+                "yaml_text": yaml_text,
+                "payload": payload,
+                "stage_as_proposal": stage_as_proposal,
+                "proposal_title": proposal_title,
+                "default_acl_groups": default_acl_groups or ["public"],
             },
         )
 

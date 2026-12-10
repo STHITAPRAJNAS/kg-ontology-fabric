@@ -1816,9 +1816,9 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
         assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
         assert "aurora-secret-merger" not in str(ent_detail)
 
-        # 6. stdio FastMCP server 17-tool parity with HTTP KGFabricMcpServer
+        # 6. stdio FastMCP server 22-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 19
+        assert len(http_tool_names) == 22
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
@@ -2484,7 +2484,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 19
+        assert len(tools) == 22
         await svc.close()
 
     asyncio.run(_run())
@@ -4309,3 +4309,604 @@ async def test_revoked_access_reaches_clusters_and_deletes_leave_nothing_behind(
     await svc.purge_tenant("t_rev")
     assert await svc.list_warehouse_connectors("t_rev") == []
     assert "kg_warehouse_connectors" in _FORBIDDEN_LEGACY_TABLES
+    assert "kg_ontology_proposals" in _FORBIDDEN_LEGACY_TABLES
+
+
+async def test_ontology_proposals_visual_diff_comments_rbac_and_xss_escaping() -> None:
+    """
+    Verifies isolated draft ontology proposals, visual HTML/Mermaid diffing (with XSS escaping),
+    iterative steward comment revisions, RBAC enforcement (reader vs writer vs admin), and
+    non-mutation of the live TBox prior to merge.
+    """
+    import httpx
+    import yaml
+
+    from enterprise_kg_fabric import (
+        AuthConfig,
+        AuthMode,
+        EnterpriseKGOntologyService,
+        OntologyClassDef,
+        UpperOntologyCategory,
+        create_hs256_jwt,
+        create_kg_fabric_app,
+    )
+    from enterprise_kg_fabric.adapters.pgvector_store import validate_legacy_table_access
+
+    # Legacy table guard must block exfiltrating kg_ontology_proposals
+    with pytest.raises(PermissionError):
+        validate_legacy_table_access(
+            schema_name="public",
+            table_name="kg_ontology_proposals",
+            column_names=["proposal_id", "proposal_json"],
+            allowed_patterns=["public.*"],
+            enforce_allowlist=True,
+        )
+
+    secret = "s" * 40
+    svc = EnterpriseKGOntologyService()
+    await svc.seed_ontology(
+        tenant_id="t_prop",
+        classes=[
+            OntologyClassDef(
+                class_name="CustomerAccount",
+                upper_category=UpperOntologyCategory.ACTOR_OR_ORG,
+                description="Initial customer account definition.",
+                synonyms=["Account"],
+            )
+        ],
+        reason="Initial seed",
+    )
+    live_before = await svc.load_or_get_tbox("t_prop")
+    v_before = live_before.version
+
+    app = create_kg_fabric_app(
+        service=svc,
+        auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=secret),
+    )
+    import time as _time
+
+    exp = int(_time.time()) + 3600
+    reader_jwt = create_hs256_jwt(
+        {"sub": "reader1", "tenant_id": "t_prop", "roles": ["reader"], "acl_groups": ["public"], "exp": exp},
+        secret,
+    )
+    writer_jwt = create_hs256_jwt(
+        {"sub": "steward1", "tenant_id": "t_prop", "roles": ["writer"], "acl_groups": ["public"], "exp": exp},
+        secret,
+    )
+    admin_jwt = create_hs256_jwt(
+        {"sub": "admin1", "tenant_id": "t_prop", "roles": ["admin"], "acl_groups": ["public", "finance"], "exp": exp},
+        secret,
+    )
+    other_tenant_jwt = create_hs256_jwt(
+        {"sub": "intruder", "tenant_id": "t_other", "roles": ["admin"], "acl_groups": ["public"], "exp": exp},
+        secret,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Reader cannot create a proposal
+        r_forbid = await client.post(
+            "/v1/ontology/proposals",
+            headers={"Authorization": f"Bearer {reader_jwt}"},
+            json={"tenant_id": "t_prop", "title": "Unauthorized draft"},
+        )
+        assert r_forbid.status_code == 403
+
+        # Writer creates a draft proposal with a modified description + new class containing XSS payload + relation
+        r_create = await client.post(
+            "/v1/ontology/proposals",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_prop",
+                "title": "Add SubscriptionInvoice & refine CustomerAccount",
+                "edits": {
+                    "upsert_classes": [
+                        {
+                            "class_name": "CustomerAccount",
+                            "upper_category": "p:ActorOrOrg",
+                            "description": "Updated account entity <img src=x onerror=alert(1)>",
+                            "synonyms": ["Account", "ClientAccount"],
+                        },
+                        {
+                            "class_name": "SubscriptionInvoice",
+                            "upper_category": "p:MetricOrFinancial",
+                            "description": "Recurring invoice <script>evil()</script>",
+                            "required_properties": ["invoice_id"],
+                        },
+                    ],
+                    "upsert_relations": [
+                        {
+                            "predicate": "BILLED_TO_ACCOUNT",
+                            "domain_classes": ["SubscriptionInvoice"],
+                            "range_classes": ["CustomerAccount"],
+                            "description": "Links invoice to billed customer account.",
+                            "is_functional": True,
+                        }
+                    ],
+                },
+            },
+        )
+        assert r_create.status_code == 200, r_create.text
+        prop_id = r_create.json()["proposal_id"]
+
+        # Live TBox MUST remain completely untouched while proposal is OPEN
+        live_mid = await svc.load_or_get_tbox("t_prop")
+        assert live_mid.version == v_before
+        assert "SubscriptionInvoice" not in live_mid.classes
+        assert live_mid.classes["CustomerAccount"].description == "Initial customer account definition."
+
+        # Cross-tenant access to proposal diff is blocked
+        r_cross = await client.get(
+            f"/v1/ontology/proposals/{prop_id}/diff?tenant_id=t_prop",
+            headers={"Authorization": f"Bearer {other_tenant_jwt}"},
+        )
+        assert r_cross.status_code == 403
+
+        # Reader inspects visual diff: verifies added/modified items, Mermaid graph, and strict XSS HTML escaping
+        r_diff = await client.get(
+            f"/v1/ontology/proposals/{prop_id}/diff?tenant_id=t_prop",
+            headers={"Authorization": f"Bearer {reader_jwt}"},
+        )
+        assert r_diff.status_code == 200
+        diff_body = r_diff.json()
+        assert diff_body["added_classes"] == ["SubscriptionInvoice"]
+        assert diff_body["modified_classes"] == ["CustomerAccount"]
+        assert diff_body["added_relations"] == ["BILLED_TO_ACCOUNT"]
+        assert "flowchart LR" in diff_body["mermaid_diff"]
+        assert "<script>" not in diff_body["html_diff"]
+        assert "<img src=x" not in diff_body["html_diff"]
+        assert "&lt;script&gt;evil()&lt;/script&gt;" in diff_body["html_diff"]
+        assert "<del" in diff_body["html_diff"] and "<ins" in diff_body["html_diff"]
+
+        # Steward posts iterative feedback comment using directive syntax to refine SubscriptionInvoice
+        r_cmt = await client.post(
+            f"/v1/ontology/proposals/{prop_id}/comments",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_prop",
+                "target_concept": "SubscriptionInvoice",
+                "comment": (
+                    "description: Certified recurring SaaS billing invoice.\n"
+                    "synonyms: SaaSInvoice, BillingStatement\n"
+                    "required: amount_usd"
+                ),
+            },
+        )
+        assert r_cmt.status_code == 200, r_cmt.text
+        cmt_out = r_cmt.json()
+        assert cmt_out["comment"]["revision_mode"] == "directive_parser"
+        assert len(cmt_out["comment"]["applied_changes"]) == 3
+
+        # Writer cannot merge proposal (admin required)
+        r_w_merge = await client.post(
+            f"/v1/ontology/proposals/{prop_id}/merge",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={"tenant_id": "t_prop", "reason": "Try unauthorized merge"},
+        )
+        assert r_w_merge.status_code == 403
+
+        # Admin merges proposal -> live TBox bumps version, includes refined class/relation & audit entries
+        r_merge = await client.post(
+            f"/v1/ontology/proposals/{prop_id}/merge",
+            headers={"Authorization": f"Bearer {admin_jwt}"},
+            json={"tenant_id": "t_prop", "reason": "Approved by billing ontology board"},
+        )
+        assert r_merge.status_code == 200, r_merge.text
+        merge_out = r_merge.json()
+        assert merge_out["status"] == "MERGED"
+        assert merge_out["changes_applied"] == 3
+
+        live_after = await svc.load_or_get_tbox("t_prop")
+        assert live_after.version != v_before
+        assert "SubscriptionInvoice" in live_after.classes
+        assert live_after.classes["SubscriptionInvoice"].description == "Certified recurring SaaS billing invoice."
+        assert "SaaSInvoice" in live_after.classes["SubscriptionInvoice"].synonyms
+        assert "amount_usd" in live_after.classes["SubscriptionInvoice"].required_properties
+        assert live_after.resolve_class("BillingStatement") == "SubscriptionInvoice"
+        assert "BILLED_TO_ACCOUNT" in live_after.relations
+
+        # Merging an already-MERGED proposal fails cleanly with 400
+        r_remerge = await client.post(
+            f"/v1/ontology/proposals/{prop_id}/merge",
+            headers={"Authorization": f"Bearer {admin_jwt}"},
+            json={"tenant_id": "t_prop"},
+        )
+        assert r_remerge.status_code == 400
+
+        # Verify UI page renders proposal diff controls
+        r_ui = await client.get("/ui")
+        assert r_ui.status_code == 200 and "Ontology Draft Proposals" in r_ui.text
+
+        # Purge tenant cleans up all proposals
+        await svc.purge_tenant("t_prop")
+        assert await svc.list_ontology_proposals("t_prop") == []
+        assert yaml is not None
+    await svc.close()
+
+
+async def test_odcs_v3_contract_blast_radius_abac_safe_relink_and_osi_roundtrip() -> None:
+    """
+    End-to-end verification of:
+      1. ODCS v3 Data Contract YAML ingestion staged as an isolated proposal, then merged into KG.
+      2. Pre-merge Blast-Radius Check tracing physical DataTables, DataColumns, DataContracts,
+         and OwnerTeams, with strict ABAC zero-leakage for restricted tables/contracts.
+      3. Blocking destructive deprecation when blast radius > 0, and atomic safe relinking across
+         both Neo4j/Graph entities and PostgreSQL `canonical_entity_embeddings`.
+      4. ABAC-filtered Open Semantic Interchange (`osi_semantic_interchange` v1.0) YAML export
+         and round-trip re-ingestion into a second tenant (plus MCP tool execution).
+    """
+    import yaml
+
+    from enterprise_kg_fabric import (
+        AuthPrincipal,
+        DataContractIngestionRequest,
+        EnterpriseKGOntologyService,
+        KGFabricMcpServer,
+        MergeOntologyProposalRequest,
+        OntologyBlastRadiusRequest,
+        OntologyClassDef,
+        UpperOntologyCategory,
+        reset_current_principal,
+        set_current_principal,
+    )
+
+    async def as_principal(p: AuthPrincipal, fn):  # type: ignore[no-untyped-def]
+        tok = set_current_principal(p)
+        try:
+            return await fn()
+        finally:
+            reset_current_principal(tok)
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    mcp = KGFabricMcpServer(svc)
+
+    # 1. Ingest a public ODCS v3 data contract via MCP `ingest_data_contract` (staged as proposal)
+    odcs_public_yaml = """
+apiVersion: v3.0.2
+kind: DataContract
+id: odcs_payments_core_v3
+name: Core Payments & Customer Contract
+version: 3.1.0
+domain: payments_prod
+team:
+  - role: payments-data-platform
+description:
+  purpose: Certified customer and invoice tables for revenue reporting.
+tags:
+  - PCI-DSS-4.0
+definitions:
+  customer:
+    title: Customer
+    description: Certified paying enterprise customer organization.
+    synonyms: [ClientOrg, Buyer]
+schema:
+  - name: dim_customers
+    physicalName: payments_prod.gold.dim_customers
+    businessName: Customer
+    description: Master enterprise customer dimension
+    properties:
+      - name: customer_id
+        logicalType: string
+        physicalType: VARCHAR(64)
+        primaryKey: true
+        required: true
+        description: Unique customer key
+      - name: legal_name
+        logicalType: string
+        physicalType: VARCHAR(255)
+        required: true
+        businessName: CustomerLegalName
+  - name: fct_invoices
+    physicalName: payments_prod.gold.fct_invoices
+    description: Settled and open customer invoices
+    properties:
+      - name: invoice_id
+        physicalType: VARCHAR(64)
+        primaryKey: true
+        required: true
+      - name: customer_id
+        physicalType: VARCHAR(64)
+        required: true
+        relationships:
+          - to: dim_customers.customer_id
+            type: foreignKey
+      - name: total_amount_usd
+        physicalType: NUMERIC(18,2)
+        required: true
+slaProperties:
+  - property: freshness
+    value: 15
+    unit: minutes
+"""
+    writer_p = AuthPrincipal(
+        subject="steward_pay",
+        tenant_id="t_ent",
+        roles=["writer"],
+        acl_groups=["public", "finance_restricted"],
+    )
+    admin_p = AuthPrincipal(
+        subject="admin_pay",
+        tenant_id="t_ent",
+        roles=["admin", "writer"],
+        acl_groups=["public", "finance_restricted"],
+    )
+    admin_only_p = AuthPrincipal(
+        subject="admin_only",
+        tenant_id="t_ent",
+        roles=["admin"],
+        acl_groups=["public", "finance_restricted"],
+    )
+    public_reader = AuthPrincipal(
+        subject="public_analyst",
+        tenant_id="t_ent",
+        roles=["reader"],
+        acl_groups=["public"],
+    )
+    finance_reader = AuthPrincipal(
+        subject="finance_analyst",
+        tenant_id="t_ent",
+        roles=["reader"],
+        acl_groups=["public", "finance_restricted"],
+    )
+
+    mcp_ingest_res = await as_principal(
+        writer_p,
+        lambda: mcp.call_tool(
+            "ingest_data_contract",
+            {
+                "tenant_id": "t_ent",
+                "kb_id": "kb_odcs_public",
+                "yaml_text": odcs_public_yaml,
+                "stage_as_proposal": True,
+                "default_acl_groups": ["public"],
+            },
+        ),
+    )
+    assert mcp_ingest_res["detected_format"] == "odcs"
+    assert mcp_ingest_res["staged_as_proposal"] is True
+    assert mcp_ingest_res["tables_parsed"] == 2
+    assert mcp_ingest_res["foreign_keys_parsed"] == 1
+    assert mcp_ingest_res["sla_rules_parsed"] == 1
+    prop_id = mcp_ingest_res["proposal_id"]
+    assert prop_id
+
+    # Restricted staged contract: verify public_reader cannot see restricted staged_documents on proposal!
+    odcs_secret_yaml = """
+dataContractSpecification: 1.1.0
+id: odcs_vip_treasury_secret
+info:
+  title: Restricted VIP Treasury Accounts
+  version: 1.0.0
+  owner: treasury-secops
+models:
+  vip_customers:
+    physicalName: treasury_vault.secret.dim_customers
+    description: Confidential VIP sovereign customers
+    fields:
+      customer_id:
+        type: VARCHAR(64)
+        primaryKey: true
+        required: true
+      sovereign_exposure_usd:
+        type: NUMERIC(20,2)
+        required: true
+"""
+    sec_rep = await as_principal(
+        writer_p,
+        lambda: svc.ingest_data_contract(
+            DataContractIngestionRequest(
+                tenant_id="t_ent",
+                kb_id="kb_odcs_secret",
+                yaml_text=odcs_secret_yaml,
+                stage_as_proposal=True,
+                default_acl_groups=["finance_restricted"],
+            )
+        ),
+    )
+    pub_view_prop = await as_principal(
+        public_reader,
+        lambda: svc.get_ontology_proposal("t_ent", sec_rep.proposal_id),  # type: ignore[arg-type]
+    )
+    assert pub_view_prop is None, "proposal staged from a restricted contract is visible to a public reader"
+    pub_list = await as_principal(public_reader, lambda: svc.list_ontology_proposals("t_ent"))
+    assert sec_rep.proposal_id not in {pp.proposal_id for pp in pub_list}
+    assert "Treasury" not in str([pp.model_dump() for pp in pub_list])
+
+    # Admin without writer cannot merge a proposal with staged docs, and nothing is mutated
+    from fastapi import HTTPException as _HTTPExc
+
+    tbox_v_pre = (await svc.load_or_get_tbox("t_ent")).version
+    with pytest.raises(_HTTPExc):
+        await as_principal(
+            admin_only_p,
+            lambda: svc.merge_ontology_proposal(prop_id, MergeOntologyProposalRequest(tenant_id="t_ent")),
+        )
+    assert (await svc.load_or_get_tbox("t_ent")).version == tbox_v_pre
+    still_open = await svc.get_ontology_proposal("t_ent", prop_id)
+    assert still_open is not None and still_open.status.value == "OPEN"
+
+    # Merge both contracts as admin so both public and restricted tables/contracts materialize in KG
+    await as_principal(
+        admin_p,
+        lambda: svc.merge_ontology_proposal(prop_id, MergeOntologyProposalRequest(tenant_id="t_ent")),
+    )
+    await as_principal(
+        admin_p,
+        lambda: svc.merge_ontology_proposal(
+            sec_rep.proposal_id,  # type: ignore[arg-type]
+            MergeOntologyProposalRequest(tenant_id="t_ent"),
+        ),
+    )
+
+    # 2. Check Blast Radius on `Customer` under public_reader vs finance_reader (ABAC Zero-Leakage!)
+    br_public = await as_principal(
+        public_reader,
+        lambda: mcp.call_tool(
+            "check_ontology_blast_radius",
+            {"tenant_id": "t_ent", "concept_kind": "CLASS", "concept_name": "Customer"},
+        ),
+    )
+    assert "payments_prod.gold.dim_customers" in br_public["affected_tables"]
+    assert "treasury_vault.secret.dim_customers" not in br_public["affected_tables"]
+    assert "odcs_payments_core_v3" in br_public["affected_data_contracts"]
+    assert "odcs_vip_treasury_secret" not in br_public["affected_data_contracts"]
+    assert "payments-data-platform" in br_public["affected_owner_teams"]
+    assert "treasury-secops" not in br_public["affected_owner_teams"]
+    assert br_public["safe_to_remove_without_relink"] is False
+
+    br_finance = await as_principal(
+        finance_reader,
+        lambda: svc.compute_ontology_blast_radius(
+            OntologyBlastRadiusRequest(
+                tenant_id="t_ent", concept_kind="CLASS", concept_name="Customer"
+            )
+        ),
+    )
+    assert "payments_prod.gold.dim_customers" in br_finance.affected_tables
+    assert "treasury_vault.secret.dim_customers" in br_finance.affected_tables
+    assert "odcs_vip_treasury_secret" in br_finance.affected_data_contracts
+    assert "treasury-secops" in br_finance.affected_owner_teams
+
+    # 3. Create a proposal that adds `EnterpriseCustomer` and deprecates `Customer` WITHOUT relink -> Merge MUST fail!
+    dep_prop_out = await as_principal(
+        writer_p,
+        lambda: mcp.call_tool(
+            "propose_ontology_changes",
+            {
+                "tenant_id": "t_ent",
+                "title": "Replace Customer with EnterpriseCustomer",
+                "edits": {
+                    "upsert_classes": [
+                        OntologyClassDef(
+                            class_name="EnterpriseCustomer",
+                            upper_category=UpperOntologyCategory.ACTOR_OR_ORG,
+                            description="Unified global enterprise customer.",
+                        ).model_dump()
+                    ],
+                    "deprecate_classes": ["Customer"],
+                },
+            },
+        ),
+    )
+    dep_prop_id = dep_prop_out["proposal"]["proposal_id"]
+
+    with pytest.raises(ValueError, match="Destructive deprecate blocked"):
+        await as_principal(
+            admin_p,
+            lambda: svc.merge_ontology_proposal(
+                dep_prop_id, MergeOntologyProposalRequest(tenant_id="t_ent")
+            ),
+        )
+
+    # Supplying `relink_classes={"Customer": "EnterpriseCustomer"}` succeeds and relinks graph + vector index!
+    relink_merge = await as_principal(
+        admin_p,
+        lambda: svc.merge_ontology_proposal(
+            dep_prop_id,
+            MergeOntologyProposalRequest(
+                tenant_id="t_ent",
+                relink_classes={"Customer": "EnterpriseCustomer"},
+                reason="Standardize on EnterpriseCustomer",
+            ),
+        ),
+    )
+    assert relink_merge["status"] == "MERGED"
+    assert relink_merge["relinked_graph_items"] >= 1
+    tbox_relinked = await svc.load_or_get_tbox("t_ent")
+    assert tbox_relinked.resolve_class("Customer") == "EnterpriseCustomer"
+    assert tbox_relinked.resolve_class("Buyer") == "EnterpriseCustomer"
+    all_ents = await svc.graph_store.get_all_entities("t_ent")
+    assert not any(e.ontology_class == "Customer" for e in all_ents.values())
+    assert any(e.ontology_class == "EnterpriseCustomer" for e in all_ents.values())
+
+    # 4. Export OSI YAML under public_reader vs finance_reader -> verify ABAC filtering + round-trip import
+    osi_public_yaml = await as_principal(
+        public_reader, lambda: svc.export_ontology_osi_yaml("t_ent")
+    )
+    assert "treasury_vault.secret.dim_customers" not in osi_public_yaml
+    parsed_osi_pub = yaml.safe_load(osi_public_yaml)
+    assert parsed_osi_pub["format"] == "osi_semantic_interchange"
+    assert parsed_osi_pub["schema_version"] == "1.0"
+    pub_table_fqns = {t["asset_fqn"] for t in parsed_osi_pub["tables"]}
+    assert "payments_prod.gold.dim_customers" in pub_table_fqns
+    assert "payments_prod.gold.fct_invoices" in pub_table_fqns
+    assert len(parsed_osi_pub["relationships"]) >= 1
+
+    osi_finance_yaml = await as_principal(
+        finance_reader, lambda: svc.export_ontology_osi_yaml("t_ent")
+    )
+    assert "treasury_vault.secret.dim_customers" in osi_finance_yaml
+
+    # Round-trip re-ingest `osi_public_yaml` directly into a clean tenant `t_osi_dest`
+    dest_rep = await svc.ingest_data_contract(
+        DataContractIngestionRequest(
+            tenant_id="t_osi_dest",
+            kb_id="kb_osi_imported",
+            contract_format="osi",
+            yaml_text=osi_public_yaml,
+            stage_as_proposal=False,
+            auto_build_graph=True,
+        )
+    )
+    assert dest_rep.detected_format == "osi"
+    assert dest_rep.staged_as_proposal is False
+    assert dest_rep.tables_parsed == 2
+    assert dest_rep.foreign_keys_parsed >= 1
+    assert dest_rep.chunks_created > 0
+    dest_tbox = await svc.load_or_get_tbox("t_osi_dest")
+    assert "EnterpriseCustomer" in dest_tbox.classes
+
+    await svc.close()
+
+
+
+async def test_ontology_proposal_guards_writer_limits_aliases_chains_and_closed_proposals() -> None:
+    """Direct contract writes need an admin, YAML aliases are refused, relink chains and edits after merge fail."""
+    from fastapi import HTTPException
+
+    from enterprise_kg_fabric import (
+        AuthPrincipal,
+        CommentOntologyProposalRequest,
+        CreateOntologyProposalRequest,
+        DataContractIngestionRequest,
+        EnterpriseKGOntologyService,
+        MergeOntologyProposalRequest,
+        OntologyClassDef,
+        OntologyProposalEdits,
+        UpperOntologyCategory,
+        reset_current_principal,
+        set_current_principal,
+    )
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    writer = AuthPrincipal(subject="w", tenant_id="t_gov", roles=["writer"], acl_groups=["public"])
+    tok = set_current_principal(writer)
+    try:
+        contract = "dataContractSpecification: 1.1.0\nid: c1\ninfo: {title: T, version: 1.0.0}\nmodels: {}\n"
+        with pytest.raises(HTTPException):
+            await svc.ingest_data_contract(DataContractIngestionRequest(
+                tenant_id="t_gov", kb_id="k", yaml_text=contract, stage_as_proposal=False))
+        bomb = "a: &a [x, x]\nb: &b [*a, *a]\nc: [*b, *b]\n"
+        with pytest.raises(ValueError, match="aliases"):
+            await svc.ingest_data_contract(DataContractIngestionRequest(tenant_id="t_gov", kb_id="k", yaml_text=bomb))
+    finally:
+        reset_current_principal(tok)
+
+    def cls(name: str) -> OntologyClassDef:
+        return OntologyClassDef(class_name=name, upper_category=UpperOntologyCategory.ACTOR_OR_ORG, description=name)
+
+    prop = await svc.create_ontology_proposal(CreateOntologyProposalRequest(
+        tenant_id="t_gov", title="three classes", edits=OntologyProposalEdits(upsert_classes=[cls("A"), cls("B"), cls("C")])))
+    await svc.merge_ontology_proposal(prop.proposal_id, MergeOntologyProposalRequest(tenant_id="t_gov"))
+    with pytest.raises(ValueError, match="no longer be revised"):
+        await svc.comment_on_ontology_proposal(
+            prop.proposal_id, CommentOntologyProposalRequest(tenant_id="t_gov", comment="late edit"))
+
+    chain = await svc.create_ontology_proposal(CreateOntologyProposalRequest(
+        tenant_id="t_gov", title="chain", edits=OntologyProposalEdits(deprecate_classes=["A", "B"])))
+    version = (await svc.load_or_get_tbox("t_gov")).version
+    with pytest.raises(ValueError, match="must not themselves be relinked"):
+        await svc.merge_ontology_proposal(chain.proposal_id, MergeOntologyProposalRequest(
+            tenant_id="t_gov", relink_classes={"A": "B", "B": "C"}))
+    assert (await svc.load_or_get_tbox("t_gov")).version == version, "a refused merge changed the ontology"
