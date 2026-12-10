@@ -14,7 +14,7 @@ All notable changes to `enterprise-kg-ontology-fabric` are documented in this fi
   - A class or relation used only by assets the caller cannot see is no longer reported as safe to remove; `/review` rejections decide on the unfiltered graph. `proposed_action="modify"` reports usage without a "blocked" warning.
   - Proposals cannot change the core catalog classes (DataTable, DataColumn, BusinessTerm, ...), and contract terms cannot redefine them. A `rename X to Y` comment no longer overwrites an existing Y.
   - LLM comment revisions apply only to concepts the comment names, run on a copy, and a bad model reply is recorded on the comment instead of failing the request.
-  - Contract parsing: malformed YAML, deep nesting and fields of the wrong type are 400s, not 500s; YAML dates in service levels parse; JSON payloads have the same size cap as YAML; table names with more than catalog.schema.table parts are refused; OSI per-table ACLs can only narrow the request's groups; OSI `CANDIDATE` terms stay candidates on import; OSI join constraint names include the table.
+  - Contract parsing: malformed YAML, deep nesting and fields of the wrong type are 400s, not 500s; YAML dates in service levels parse; JSON payloads have the same size cap as YAML; table names with more than catalog.schema.table parts are refused; OSI per-table ACLs can only narrow the request's groups (a table whose groups share none with the request is refused); OSI `CANDIDATE` terms stay candidates on import; OSI join constraint names include the table.
   - Removed the unused `delete_ontology_proposal` store method.
 
 ### Fixed — Revoked Access Reaches Topic Clusters; Deletes Leave Nothing Behind (2026-12-09)

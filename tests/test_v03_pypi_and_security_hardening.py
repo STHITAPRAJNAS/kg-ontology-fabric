@@ -5025,12 +5025,15 @@ async def test_contract_parser_and_comment_revision_guards() -> None:
             await ingest(bad, contract_format="odcs")
 
     # OSI: per-table ACLs can only narrow the request's groups; CANDIDATE terms stay candidates
-    osi = {"format": "osi_semantic_interchange", "tables": [{"asset_fqn": "c.s.wide", "acl_groups": ["public"], "columns": []},
+    osi = {"format": "osi_semantic_interchange", "tables": [{"asset_fqn": "c.s.wide", "columns": []},
                                                             {"asset_fqn": "c.s.narrow", "acl_groups": ["fin", "evil"], "columns": []}],
            "terms": [{"name": "Draft Thing", "cert_status": "CANDIDATE"}], "relationships": []}
     _, _, tables, classes, *_ = parse_osi_semantic_model(osi, t, "k", ["fin", "hr"])
     assert {tb.table_name: tb.acl_groups for tb in tables} == {"wide": ["fin", "hr"], "narrow": ["fin"]}
     assert all(c.status.value == "QUARANTINED_CANDIDATE" for c in classes.values())
+    osi["tables"][1]["acl_groups"] = ["evil"]
+    with pytest.raises(ValueError, match="share no group"):
+        parse_osi_semantic_model(osi, t, "k", ["fin", "hr"])
 
     # LLM revision: edits to concepts the comment does not name are dropped, bad output is recorded
     prop = await svc.create_ontology_proposal(CreateOntologyProposalRequest(tenant_id=t, title="p", edits=OntologyProposalEdits(

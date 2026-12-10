@@ -1924,13 +1924,17 @@ def parse_osi_semantic_model(
                     sample_values=[str(v) for v in _as_list(c_obj.get("sample_values"))[:5]],
                 )
             )
+        declared = [str(g) for g in _as_list(t_obj.get("acl_groups"))]
+        t_acls = [g for g in declared if g in acls] if declared else acls
+        if not t_acls:
+            raise ValueError(f"Table '{fqn}' ACL groups {declared} share no group with the contract's {acls}.")
         tables.append(
             CatalogTableSpec(
                 catalog_name=cat,
                 schema_name=sch,
                 table_name=tbl_n,
                 comment=str(t_obj.get("description") or ""),
-                acl_groups=[g for g in _as_list(t_obj.get("acl_groups")) if g in acls] or acls,
+                acl_groups=t_acls,
                 columns=cols,
                 foreign_keys=fks_by_fqn.get(fqn, []),
                 business_terms=sorted(set(terms_by_fqn.get(fqn, []))),
