@@ -39,7 +39,7 @@ Designed to **reuse proven industry libraries** when installed while providing d
 | **Reference-Only Storage of Existing KBs** | `adapters/pgvector_store.py` | Registered pgvector tables are not copied: the fabric keeps pointer rows and reads text and vectors from the source table by primary key. Rows deleted at the source are retracted (refused above `KG_FABRIC_MAX_SOURCE_DELETE_FRACTION`) |
 | **Topic Clusters & One-Call Discovery** | `chunk_clusters.py`, `POST /v1/search/clusters`, `POST /v1/discover`, MCP `discover_knowledge` / `search_topic_clusters` | Spherical k-means over source vectors, no LLM needed; clusters never mix ACLs and follow ACL syncs. Also routes each query to the best-matching KBs (`KG_FABRIC_FANOUT_MAX_KBS`) and ranks hits from different embedding models in one space |
 | **Expert-Seeded Ontology & Measured Extraction** | `POST /v1/ontology/seed`, `llm_extractor.py`, `examples/score_llm_extraction_on_labelled_data.py` | Seed classes and relations with descriptions; the prompt explains them to the model. CoNLL04 relaxed F1: `claude-haiku-5-5` 0.60–0.63, `qwen2.5:7b`/`14b` 0.44–0.46. Search on 1M MS MARCO passages in 200 KBs: MRR@10 0.32 (see `CHANGELOG.md`) |
-| **Ontology Change Proposals, Blast Radius & Data Contracts** | `ontology_governance.py`, `/v1/ontology/proposals`, `/v1/ontology/blast-radius`, `/v1/contracts/ingest`, MCP `propose_ontology_changes` / `check_ontology_blast_radius` / `ingest_data_contract` | Ontology edits go through a reviewed proposal (diff, comments, admin merge). Before a class or relation is retired, the blast radius lists the tables, columns, contracts and owner teams that use it, under the caller's ACLs; in-use concepts must be relinked, and relinking moves the graph entities and the Postgres entity index together. ODCS v3 and OSI semantic models import as proposals; OSI export round-trips |
+| **Ontology Change Proposals, Blast Radius & Data Contracts** | `ontology_governance.py`, `/v1/ontology/proposals`, `/v1/ontology/blast-radius`, `/v1/contracts/ingest`, MCP `propose_ontology_changes` / `get_ontology_proposals` / `merge_ontology_proposal` / `close_ontology_proposal` / `check_ontology_blast_radius` / `ingest_data_contract` | Ontology edits go through a reviewed proposal (diff, comments, admin merge). Before a class or relation is retired, the blast radius lists the tables, columns, contracts and owner teams that use it, under the caller's ACLs; in-use concepts must be relinked, and relinking moves the graph entities and the Postgres entity index together. ODCS v3 and OSI semantic models import as proposals; OSI export round-trips |
 | **Co-Hosted FastAPI + MCP Server (`2025-11-25`)** | `mcp_server.py`, `POST /mcp`, `/mcp/http`, `/v1/mcp/call` | `mcp` v2 (`MCPServer`) & v1 (`FastMCP`) — **19 MCP Tools (100% HTTP + `stdio` parity), 4 Resources, 2 Prompts**, `GET /metrics` (Prometheus), `GET /ui` writable Governance Console |
 
 ---
@@ -75,7 +75,7 @@ On `10,104` real vector chunks (`31` live Wikipedia articles across `8` heteroge
 
 ## 2. Architecture Overview
 
-> **Interactive Design & Architecture Explorer**: Open [`docs/design_and_architecture.html`](./docs/design_and_architecture.html) in any browser for a self-contained visual walkthrough of the 6-stage pipeline, SVG data-flow topology, Adaptive 4-Path Query Router simulator, Multi-Tenant Security & Concurrency matrix, and full Postgres/Neo4j schema & 22-tool MCP catalog.
+> **Interactive Design & Architecture Explorer**: Open [`docs/design_and_architecture.html`](./docs/design_and_architecture.html) in any browser for a self-contained visual walkthrough of the 6-stage pipeline, SVG data-flow topology, Adaptive 4-Path Query Router simulator, Multi-Tenant Security & Concurrency matrix, and full Postgres/Neo4j schema & 25-tool MCP catalog.
 
 ```text
 +---------------------------------------------------------------------------------------+
@@ -187,7 +187,7 @@ docker compose up -d --wait
 python examples/live_docker_large_scale_all_surfaces_e2e.py
 python examples/live_docker_10k_volume_and_retrieval_ablation.py
 
-# Run full offline pytest suite (48 tests, no Docker required) & ruff lint:
+# Run full offline pytest suite (50 tests, no Docker required) & ruff lint:
 pip install -e ".[dev,mcp,auth]"
 ruff check src tests
 pytest tests/ -v

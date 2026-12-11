@@ -127,6 +127,10 @@ class OntologyProposalRecord(BaseModel):
         default_factory=lambda: ["public"],
         description="Who may see the proposal at all; a proposal staged from a restricted contract inherits its groups.",
     )
+    staged_ingest_pending: bool = Field(
+        default=False,
+        description="Merged, but its staged documents are not ingested yet; merging it again retries the ingest.",
+    )
     created_by: str = "system"
     merged_by: str | None = None
     merged_tbox_version: str | None = None
@@ -292,6 +296,24 @@ class DataContractIngestionReport(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+CORE_META_CLASSES = frozenset(
+    {"DataCatalog", "DataSchema", "DataTable", "DataColumn", "DataContract", "BusinessTerm", "MetricDefinition"}
+)
+
+
+def _edited_names(edits: OntologyProposalEdits) -> set[str]:
+    return {
+        *(c.class_name for c in edits.upsert_classes),
+        *(r.predicate for r in edits.upsert_relations),
+        *edits.deprecate_classes,
+        *edits.deprecate_relations,
+        *edits.merge_classes,
+        *edits.merge_relations,
+        *edits.merge_classes.values(),
+        *edits.merge_relations.values(),
+    }
+
+
 def apply_edits_to_draft_tbox(
     draft_tbox: EnterpriseCompiledTBox,
     edits: OntologyProposalEdits,
@@ -299,6 +321,13 @@ def apply_edits_to_draft_tbox(
     pending_relation_merges: dict[str, str] | None = None,
 ) -> list[str]:
     """Applies structured edits onto `draft_tbox` in-place and returns human-readable change notes."""
+    core = {
+        *(c.class_name for c in edits.upsert_classes),
+        *edits.deprecate_classes,
+        *edits.merge_classes,
+    } & CORE_META_CLASSES
+    if core:
+        raise ValueError(f"Core catalog classes cannot be changed by a proposal: {sorted(core)}")
     applied: list[str] = []
     c_merges = pending_class_merges if pending_class_merges is not None else {}
     r_merges = pending_relation_merges if pending_relation_merges is not None else {}
@@ -431,14 +460,16 @@ def _apply_comment_directives(
                 )
             )
 
-    m_rename = re.search(
+    m_rename = None if m_merge else re.search(
         r"\brename\s+`?([A-Za-z_][A-Za-z0-9_]*)`?\s+to\s+`?([A-Za-z_][A-Za-z0-9_]*)`?",
         txt,
         re.I,
     )
     if m_rename:
         old_n, new_n = m_rename.group(1), m_rename.group(2)
-        if old_n in draft.classes and old_n != new_n:
+        if new_n in draft.classes or new_n in draft.relations:
+            pass  # renaming onto an existing concept would overwrite it; use "merge X into Y"
+        elif old_n in draft.classes and old_n != new_n:
             cloned = draft.classes[old_n].model_copy(
                 deep=True, update={"class_name": new_n, "status": OntologyStatus.APPROVED}
             )
@@ -592,17 +623,32 @@ def apply_comment_and_revise_proposal(
             cleaned = raw_out.strip()
             if cleaned.startswith("```"):
                 cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S)
-            parsed_edits = OntologyProposalEdits.model_validate(json.loads(cleaned))
-            applied_changes.extend(
-                apply_edits_to_draft_tbox(
-                    proposal.draft_tbox,
-                    parsed_edits,
-                    proposal.pending_class_merges,
-                    proposal.pending_relation_merges,
+            draft = proposal.draft_tbox.model_copy(deep=True)
+            c_merges = dict(proposal.pending_class_merges)
+            r_merges = dict(proposal.pending_relation_merges)
+            try:
+                parsed_edits = OntologyProposalEdits.model_validate(json.loads(cleaned))
+                # The comment is untrusted text: the model may only touch concepts the comment names.
+                # Whole identifiers only: "CustomerAccount" in a comment must not authorise "Account".
+                allowed = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", request.comment)}
+                stray = sorted(
+                    n for n in _edited_names(parsed_edits)
+                    if n.lower() not in allowed and n != request.target_concept
                 )
-            )
-            if applied_changes:
-                mode = "live_llm"
+                if stray:
+                    raise ValueError(f"model proposed edits to concepts the comment does not name: {stray}")
+                changes = apply_edits_to_draft_tbox(draft, parsed_edits, c_merges, r_merges)
+            except (ValueError, KeyError) as exc:  # json and pydantic errors are ValueErrors
+                applied_changes.append(f"LLM revision not applied: {str(exc)[:300]}")
+            else:
+                proposal.draft_tbox = draft
+                proposal.pending_class_merges.clear()
+                proposal.pending_class_merges.update(c_merges)
+                proposal.pending_relation_merges.clear()
+                proposal.pending_relation_merges.update(r_merges)
+                applied_changes.extend(changes)
+                if changes:
+                    mode = "live_llm"
         else:
             applied_changes.extend(
                 _apply_comment_directives(proposal, request.comment, request.target_concept)
@@ -1244,7 +1290,10 @@ def compute_blast_radius_from_graph(
         and len(dependent_relations) == 0
     )
 
-    if safe_without_relink:
+    if request.proposed_action == "modify":
+        rec_action = f"Review {ent_count} entities and {len(affected_tables)} table(s) that use '{cname}' before changing it."
+        warning = ""
+    elif safe_without_relink:
         rec_action = f"Safe to {request.proposed_action} '{cname}': zero dependent entities, tables, or contracts."
         warning = ""
     elif request.target_name:
@@ -1312,6 +1361,8 @@ def load_contract_dict(
     if payload is not None:
         if not isinstance(payload, dict):
             raise ValueError("Contract payload must be a JSON/YAML object.")
+        if len(json.dumps(payload, default=str)) > MAX_CONTRACT_YAML_BYTES:
+            raise ValueError(f"Contract payload exceeds maximum size of {MAX_CONTRACT_YAML_BYTES} bytes.")
         return payload
     if not yaml_text or not yaml_text.strip():
         raise ValueError("Provide either `payload` (dict) or `yaml_text` (YAML/JSON string).")
@@ -1320,7 +1371,10 @@ def load_contract_dict(
         raise ValueError(
             f"Contract YAML exceeds maximum size of {MAX_CONTRACT_YAML_BYTES} bytes."
         )
-    loaded = yaml.load(yaml_text, Loader=_NoAliasSafeLoader)  # noqa: S506 - SafeLoader subclass
+    try:
+        loaded = yaml.load(yaml_text, Loader=_NoAliasSafeLoader)  # noqa: S506 - SafeLoader subclass
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(f"Contract is not valid YAML/JSON: {str(exc)[:200]}") from exc
     if not isinstance(loaded, dict):
         raise ValueError("Parsed YAML/JSON contract root must be a mapping/object.")
     return loaded
@@ -1382,9 +1436,16 @@ def get_data_contract_tbox_definitions() -> tuple[dict[str, OntologyClassDef], d
     return classes, relations
 
 
+def _as_list(value: Any) -> list[Any]:
+    """Contract fields that should be lists; anything else (a string, number or mapping) counts as empty."""
+    return value if isinstance(value, list) else []
+
+
 def _split_table_fqn(raw_name: str, default_catalog: str = "contracts", default_schema: str = "public") -> tuple[str, str, str]:
     parts = [p.strip() for p in raw_name.split(".") if p.strip()]
-    if len(parts) >= 3:
+    if len(parts) > 3:
+        raise ValueError(f"Table name '{raw_name[:200]}' has more than catalog.schema.table parts.")
+    if len(parts) == 3:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2:
         return default_catalog, parts[0], parts[1]
@@ -1455,7 +1516,7 @@ def parse_odcs_contract(
         if not isinstance(def_val, dict):
             continue
         cls_name = _term_class_name(str(def_val.get("title") or def_val.get("businessName") or def_key))
-        syns = [str(s) for s in (def_val.get("synonyms") or []) if str(s).strip()]
+        syns = [str(s) for s in _as_list(def_val.get("synonyms")) if str(s).strip()]
         if def_key != cls_name and def_key not in syns:
             syns.append(str(def_key))
         semantic_classes[cls_name] = OntologyClassDef(
@@ -1473,7 +1534,8 @@ def parse_odcs_contract(
     raw_models: list[tuple[str, dict[str, Any]]] = []
 
     if isinstance(raw.get("models"), dict):
-        for m_name, m_spec in raw["models"].items():
+        for m_key, m_spec in raw["models"].items():
+            m_name = str(m_key)
             if isinstance(m_spec, dict):
                 phys = str(m_spec.get("physicalName") or m_name)
                 cat, sch, tbl = _split_table_fqn(phys, default_catalog=domain_name)
@@ -1624,7 +1686,7 @@ def parse_odcs_contract(
     if isinstance(raw.get("servicelevels"), dict):
         for s_key, s_val in raw["servicelevels"].items():
             if isinstance(s_val, dict):
-                sla_lines.append(f"{s_key}: {s_val.get('description') or json.dumps(s_val)}")
+                sla_lines.append(f"{s_key}: {s_val.get('description') or json.dumps(s_val, default=str)}")
             else:
                 sla_lines.append(f"{s_key}: {s_val}")
 
@@ -1716,10 +1778,10 @@ def parse_osi_semantic_model(
     model_id = str(raw.get("model_id") or raw.get("name") or f"osi_{tenant_id}").strip()
     title = str(raw.get("title") or raw.get("description") or f"OSI Semantic Model ({model_id})").strip()
 
-    raw_tables = list(raw.get("tables") or [])
-    raw_terms = list(raw.get("terms") or [])
-    raw_metrics = list(raw.get("metrics") or [])
-    raw_rels = list(raw.get("relationships") or [])
+    raw_tables = list(_as_list(raw.get("tables")))
+    raw_terms = list(_as_list(raw.get("terms")))
+    raw_metrics = list(_as_list(raw.get("metrics")))
+    raw_rels = list(_as_list(raw.get("relationships")))
 
     # Also support `semantic_models: [{name, datasets/tables, metrics, dimensions, relationships}]`
     if isinstance(raw.get("semantic_models"), list):
@@ -1786,7 +1848,7 @@ def parse_osi_semantic_model(
                 from_column=l_col,
                 to_table=r_fqn,
                 to_column=r_col,
-                constraint_name=f"osi_rel_{l_col}_{r_col}",
+                constraint_name=f"osi_rel_{l_fqn.rsplit('.', 1)[-1]}_{l_col}_{r_col}",
             )
         )
 
@@ -1802,7 +1864,7 @@ def parse_osi_semantic_model(
         t_name = str(term.get("name") or term.get("term_id") or "").strip()
         if not t_name:
             continue
-        syns = [str(s) for s in (term.get("synonyms") or []) if str(s).strip()]
+        syns = [str(s) for s in _as_list(term.get("synonyms")) if str(s).strip()]
         cls_name = _term_class_name(t_name)
         semantic_classes[cls_name] = OntologyClassDef(
             class_name=cls_name,
@@ -1813,11 +1875,11 @@ def parse_osi_semantic_model(
             confidence=0.97,
             status=(
                 OntologyStatus.APPROVED
-                if str(term.get("cert_status", "CERTIFIED")).upper() != "QUARANTINED"
+                if str(term.get("cert_status", "CERTIFIED")).upper() in {"CERTIFIED", "APPROVED"}
                 else OntologyStatus.QUARANTINED_CANDIDATE
             ),
         )
-        for asset in term.get("mapped_assets") or []:
+        for asset in _as_list(term.get("mapped_assets")):
             fqn = short_to_fqn.get(str(asset).lower()) or ".".join(_split_table_fqn(str(asset), "osi", "semantic"))
             terms_by_fqn.setdefault(fqn, []).append(t_name)
 
@@ -1828,7 +1890,7 @@ def parse_osi_semantic_model(
         if not m_name:
             continue
         sql_expr = str(met.get("sql_expr") or "")
-        for asset in met.get("source_assets") or []:
+        for asset in _as_list(met.get("source_assets")):
             fqn = short_to_fqn.get(str(asset).lower()) or ".".join(_split_table_fqn(str(asset), "osi", "semantic"))
             metrics_by_fqn.setdefault(fqn, []).append(m_name)
             extra_triples.append(
@@ -1860,16 +1922,20 @@ def parse_osi_semantic_model(
                     nullable=bool(c_obj.get("is_nullable", not is_pk)),
                     is_primary_key=is_pk,
                     comment=str(c_obj.get("description") or ""),
-                    sample_values=[str(v) for v in (c_obj.get("sample_values") or [])[:5]],
+                    sample_values=[str(v) for v in _as_list(c_obj.get("sample_values"))[:5]],
                 )
             )
+        declared = [str(g) for g in _as_list(t_obj.get("acl_groups"))]
+        t_acls = [g for g in declared if g in acls] if declared else acls
+        if not t_acls:
+            raise ValueError(f"Table '{fqn}' ACL groups {declared} share no group with the contract's {acls}.")
         tables.append(
             CatalogTableSpec(
                 catalog_name=cat,
                 schema_name=sch,
                 table_name=tbl_n,
                 comment=str(t_obj.get("description") or ""),
-                acl_groups=list(t_obj.get("acl_groups") or acls),
+                acl_groups=t_acls,
                 columns=cols,
                 foreign_keys=fks_by_fqn.get(fqn, []),
                 business_terms=sorted(set(terms_by_fqn.get(fqn, []))),
@@ -2018,15 +2084,7 @@ def export_osi_semantic_model_yaml(
         for fqn, t_ent in sorted(table_entities.items())
     ]
 
-    meta_classes = {
-        "DataCatalog",
-        "DataSchema",
-        "DataTable",
-        "DataColumn",
-        "DataContract",
-        "BusinessTerm",
-        "MetricDefinition",
-    }
+    meta_classes = CORE_META_CLASSES
     terms_out: list[dict[str, Any]] = []
     for cname, cdef in sorted(tbox.classes.items()):
         if cname in meta_classes or cdef.status == OntologyStatus.DEPRECATED:
@@ -2087,6 +2145,8 @@ def build_contract_draft_tbox(
         draft.relations.setdefault(rname, rdef.model_copy(deep=True))
 
     # Add explicit semantic classes from contract `definitions` / OSI `terms` first so schema induction aligns to them!
+    if core := sorted(set(semantic_classes) & CORE_META_CLASSES):
+        raise ValueError(f"Contract terms cannot redefine core catalog classes: {core}")
     for cname, cdef in semantic_classes.items():
         draft.classes[cname] = cdef.model_copy(deep=True)
         for syn in [cname, *cdef.synonyms]:

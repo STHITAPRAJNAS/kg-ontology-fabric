@@ -1,6 +1,6 @@
 # Session Handoff — `enterprise-kg-ontology-fabric`
 
-> **Current state (2026-12-10)**: 22 MCP tools, 9 RLS tables, 48 offline tests. Ontology change proposals, blast radius and ODCS/OSI contracts landed on 2026-12-10. Since the entry below: reference-only storage of existing KBs, topic clusters and `/v1/discover`, KB routing across 200 KBs, cross-model ranking, `/v1/ontology/seed`, the `anthropic` provider and `OPENAI_BASE_URL` for local models, and the 1M MS MARCO and CoNLL04 measurements. `CHANGELOG.md` has the details; the entry below is the 2026-12-02 handoff, kept as written.
+> **Current state (2026-12-10)**: 25 MCP tools, 9 RLS tables, 50 offline tests. Ontology change proposals, blast radius and ODCS/OSI contracts landed on 2026-12-10. Since the entry below: reference-only storage of existing KBs, topic clusters and `/v1/discover`, KB routing across 200 KBs, cross-model ranking, `/v1/ontology/seed`, the `anthropic` provider and `OPENAI_BASE_URL` for local models, and the 1M MS MARCO and CoNLL04 measurements. `CHANGELOG.md` has the details; the entry below is the 2026-12-02 handoff, kept as written.
 
 1. **Last Updated**: 2026-12-02 12:22 EST (`Windows`)
 2. **Current Goal & Status**:
