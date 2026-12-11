@@ -18,6 +18,7 @@ from .ontology_governance import (
     OntologyProposalEdits,
     compute_tbox_diff,
 )
+from .okf_bundles import OKFBundleIngestionRequest
 from .schema_ontology_inducer import SchemaOntologyInductionRequest
 from .models import (
     AnswerabilityCheckRequest,
@@ -45,7 +46,7 @@ class KGFabricMcpServer:
     Model Context Protocol (MCP `2025-11-25` / `2025-03-26` Streamable HTTP & JSON-RPC)
     Engine for `enterprise-kg-ontology-fabric`.
     Co-hosted directly inside FastAPI (`/mcp`, `/mcp/http`, `/v1/mcp/call`) and exported via
-    `FastMCP` (`stdio` / `sse`) with 25 Tools, 4 Resources, and 2 Prompts.
+    `FastMCP` (`stdio` / `sse`) with 27 Tools, 4 Resources, and 2 Prompts.
     """
 
     SUPPORTED_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
@@ -60,6 +61,7 @@ class KGFabricMcpServer:
         "build_or_update_knowledge_graph",
         "propose_ontology_changes",
         "ingest_data_contract",
+        "ingest_okf_bundle",
         "close_ontology_proposal",
     }
     _ADMIN_TOOLS = {
@@ -570,6 +572,60 @@ class KGFabricMcpServer:
                     "required": ["proposal_id"],
                 },
             },
+            {
+                "name": "ingest_okf_bundle",
+                "title": "Ingest Open Knowledge Format (OKF v0.2/v0.3) Markdown Bundle",
+                "description": (
+                    "Ingests a Git-native Open Knowledge Format (OKF) Markdown bundle (`files` map, "
+                    "`zip_base64` archive, or `builtin_bundle` starter pack such as 'payments_sre', "
+                    "'healthcare_clinical', or 'financial_risk') into domain ontology classes/relations, "
+                    "typed KG entities/edges, and pgvector chunks (staged as a proposal by default)."
+                ),
+                "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "kb_id": {"type": "string", "default": "kb_okf_bundle"},
+                        "bundle_id": {"type": "string", "default": ""},
+                        "files": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": "Map of {relative_posix_path: markdown_text}, e.g. {'index.md': '...', 'services/router.md': '...'}",
+                        },
+                        "zip_base64": {"type": "string"},
+                        "builtin_bundle": {
+                            "type": "string",
+                            "description": "Built-in starter domain bundle: 'payments_sre', 'healthcare_clinical', or 'financial_risk'",
+                        },
+                        "stage_as_proposal": {"type": "boolean", "default": True},
+                        "proposal_title": {"type": "string", "default": ""},
+                        "quarantine_unverified_generated": {"type": "boolean", "default": True},
+                        "default_acl_groups": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "default": ["public"],
+                        },
+                    },
+                },
+            },
+            {
+                "name": "export_okf_bundle",
+                "title": "Export Tenant Ontology & Knowledge Graph As An OKF v0.2 Bundle",
+                "description": (
+                    "Exports the tenant's ABAC-visible ontology, entities, relationships, and audit log "
+                    "as an Open Knowledge Format (OKF v0.2) Markdown bundle (`index.md`, `log.md`, "
+                    "`concepts/<class>/<entity>.md`), or lists built-in starter bundles when `list_builtin_only=true`."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "list_builtin_only": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -691,6 +747,7 @@ class KGFabricMcpServer:
                 "query_global_communities",
                 "check_ontology_blast_radius",
                 "get_ontology_proposals",
+                "export_okf_bundle",
             }:
                 raw_acls = args.get("caller_acl_groups")
                 args["caller_acl_groups"] = self._enforcer.enforce_acl_groups(
@@ -877,6 +934,21 @@ class KGFabricMcpServer:
                 args.get("tenant_id", "enterprise_default"), str(args["proposal_id"]), str(args.get("reason") or "")
             )
             return prop.model_dump()
+
+        if tool_name == "ingest_okf_bundle":
+            rep = await self.service.ingest_okf_bundle(
+                OKFBundleIngestionRequest.model_validate({k: v for k, v in args.items() if v is not None})
+            )
+            return rep.model_dump()
+
+        if tool_name == "export_okf_bundle":
+            if args.get("list_builtin_only"):
+                return {"builtin_bundles": self.service.list_builtin_okf_bundles()}
+            bundle = await self.service.export_ontology_okf_bundle(
+                tenant_id=args.get("tenant_id", "enterprise_default"),
+                caller_acl_groups=args.get("caller_acl_groups"),
+            )
+            return bundle.model_dump()
 
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
@@ -1478,6 +1550,47 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         """Closes an open ontology proposal without merging it."""
         return await mcp_engine.call_tool(
             "close_ontology_proposal", {"tenant_id": tenant_id, "proposal_id": proposal_id, "reason": reason}
+        )
+
+    @fastmcp.tool()
+    async def ingest_okf_bundle(
+        tenant_id: str = "enterprise_default",
+        kb_id: str = "kb_okf_bundle",
+        bundle_id: str = "",
+        files: dict[str, str] | None = None,
+        zip_base64: str | None = None,
+        builtin_bundle: str | None = None,
+        stage_as_proposal: bool = True,
+        proposal_title: str = "",
+        quarantine_unverified_generated: bool = True,
+        default_acl_groups: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Ingests an Open Knowledge Format (OKF v0.2/v0.3) Markdown bundle (`files`, `zip_base64`, or `builtin_bundle`)."""
+        return await mcp_engine.call_tool(
+            "ingest_okf_bundle",
+            {
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "bundle_id": bundle_id,
+                "files": files,
+                "zip_base64": zip_base64,
+                "builtin_bundle": builtin_bundle,
+                "stage_as_proposal": stage_as_proposal,
+                "proposal_title": proposal_title,
+                "quarantine_unverified_generated": quarantine_unverified_generated,
+                "default_acl_groups": default_acl_groups or ["public"],
+            },
+        )
+
+    @fastmcp.tool()
+    async def export_okf_bundle(
+        tenant_id: str = "enterprise_default",
+        list_builtin_only: bool = False,
+    ) -> dict[str, Any]:
+        """Exports the tenant's ABAC-visible ontology & knowledge graph as an OKF v0.2 Markdown bundle."""
+        return await mcp_engine.call_tool(
+            "export_okf_bundle",
+            {"tenant_id": tenant_id, "list_builtin_only": list_builtin_only},
         )
 
     return fastmcp

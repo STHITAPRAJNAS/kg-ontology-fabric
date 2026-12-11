@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from .auth import (
@@ -42,6 +42,11 @@ from .ontology_governance import (
     OntologyBlastRadiusRequest,
     OntologyProposalRecord,
     OntologyTBoxDiff,
+)
+from .okf_bundles import (
+    OKFBundleExportResponse,
+    OKFBundleIngestionReport,
+    OKFBundleIngestionRequest,
 )
 from .mcp_server import KGFabricMcpServer
 from .models import (
@@ -881,6 +886,32 @@ def create_kg_fabric_app(
         yaml_str = await svc.export_ontology_osi_yaml(tenant_id=tenant, caller_acl_groups=acls)
         return PlainTextResponse(content=yaml_str, media_type="application/x-yaml")
 
+    @app.get("/v1/ontology/export.okf.json", response_model=OKFBundleExportResponse)
+    async def export_okf_json(
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OKFBundleExportResponse:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        return await svc.export_ontology_okf_bundle(tenant_id=tenant, caller_acl_groups=acls)
+
+    @app.get("/v1/ontology/export.okf.zip")
+    async def export_okf_zip(
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> Response:
+        p = _unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        zip_bytes = await svc.export_ontology_okf_zip(tenant_id=tenant, caller_acl_groups=acls)
+        safe_fn = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in tenant)[:64]
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="okf_{safe_fn}.zip"'},
+        )
+
     @app.post("/v1/ontology/promote")
     async def promote_ontology(
         req: PromoteOntologyRequest,
@@ -1344,6 +1375,28 @@ def create_kg_fabric_app(
         req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
         try:
             return await svc.ingest_data_contract(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/okf/builtin")
+    async def get_builtin_okf_bundles(
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        _unwrap_principal(principal)
+        return {"bundles": svc.list_builtin_okf_bundles()}
+
+    @app.post("/v1/okf/ingest", response_model=OKFBundleIngestionReport)
+    async def ingest_okf_bundle_endpoint(
+        req: OKFBundleIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> OKFBundleIngestionReport:
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer" if req.stage_as_proposal else "admin")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            return await svc.ingest_okf_bundle(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

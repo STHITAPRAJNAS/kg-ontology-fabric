@@ -350,6 +350,14 @@ class StructuredLLMExtractorAdapter:
                     entities=entities,
                     triples=triples,
                 )
+                if chunk.metadata.get("structured_entities") or chunk.metadata.get("structured_triples"):
+                    det = self.fallback.extract_from_chunk(
+                        chunk.model_copy(update={"text": ""}),
+                        tbox=tbox,
+                        allow_dynamic_emergent=allow_dynamic_emergent,
+                    )
+                    base_result.entities = [*det.entities, *base_result.entities]
+                    base_result.triples = [*det.triples, *base_result.triples]
             except Exception:
                 self.circuit_breaker.record_failure()
 

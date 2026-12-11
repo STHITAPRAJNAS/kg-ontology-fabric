@@ -65,6 +65,17 @@ from .ontology_governance import (
     parse_odcs_contract,
     parse_osi_semantic_model,
 )
+from .okf_bundles import (
+    BUILTIN_OKF_BUNDLES,
+    OKFBundleExportResponse,
+    OKFBundleIngestionReport,
+    OKFBundleIngestionRequest,
+    compile_okf_bundle,
+    export_okf_bundle_files,
+    get_builtin_okf_bundle,
+    list_builtin_okf_bundles,
+    pack_okf_bundle_zip_bytes,
+)
 from .domain_packs import (
     BUILTIN_DOMAIN_PACKS,
     CLOUD_SRE_DOMAIN_PACK,
@@ -213,6 +224,15 @@ __all__ = [
     "parse_odcs_contract",
     "parse_osi_semantic_model",
     "export_osi_semantic_model_yaml",
+    "BUILTIN_OKF_BUNDLES",
+    "OKFBundleIngestionRequest",
+    "OKFBundleIngestionReport",
+    "OKFBundleExportResponse",
+    "compile_okf_bundle",
+    "export_okf_bundle_files",
+    "pack_okf_bundle_zip_bytes",
+    "list_builtin_okf_bundles",
+    "get_builtin_okf_bundle",
     "create_kg_fabric_app_from_env",
     "AnswerabilityCheckRequest",
     "AnswerabilityCheckResponse",

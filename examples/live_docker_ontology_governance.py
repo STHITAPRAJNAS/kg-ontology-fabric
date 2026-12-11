@@ -219,6 +219,29 @@ async def main() -> None:
         check("OSI export shows treasury to finance caller", any(f.startswith("treasury.") for f in _fqns(y_fin)), str(_fqns(y_fin)))
         leaks = [ln.strip() for ln in y_pub.splitlines() if "treasury" in ln]
         check("public OSI export mentions no treasury asset anywhere", not leaks, str(leaks[:5]))
+
+        # 8. OKF v0.2 bundle stage -> merge -> cross-plane bridge -> ABAC-filtered OKF export on live PG16 + Neo4j
+        from enterprise_kg_fabric import OKFBundleIngestionRequest
+
+        okf_prop = await as_(admin, lambda: svc.ingest_okf_bundle(
+            OKFBundleIngestionRequest(tenant_id=T, kb_id="kb_okf_live", builtin_bundle="payments_sre")))
+        check("OKF starter bundle staged as proposal", okf_prop.staged_as_proposal and bool(okf_prop.proposal_id))
+        await as_(admin, lambda: svc.merge_ontology_proposal(okf_prop.proposal_id, MergeOntologyProposalRequest(tenant_id=T)))  # type: ignore[arg-type]
+        await as_(admin, lambda: svc.ingest_okf_bundle(OKFBundleIngestionRequest(
+            tenant_id=T, kb_id="kb_okf_mixed", stage_as_proposal=False, default_acl_groups=["public", "finance"],
+            files={
+                "index.md": '---\nokf_version: "0.2"\nid: okf_mixed\ntitle: Mixed ACL Bundle\n---\n',
+                "services/pub-caller.md": "---\ntype: PaymentService\ntitle: pub-caller\nrelations:\n  - type: settles_into\n    target: ../ledgers/fin-secret-ledger.md\n---\n# pub-caller\n",
+                "ledgers/fin-secret-ledger.md": "---\ntype: SettlementLedger\ntitle: fin-secret-ledger\nacl_groups: [finance]\n---\n# fin-secret-ledger\n",
+            })))
+        okf_pub = await as_(pub, lambda: svc.export_ontology_okf_bundle(T))
+        okf_fin = await as_(fin, lambda: svc.export_ontology_okf_bundle(T))
+        okf_pub_all = "\n".join(okf_pub.files.values())
+        okf_fin_all = "\n".join(okf_fin.files.values())
+        check("OKF export contains PaymentService & hides treasury/restricted nodes from public caller",
+              "payment-router-01" in okf_pub_all and "treasury" not in okf_pub_all
+              and "fin-secret-ledger" not in okf_pub_all and "fin-secret-ledger" in okf_fin_all
+              and "treasury.gold.orders" in okf_fin_all)
     finally:
         await svc.purge_tenant(T)
         conn = await asyncpg.connect(ADMIN_DSN)

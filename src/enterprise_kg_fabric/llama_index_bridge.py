@@ -369,7 +369,29 @@ class LlamaIndexSchemaAndDynamicExtractor:
                     confidence=conf,
                     is_novel_class=is_novel,
                 )
+            elif summary and " mentioned in KB " in entities_by_key[key].summary:
+                entities_by_key[key].summary = summary
             return entities_by_key[key]
+
+        # 0. Extract deterministic structured entities from metadata (e.g. OKF concept files)
+        meta_entities = chunk.metadata.get("structured_entities", [])
+        if isinstance(meta_entities, list):
+            for me in meta_entities:
+                if not isinstance(me, dict):
+                    continue
+                e_name = str(me.get("name", "")).strip()
+                e_cls = str(me.get("class_name", "")).strip()
+                if not e_name or not e_cls:
+                    continue
+                ent_m = _register_entity(
+                    e_name,
+                    e_cls,
+                    conf=float(me.get("confidence", 0.96)),
+                    summary=str(me.get("summary", "")).strip(),
+                    trust_explicit_class=True,
+                )
+                if isinstance(me.get("attributes"), dict):
+                    ent_m.attributes.update(me["attributes"])
 
         # 1. Extract structured triples from metadata if provided by upstream vector KB ETL
         meta_triples = chunk.metadata.get("structured_triples", [])
