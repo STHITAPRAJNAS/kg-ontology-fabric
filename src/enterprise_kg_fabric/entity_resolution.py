@@ -287,12 +287,14 @@ class CrossKBEntityResolver:
                 return best_match
 
             entity_id = f"ent::{tbox.tenant_id}::{canon_cls.lower()}::{slug}"
+            raw_dom = str(mention.attributes.get("domain_path") or (cls_def.domain_path if cls_def else "") or "")
             new_node = KGEntityNode(
                 entity_id=entity_id,
                 tenant_id=tbox.tenant_id,
                 canonical_name=mention.surface_name,
                 ontology_class=canon_cls,
                 upper_category=upper_cat,
+                domain_path=raw_dom,
                 aliases=[mention.surface_name],
                 summary=mention.summary,
                 properties=dict(mention.attributes),
@@ -422,9 +424,20 @@ class CrossKBEntityResolver:
             entity.source_chunk_ids.append(chunk_id)
         was_public = "public" in {g.lower() for g in entity.acl_groups}
         adds_public = "public" in {g.lower() for g in (acl_groups or [])}
-        if not was_public and adds_public and mention.summary:
-            # Never carry a restricted KB's summary onto a node that becomes publicly visible.
-            entity.summary = mention.summary
+        if not was_public and adds_public:
+            # Never carry a restricted KB's summary or attributes onto a node that becomes publicly visible.
+            if mention.summary:
+                entity.summary = mention.summary
+            entity.properties = dict(mention.attributes)
+        elif mention.attributes and (was_public == adds_public):
+            for k, v in mention.attributes.items():
+                entity.properties.setdefault(k, v)
+        if not entity.domain_path and mention.attributes.get("domain_path"):
+            from .models import normalize_domain_path
+
+            entity.domain_path = normalize_domain_path(str(mention.attributes["domain_path"]))
+            if entity.domain_path:
+                entity.properties.setdefault("domain_path", entity.domain_path)
         for acl in acl_groups or []:
             if acl not in entity.acl_groups:
                 entity.acl_groups.append(acl)

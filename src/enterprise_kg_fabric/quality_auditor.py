@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections import deque
 from difflib import SequenceMatcher
@@ -104,21 +103,24 @@ class KGQualityAuditor:
         return 0.0
 
     @classmethod
-    def _score_edge_faithfulness_llm(
+    async def _score_edge_faithfulness_llm(
         cls,
+        service: Any,
         sampled_edges: list[KGRelationEdge],
         entities: dict[str, KGEntityNode],
     ) -> tuple[float, str] | None:
         """
-        Optional live LLM-as-a-Judge triple faithfulness check using `google-genai` when
-        `use_llm_judge=True` and `GEMINI_API_KEY` is configured. Returns `(score, mode)` or `None`.
+        Provider-agnostic live LLM-as-a-Judge triple faithfulness check via
+        `service.kg_extractor.generate_text_async(...)` (supports `ollama`, `gemini`,
+        `openai`, `anthropic`, and `bedrock`). Returns `(score, mode)` or `None`.
         """
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or not sampled_edges:
+        if not sampled_edges:
             return None
-        try:
-            from google import genai  # type: ignore
-        except ImportError:
+        extractor = getattr(service, "kg_extractor", None)
+        if extractor is None or not getattr(extractor, "use_live_llm", False):
+            return None
+        gen_async = getattr(extractor, "generate_text_async", None)
+        if gen_async is None:
             return None
 
         items = []
@@ -136,24 +138,43 @@ class KGQualityAuditor:
         prompt = (
             "You are a strict Knowledge Graph Faithfulness Auditor. For each item below, judge "
             "whether the evidence text entails the extracted triple (1.0=fully supported, 0.5=partial, 0.0=unsupported/hallucinated).\n"
-            "Return ONLY a JSON object: {\"scores\": [float, ...]}.\n\n"
+            'Return ONLY a JSON object: {"scores": [float, ...]}.\n\n'
             f"Items:\n{json.dumps(items)}"
         )
         try:
-            client = genai.Client(api_key=api_key)
-            resp = client.models.generate_content(
-                model=os.getenv("KG_FABRIC_LLM_MODEL", "gemini-2.5-flash"),
-                contents=prompt,
-            )
-            text = (resp.text or "").strip()
-            m = re.search(r"\{.*\}", text, re.S)
-            if not m:
+            import inspect
+
+            judge_schema = {
+                "type": "object",
+                "properties": {
+                    "scores": {"type": "array", "items": {"type": "number"}},
+                },
+                "required": ["scores"],
+            }
+            sys_judge = 'You evaluate knowledge-graph triple faithfulness. Return ONLY valid JSON: {"scores": [...]}.'
+            if "json_format" in inspect.signature(gen_async).parameters:
+                text = await gen_async(prompt, sys_judge, json_format=judge_schema)
+            else:
+                text = await gen_async(prompt, sys_judge)
+            if not text:
                 return None
-            parsed = json.loads(m.group(0))
-            scores = [max(0.0, min(1.0, float(s))) for s in parsed.get("scores", [])]
+            brace_idx = text.find("{")
+            if brace_idx < 0:
+                return None
+            parsed, _ = json.JSONDecoder().raw_decode(text[brace_idx:])
+            if not isinstance(parsed, dict):
+                return None
+            raw_scores = parsed.get("scores", [])
+            scores: list[float] = []
+            for item in raw_scores:
+                if isinstance(item, dict) and "score" in item:
+                    scores.append(max(0.0, min(1.0, float(item["score"]))))
+                else:
+                    scores.append(max(0.0, min(1.0, float(item))))
             if not scores:
                 return None
-            return round(sum(scores) / len(scores), 4), "llm_judge_gemini"
+            backend = getattr(extractor, "active_backend", "live_llm")
+            return round(sum(scores) / len(scores), 4), f"llm_judge:{backend}"
         except Exception:
             return None
 
@@ -473,7 +494,7 @@ class KGQualityAuditor:
         faithfulness_score = 1.0
         if sampled_edges:
             llm_verdict = (
-                cls._score_edge_faithfulness_llm(sampled_edges, entities)
+                await cls._score_edge_faithfulness_llm(service, sampled_edges, entities)
                 if use_llm_judge
                 else None
             )

@@ -345,6 +345,106 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
             raise
 
 
+class OllamaEmbeddingProvider(EmbeddingProvider):
+    """
+    Native local Ollama batched neural embedding provider (`POST /api/embed` via `httpx`,
+    e.g. `nomic-embed-text`, `mxbai-embed-large`, `bge-m3`).
+    Fails loudly by default when explicitly selected (`fallback_on_error=False`).
+    """
+
+    def __init__(
+        self,
+        default_dim: int = 256,
+        model_name: str = "nomic-embed-text",
+        base_url: str | None = None,
+        timeout_sec: float = 60.0,
+        batch_size: int = 64,
+        fallback_on_error: bool = False,
+    ):
+        self.default_dim = default_dim
+        self.model_name = model_name
+        raw_url = (
+            base_url
+            or os.environ.get("KG_FABRIC_OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_HOST")
+            or "http://127.0.0.1:11434"
+        ).rstrip("/")
+        self.base_url = raw_url if raw_url.startswith(("http://", "https://")) else f"http://{raw_url}"
+        self.timeout_sec = float(timeout_sec)
+        self.batch_size = max(1, int(batch_size))
+        self.fallback_on_error = fallback_on_error
+        self.fallback = SemanticFeatureHashEmbeddingProvider(default_dim=default_dim)
+        self._text_vec_cache: dict[str, list[float]] = {}
+        self._last_batch_cache: tuple[int, list[list[float]]] | None = None
+        self._lock = threading.Lock()
+
+    def embed_text(self, text: str, dim: int | None = None) -> list[float]:
+        target_dim = dim or self.default_dim
+        if not text or not text.strip():
+            return [0.0] * target_dim
+        with self._lock:
+            cached = self._text_vec_cache.get(text)
+        if cached is not None:
+            return _fit_vector_dim(cached, target_dim)
+        try:
+            import httpx
+
+            resp = httpx.post(
+                f"{self.base_url}/api/embed",
+                timeout=self.timeout_sec,
+                json={"model": self.model_name, "input": [text]},
+            )
+            resp.raise_for_status()
+            embs = resp.json().get("embeddings") or []
+            if not embs:
+                raise RuntimeError(f"Ollama /api/embed returned empty embeddings for model '{self.model_name}'.")
+            raw_vec = [float(x) for x in embs[0]]
+            with self._lock:
+                if len(self._text_vec_cache) >= 1024:
+                    self._text_vec_cache.clear()
+                self._text_vec_cache[text] = raw_vec
+            return _fit_vector_dim(raw_vec, target_dim)
+        except Exception:
+            if self.fallback_on_error:
+                return self.fallback.embed_text(text, dim=target_dim)
+            raise
+
+    def embed_batch(self, texts: Sequence[str], dim: int | None = None) -> list[list[float]]:
+        if not texts:
+            return []
+        target_dim = dim or self.default_dim
+        batch_sig = hash(tuple(texts))
+        with self._lock:
+            if self._last_batch_cache is not None and self._last_batch_cache[0] == batch_sig:
+                return [_fit_vector_dim(r, target_dim) for r in self._last_batch_cache[1]]
+        try:
+            import httpx
+
+            raw_rows: list[list[float]] = []
+            for start in range(0, len(texts), self.batch_size):
+                part = [t if (t and t.strip()) else " " for t in texts[start : start + self.batch_size]]
+                resp = httpx.post(
+                    f"{self.base_url}/api/embed",
+                    timeout=self.timeout_sec,
+                    json={"model": self.model_name, "input": part},
+                )
+                resp.raise_for_status()
+                embs = resp.json().get("embeddings") or []
+                if len(embs) != len(part):
+                    raise RuntimeError(
+                        f"Ollama /api/embed expected {len(part)} vectors, got {len(embs)}."
+                    )
+                raw_rows.extend([float(x) for x in row] for row in embs)
+            with self._lock:
+                self._last_batch_cache = (batch_sig, raw_rows)
+            return [_fit_vector_dim(r, target_dim) for r in raw_rows]
+        except Exception:
+            if self.fallback_on_error:
+                return self.fallback.embed_batch(texts, dim=target_dim)
+            raise
+
+
 def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvider:
     """
     Factory wired into `EnterpriseKGOntologyService.from_env()`.
@@ -368,6 +468,11 @@ def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvi
         return BedrockEmbeddingProvider(
             default_dim=default_dim,
             model_name=model_name or "amazon.titan-embed-text-v2:0",
+        )
+    if provider == "ollama":
+        return OllamaEmbeddingProvider(
+            default_dim=default_dim,
+            model_name=model_name or "nomic-embed-text",
         )
     if provider in ("sentence_transformers", "sentence-transformers", "local"):
         return SentenceTransformerEmbeddingProvider(

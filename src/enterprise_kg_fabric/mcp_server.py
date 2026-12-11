@@ -588,15 +588,25 @@ class KGFabricMcpServer:
                         "tenant_id": {"type": "string", "default": "enterprise_default"},
                         "kb_id": {"type": "string", "default": "kb_okf_bundle"},
                         "bundle_id": {"type": "string", "default": ""},
+                        "domain_path": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Optional enterprise domain or domain/subdomain path (e.g. 'finance', 'finance/treasury').",
+                        },
+                        "shared_across_tenants": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "When True (platform_admin only), publishes this OKF bundle into the cross-tenant '__shared__' KB scope.",
+                        },
                         "files": {
                             "type": "object",
                             "additionalProperties": {"type": "string"},
-                            "description": "Map of {relative_posix_path: markdown_text}, e.g. {'index.md': '...', 'services/router.md': '...'}",
+                            "description": "Map of {relative_posix_path: markdown_text}, e.g. {'index.md': '...', 'domains/finance/treasury/index.md': '...'}",
                         },
                         "zip_base64": {"type": "string"},
                         "builtin_bundle": {
                             "type": "string",
-                            "description": "Built-in starter domain bundle: 'payments_sre', 'healthcare_clinical', or 'financial_risk'",
+                            "description": "Built-in starter domain bundle: 'payments_sre', 'healthcare_clinical', 'financial_risk', or 'enterprise_finance'",
                         },
                         "stage_as_proposal": {"type": "boolean", "default": True},
                         "proposal_title": {"type": "string", "default": ""},
@@ -622,6 +632,25 @@ class KGFabricMcpServer:
                     "type": "object",
                     "properties": {
                         "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "domain_prefix": {
+                            "type": "string",
+                            "description": "Optional Domain or Domain/Subdomain prefix filter (e.g. 'finance' or 'finance/treasury').",
+                        },
+                        "kb_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional list of KB IDs to export as a scoped KB -> OKF bundle.",
+                        },
+                        "include_evidence_passages": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Embeds ABAC-visible source vector passages and topic clusters in exported OKF Markdown pages.",
+                        },
+                        "include_shared": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Includes cross-tenant '__shared__' ontology concepts and entities in the exported bundle.",
+                        },
                         "list_builtin_only": {"type": "boolean", "default": False},
                     },
                 },
@@ -944,9 +973,15 @@ class KGFabricMcpServer:
         if tool_name == "export_okf_bundle":
             if args.get("list_builtin_only"):
                 return {"builtin_bundles": self.service.list_builtin_okf_bundles()}
+            raw_kb_ids = args.get("kb_ids")
+            parsed_kb_ids = [str(k) for k in raw_kb_ids if str(k).strip()] if isinstance(raw_kb_ids, list) else None
             bundle = await self.service.export_ontology_okf_bundle(
                 tenant_id=args.get("tenant_id", "enterprise_default"),
                 caller_acl_groups=args.get("caller_acl_groups"),
+                kb_ids=parsed_kb_ids,
+                domain_prefix=str(args["domain_prefix"]) if args.get("domain_prefix") else None,
+                include_evidence_passages=bool(args.get("include_evidence_passages", False)),
+                include_shared=bool(args.get("include_shared", False)),
             )
             return bundle.model_dump()
 

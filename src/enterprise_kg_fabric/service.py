@@ -95,6 +95,7 @@ from .graph_analytics import GraphAnalyticsEngine, _is_acl_allowed
 from .llama_index_bridge import LlamaIndexHierarchicalNodeParser, LlamaIndexSchemaAndDynamicExtractor
 from .llm_extractor import StructuredLLMExtractorAdapter
 from .models import (
+    SHARED_TENANT_ID,
     AnswerabilityCheckRequest,
     AnswerabilityCheckResponse,
     ChunkExtractionResult,
@@ -131,6 +132,8 @@ from .models import (
     SyncJobStatus,
     VectorChunkRecord,
     VectorKBRegistration,
+    domain_matches_filter,
+    normalize_domain_path,
     utc_now_iso,
 )
 from .multimodal_ingestor import MultimodalDocumentIngestor
@@ -539,6 +542,9 @@ class EnterpriseKGOntologyService:
         }
 
     async def register_vector_kb(self, registration: VectorKBRegistration) -> VectorKBRegistration:
+        if registration.shared_across_tenants or registration.tenant_id == SHARED_TENANT_ID:
+            if get_current_principal() is not None:
+                self._principal_enforcer.require_platform_admin(get_current_principal())
         safe_tenant, _ = self._enforce_service_principal(
             registration.tenant_id, required_role="writer"
         )
@@ -549,7 +555,9 @@ class EnterpriseKGOntologyService:
         # with the same `kb_id` is ALREADY an `EXISTING_PGVECTOR_KB` so a tenant writer cannot
         # re-point an existing legacy KB at another allowlisted table by sending a different
         # incoming `source_type`.
-        existing_regs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+        existing_regs = await self.vector_store.list_registered_kbs(
+            tenant_id=safe_tenant, include_shared=True
+        )
         existing_reg = next((r for r in existing_regs if r.kb_id == registration.kb_id), None)
         is_existing_legacy = (
             existing_reg is not None
@@ -587,6 +595,8 @@ class EnterpriseKGOntologyService:
         return len(registrations)
 
     async def unregister_kb(self, tenant_id: str, kb_id: str) -> dict[str, Any]:
+        if tenant_id == SHARED_TENANT_ID and get_current_principal() is not None:
+            self._principal_enforcer.require_platform_admin(get_current_principal())
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="admin")
         deleted_chunk_ids = await self.vector_store.unregister_kb_chunks(safe_tenant, kb_id)
         remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant)
@@ -600,7 +610,10 @@ class EnterpriseKGOntologyService:
         await self.vector_store.save_community_summaries(safe_tenant, [])
         if await self.graph_store.list_chunk_clusters(safe_tenant):
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, [])
-        self._cluster_cache.pop(safe_tenant, None)
+        if safe_tenant == SHARED_TENANT_ID:
+            self._cluster_cache.clear()
+        else:
+            self._cluster_cache.pop(safe_tenant, None)
         return {
             "tenant_id": safe_tenant,
             "kb_id": kb_id,
@@ -610,6 +623,8 @@ class EnterpriseKGOntologyService:
         }
 
     async def delete_document(self, tenant_id: str, kb_id: str, doc_id: str) -> dict[str, Any]:
+        if tenant_id == SHARED_TENANT_ID and get_current_principal() is not None:
+            self._principal_enforcer.require_platform_admin(get_current_principal())
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
         deleted_chunk_ids = await self.vector_store.delete_document_chunks(
             safe_tenant, kb_id, doc_id
@@ -799,6 +814,9 @@ class EnterpriseKGOntologyService:
         docs_by_kb: dict[str, list[RawDocumentInput]] = {}
 
         for doc in documents:
+            if doc.shared_across_tenants or doc.tenant_id == SHARED_TENANT_ID:
+                if get_current_principal() is not None:
+                    self._principal_enforcer.require_platform_admin(get_current_principal())
             safe_tenant, _ = self._enforce_service_principal(
                 doc.tenant_id, required_role="writer"
             )
@@ -1289,10 +1307,11 @@ class EnterpriseKGOntologyService:
                 if chks:
                     chunks_by_kb[kb.kb_id] = chks
 
-            tbox, report = self.ontology_inducer.induce_enterprise_tbox(
-                chunks_by_kb=chunks_by_kb,
-                tenant_id=safe_tenant,
-                tbox_version=tbox_version,
+            tbox, report = await run_blocking(
+                self.ontology_inducer.induce_enterprise_tbox,
+                chunks_by_kb,
+                safe_tenant,
+                tbox_version,
             )
             self._carry_over_prior_tbox(tbox, await self.load_or_get_tbox(safe_tenant))
             self._tboxes[safe_tenant] = tbox
@@ -1439,6 +1458,7 @@ class EnterpriseKGOntologyService:
                 tenant_id=tenant_id,
                 query_embedding=vec,
                 top_k=top_k_per_mention,
+                include_shared=False,
             )
             for ent, _ in sim_hits:
                 candidate_ids.add(ent.entity_id)
@@ -1448,6 +1468,7 @@ class EnterpriseKGOntologyService:
                 limit=4,
                 include_quarantined=True,
                 caller_acl_groups=None,
+                include_shared=False,
             )
             for ent in lex_hits:
                 candidate_ids.add(ent.entity_id)
@@ -1541,6 +1562,9 @@ class EnterpriseKGOntologyService:
                     if chk.metadata.get("storage") == "reference":
                         for triple in outcome.triples:
                             triple.evidence_snippet = ""
+                    if chk.domain_tag and chk.domain_tag not in {"general", "okf_bundle"}:
+                        for ent_m in outcome.entities:
+                            ent_m.attributes.setdefault("domain_path", chk.domain_tag)
                     raw_entity_mentions += len(outcome.entities) + (2 * len(outcome.triples))
                     extractions.append(outcome)
                     succeeded_chunks.append(chk)
@@ -2028,10 +2052,16 @@ class EnterpriseKGOntologyService:
         return latest
 
     async def list_registered_kbs_paginated(
-        self, tenant_id: str = "enterprise_default", limit: int = 50, offset: int = 0
+        self,
+        tenant_id: str = "enterprise_default",
+        limit: int = 50,
+        offset: int = 0,
+        include_shared: bool = True,
     ) -> list[VectorKBRegistration]:
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="reader")
-        kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+        kbs = await self.vector_store.list_registered_kbs(
+            tenant_id=safe_tenant, include_shared=include_shared
+        )
         sliced = kbs[offset : offset + limit]
         p = get_current_principal()
         if p is not None and not p.is_platform_admin:
@@ -2502,10 +2532,11 @@ class EnterpriseKGOntologyService:
                 await self.vector_store.resolve_reference_text(chks, tenant_id=safe_tenant)
                 if chks:
                     chunks_by_kb[kb.kb_id] = chks
-            induced_tbox, _ = self.ontology_inducer.induce_enterprise_tbox(
-                chunks_by_kb=chunks_by_kb,
-                tenant_id=safe_tenant,
-                tbox_version=base_tbox.version,
+            induced_tbox, _ = await run_blocking(
+                self.ontology_inducer.induce_enterprise_tbox,
+                chunks_by_kb,
+                safe_tenant,
+                base_tbox.version,
             )
             self._carry_over_prior_tbox(induced_tbox, base_tbox)
             draft_tbox = induced_tbox
@@ -3136,6 +3167,9 @@ class EnterpriseKGOntologyService:
         `OntologyProposalRecord` branch by default (`stage_as_proposal=True`); writing straight
         into the live TBox (`stage_as_proposal=False`) requires both `admin` and `writer`.
         """
+        if request.shared_across_tenants or request.tenant_id == SHARED_TENANT_ID:
+            if get_current_principal() is not None:
+                self._principal_enforcer.require_platform_admin(get_current_principal())
         safe_tenant, _ = self._enforce_service_principal(
             request.tenant_id, required_role="writer" if request.stage_as_proposal else "admin"
         )
@@ -3144,14 +3178,20 @@ class EnterpriseKGOntologyService:
 
         files = load_okf_bundle_files(request)
         base_tbox = await self.load_or_get_tbox(safe_tenant)
+        existing_entities = dict(await self.graph_store.get_all_entities(safe_tenant))
+        if safe_tenant != SHARED_TENANT_ID:
+            for s_eid, s_ent in (await self.graph_store.get_all_entities(SHARED_TENANT_ID)).items():
+                existing_entities.setdefault(s_eid, s_ent)
         draft_tbox, docs, stats = compile_okf_bundle(
             files=files,
             base_tbox=base_tbox,
             tenant_id=safe_tenant,
             kb_id=request.kb_id,
             bundle_id_override=request.bundle_id,
+            domain_path_override=request.domain_path,
             default_acl_groups=request.default_acl_groups,
             quarantine_unverified_generated=request.quarantine_unverified_generated,
+            existing_entities=existing_entities,
         )
 
         if request.stage_as_proposal:
@@ -3184,13 +3224,16 @@ class EnterpriseKGOntologyService:
                 okf_version=stats["okf_version"],
                 staged_as_proposal=True,
                 proposal_id=proposal.proposal_id,
+                domain_paths_discovered=stats["domain_paths_discovered"],
                 concept_files_parsed=stats["concept_files_parsed"],
                 ignored_non_okf_files=stats["ignored_non_okf_files"],
                 log_entries_parsed=stats["log_entries_parsed"],
                 domain_classes_induced=stats["domain_classes_induced"],
                 domain_relations_induced=stats["domain_relations_induced"],
+                subclass_relations_induced=stats["subclass_relations_induced"],
                 entities_staged=stats["entities_staged"],
                 relationships_resolved=stats["relationships_resolved"],
+                cross_bundle_links_resolved=stats["cross_bundle_links_resolved"],
                 cross_plane_resource_bridges=stats["cross_plane_resource_bridges"],
                 unresolved_links=stats["unresolved_links"],
                 documents_ingested=0,
@@ -3245,13 +3288,16 @@ class EnterpriseKGOntologyService:
             okf_version=stats["okf_version"],
             staged_as_proposal=False,
             proposal_id=None,
+            domain_paths_discovered=stats["domain_paths_discovered"],
             concept_files_parsed=stats["concept_files_parsed"],
             ignored_non_okf_files=stats["ignored_non_okf_files"],
             log_entries_parsed=stats["log_entries_parsed"],
             domain_classes_induced=stats["domain_classes_induced"],
             domain_relations_induced=stats["domain_relations_induced"],
+            subclass_relations_induced=stats["subclass_relations_induced"],
             entities_staged=stats["entities_staged"],
             relationships_resolved=stats["relationships_resolved"],
+            cross_bundle_links_resolved=stats["cross_bundle_links_resolved"],
             cross_plane_resource_bridges=stats["cross_plane_resource_bridges"],
             unresolved_links=stats["unresolved_links"],
             documents_ingested=len(docs),
@@ -3262,28 +3308,93 @@ class EnterpriseKGOntologyService:
         self,
         tenant_id: str = "enterprise_default",
         caller_acl_groups: list[str] | None = None,
+        *,
+        kb_ids: list[str] | None = None,
+        domain_prefix: str | None = None,
+        include_evidence_passages: bool = False,
+        include_shared: bool = False,
     ) -> OKFBundleExportResponse:
         """
-        Exports the tenant's ABAC-visible ontology, entities, active edges, and governance log
-        as an Open Knowledge Format (OKF v0.2) Markdown bundle (`index.md`, `log.md`, `concepts/...`).
+        Exports the tenant's ABAC-visible ontology, entities, active edges, optional `pgvector`
+        source passages + topic clusters, and governance log as an Open Knowledge Format (OKF v0.2)
+        Markdown bundle (`index.md`, `domains/<domain>/<subdomain>/index.md`, `log.md`, concept `.md`).
         """
         safe_tenant, safe_acls = self._enforce_service_principal(
             tenant_id, caller_acl_groups, required_role="reader"
         )
         tbox = await self.load_or_get_tbox(safe_tenant)
-        entities = await self.graph_store.get_all_entities(safe_tenant)
-        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        entities = dict(await self.graph_store.get_all_entities(safe_tenant))
+        active_edges = list(await self.graph_store.get_all_edges(safe_tenant, active_only=True))
+        if include_shared and safe_tenant != SHARED_TENANT_ID:
+            shared_ents = await self.graph_store.get_all_entities(SHARED_TENANT_ID)
+            for s_eid, s_ent in shared_ents.items():
+                entities.setdefault(s_eid, s_ent)
+            active_edges.extend(await self.graph_store.get_all_edges(SHARED_TENANT_ID, active_only=True))
+            shared_tbox = await self.load_or_get_tbox(SHARED_TENANT_ID)
+            if shared_tbox.classes or shared_tbox.relations:
+                tbox = tbox.model_copy(deep=True)
+                for cname, cdef in shared_tbox.classes.items():
+                    tbox.classes.setdefault(cname, cdef)
+                for rname, rdef in shared_tbox.relations.items():
+                    tbox.relations.setdefault(rname, rdef)
+
+        kbs = await self.vector_store.list_registered_kbs(
+            tenant_id=safe_tenant, include_shared=include_shared
+        )
+        kb_domain_by_id = {kb.kb_id: kb.domain_tag for kb in kbs}
+
+        evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None
+        topic_clusters: list[Any] | None = None
+        if include_evidence_passages:
+            wanted_cids: list[str] = []
+            seen_cids: set[str] = set()
+            for ent in entities.values():
+                if ent.governance_bucket == OntologyStatus.DEPRECATED:
+                    continue
+                if not _is_acl_allowed(ent.acl_groups, safe_acls):
+                    continue
+                for cid in ent.source_chunk_ids[:4]:
+                    if cid not in seen_cids:
+                        seen_cids.add(cid)
+                        wanted_cids.append(cid)
+            if wanted_cids:
+                fetched_chunks = await self.vector_store.fetch_chunks_by_ids(
+                    tenant_id=safe_tenant,
+                    chunk_ids=wanted_cids[:2000],
+                    kb_filter=kb_ids,
+                    caller_acl_groups=safe_acls,
+                    include_shared=include_shared,
+                )
+                evidence_chunks_by_id = {c.chunk_id: c for c in fetched_chunks}
+            topic_clusters = await self.graph_store.list_chunk_clusters(
+                safe_tenant, include_shared=include_shared
+            )
+
+        norm_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
         files = export_okf_bundle_files(
             tenant_id=safe_tenant,
             tbox=tbox,
             entities=entities,
             active_edges=active_edges,
             caller_acl_groups=safe_acls,
+            kb_ids=kb_ids,
+            domain_prefix=norm_prefix or None,
+            kb_domain_by_id=kb_domain_by_id,
+            evidence_chunks_by_id=evidence_chunks_by_id,
+            topic_clusters=topic_clusters,
+        )
+        domain_paths = sorted(
+            p[len("domains/") : -len("/index.md")]
+            for p in files
+            if p.startswith("domains/") and p.endswith("/index.md")
         )
         return OKFBundleExportResponse(
             okf_version="0.2",
             tenant_id=safe_tenant,
             tbox_version=tbox.version,
+            domain_prefix=norm_prefix,
+            kb_ids=list(kb_ids or []),
+            domain_paths=domain_paths,
             file_count=len(files),
             files=files,
         )
@@ -3292,9 +3403,19 @@ class EnterpriseKGOntologyService:
         self,
         tenant_id: str = "enterprise_default",
         caller_acl_groups: list[str] | None = None,
+        *,
+        kb_ids: list[str] | None = None,
+        domain_prefix: str | None = None,
+        include_evidence_passages: bool = False,
+        include_shared: bool = False,
     ) -> bytes:
         bundle = await self.export_ontology_okf_bundle(
-            tenant_id=tenant_id, caller_acl_groups=caller_acl_groups
+            tenant_id=tenant_id,
+            caller_acl_groups=caller_acl_groups,
+            kb_ids=kb_ids,
+            domain_prefix=domain_prefix,
+            include_evidence_passages=include_evidence_passages,
+            include_shared=include_shared,
         )
         return pack_okf_bundle_zip_bytes(bundle.files)
 
@@ -3562,7 +3683,10 @@ class EnterpriseKGOntologyService:
 
         for kb_id, records in built.items():
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, records)
-        self._cluster_cache.pop(safe_tenant, None)
+        if safe_tenant == SHARED_TENANT_ID:
+            self._cluster_cache.clear()
+        else:
+            self._cluster_cache.pop(safe_tenant, None)
         report.kbs_clustered = len(built)
         report.seconds_total = round(time.perf_counter() - t_all, 2)
         return report
@@ -3671,7 +3795,10 @@ class EnterpriseKGOntologyService:
             report.kbs_clustered += 1
             report.chunks_clustered += total
             report.per_kb[kb.kb_id] = {"chunks": total, "added": added, "removed": removed}
-        self._cluster_cache.pop(safe_tenant, None)
+        if safe_tenant == SHARED_TENANT_ID:
+            self._cluster_cache.clear()
+        else:
+            self._cluster_cache.pop(safe_tenant, None)
         report.seconds_total = round(time.perf_counter() - t_all, 2)
         return report
 
@@ -3733,7 +3860,7 @@ class EnterpriseKGOntologyService:
         cached = self._cluster_cache.get(tenant_id)
         if cached and (time.monotonic() - cached[0]) < 300:
             return cached[1], cached[2]
-        clusters = await self.graph_store.list_chunk_clusters(tenant_id)
+        clusters = await self.graph_store.list_chunk_clusters(tenant_id, include_shared=True)
         groups: dict[Any, Any] = {}
         by_space: dict[tuple[str, int], list[int]] = {}
         for i, c in enumerate(clusters):
@@ -3825,7 +3952,12 @@ class EnterpriseKGOntologyService:
         hits.update(t["kb_id"] for t in parts["topics"])
         hits.update(kb for e in parts["entities"] for kb in e.source_kb_ids)
         hits.update(p.kb_id for p in parts["passages"])
-        regs = {kb.kb_id: kb for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)}
+        regs = {
+            kb.kb_id: kb
+            for kb in await self.vector_store.list_registered_kbs(
+                tenant_id=safe_tenant, include_shared=True
+            )
+        }
         return {
             "tenant_id": safe_tenant,
             "query": query,
@@ -3842,6 +3974,7 @@ class EnterpriseKGOntologyService:
                     "kb_id": kb_id,
                     "hits": n,
                     "domain_tag": regs[kb_id].domain_tag,
+                    "shared_across_tenants": regs[kb_id].shared_across_tenants,
                     "source_type": regs[kb_id].source_type.value,
                     "embedding_model_id": regs[kb_id].embedding_model_id,
                 }
@@ -3909,6 +4042,9 @@ class EnterpriseKGOntologyService:
 
         # Combine indexed lexical graph lookup + pgvector HNSW canonical entity similarity (no full scan!)
         candidates_by_id: dict[str, Any] = {}
+        search_kw: dict[str, Any] = {}
+        if request.domain_filter is not None:
+            search_kw["domain_filter"] = request.domain_filter
         lexical_hits = await self.graph_store.search_entities_indexed(
             tenant_id=safe_tenant,
             query=request.query,
@@ -3916,6 +4052,7 @@ class EnterpriseKGOntologyService:
             limit=max(request.top_k * 2, 20),
             include_quarantined=request.include_quarantined,
             caller_acl_groups=safe_acls,
+            **search_kw,
         )
         for ent in lexical_hits:
             candidates_by_id[ent.entity_id] = ent
@@ -3937,6 +4074,8 @@ class EnterpriseKGOntologyService:
                     request.ontology_class_filter
                     and ent.ontology_class.lower() != request.ontology_class_filter.lower()
                 ):
+                    continue
+                if request.domain_filter and not domain_matches_filter(ent.domain_path, request.domain_filter):
                     continue
                 candidates_by_id[ent.entity_id] = ent
 
@@ -3964,6 +4103,7 @@ class EnterpriseKGOntologyService:
                         canonical_name=ent.canonical_name,
                         ontology_class=ent.ontology_class,
                         upper_category=ent.upper_category,
+                        domain_path=ent.domain_path,
                         aliases=ent.aliases,
                         source_kb_ids=ent.source_kb_ids,
                         acl_groups=ent.acl_groups,
@@ -4046,7 +4186,9 @@ class EnterpriseKGOntologyService:
             request.tenant_id, request.caller_acl_groups
         )
         self._metrics["global_searches_total"] += 1
-        persisted = await self.vector_store.load_community_summaries(safe_tenant)
+        persisted = await self.vector_store.load_community_summaries(
+            safe_tenant, include_shared=True
+        )
         if persisted:
             return await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
                 tenant_id=safe_tenant,

@@ -5406,3 +5406,530 @@ async def test_okf_bundles_ingest_proposals_trust_signals_zip_security_and_round
         assert "vault-treasury-gw" not in rt_names
 
     await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_domain_subdomain_okf_hierarchy_and_shared_kbs() -> None:
+    """
+    Adversarial verification of:
+      1. `Domain -> Subdomain` hierarchy (`normalize_domain_path`, prefix `domain_matches_filter`,
+         nested `domains/<domain>/<subdomain>/index.md`, `extends:` -> `SUBCLASS_OF` + property inheritance,
+         cross-bundle `okf://` linking, and scoped `KB -> OKF` export with evidence passages).
+      2. Cross-tenant Shared KBs (`SHARED_TENANT_ID = '__shared__'` / `shared_across_tenants=True`):
+         platform_admin write gate, cross-tenant read visibility with ABAC enforcement, and zero
+         cross-tenant private data leakage or unauthorized mutation.
+    """
+    import base64
+    import httpx
+    from enterprise_kg_fabric import (
+        SHARED_TENANT_ID,
+        AuthConfig,
+        AuthMode,
+        ChunkSearchRequest,
+        EnterpriseKGOntologyService,
+        EntitySearchRequest,
+        RawDocumentInput,
+        UpperOntologyCategory,
+        create_hs256_jwt,
+        create_kg_fabric_app,
+        domain_matches_filter,
+        normalize_domain_path,
+    )
+
+    assert normalize_domain_path(" Finance / Treasury ") == "finance/treasury"
+    assert normalize_domain_path("sre_cloud") == "sre_cloud"
+    with pytest.raises(ValueError, match="traversal"):
+        normalize_domain_path("finance/../secrets")
+
+    assert domain_matches_filter("finance", ["finance"]) is True
+    assert domain_matches_filter("finance/treasury", ["finance"]) is True
+    assert domain_matches_filter("finance/treasury/fx", ["finance/treasury"]) is True
+    assert domain_matches_filter("finances", ["finance"]) is False
+    assert domain_matches_filter("finance/billing", ["finance/treasury"]) is False
+
+    svc = EnterpriseKGOntologyService(
+        min_kb_support_for_approval=1,
+        min_chunk_support_for_approval=1,
+        domain_pack="unified",
+    )
+    jwt_secret = "domain-subdomain-and-shared-kb-jwt-secret-key-32b"
+    app = create_kg_fabric_app(
+        service=svc,
+        auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+    )
+    exp = int(time.time()) + 3600
+    platform_admin_jwt = create_hs256_jwt(
+        {
+            "sub": "plat_admin",
+            "tenant_id": "*",
+            "acl_groups": ["public", "secops", "treasury"],
+            "roles": ["admin", "writer", "reader"],
+            "is_admin": True,
+            "exp": exp,
+        },
+        jwt_secret,
+    )
+    tenant_a_admin_jwt = create_hs256_jwt(
+        {
+            "sub": "ta_admin",
+            "tenant_id": "tenant_a",
+            "acl_groups": ["public", "treasury"],
+            "roles": ["admin", "writer", "reader"],
+            "exp": exp,
+        },
+        jwt_secret,
+    )
+    tenant_a_public_jwt = create_hs256_jwt(
+        {
+            "sub": "ta_pub",
+            "tenant_id": "tenant_a",
+            "acl_groups": ["public"],
+            "roles": ["reader"],
+            "exp": exp,
+        },
+        jwt_secret,
+    )
+    tenant_b_secops_jwt = create_hs256_jwt(
+        {
+            "sub": "tb_sec",
+            "tenant_id": "tenant_b",
+            "acl_groups": ["public", "secops"],
+            "roles": ["admin", "writer", "reader"],
+            "exp": exp,
+        },
+        jwt_secret,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Ingest built-in multi-subdomain `enterprise_finance` OKF bundle into `tenant_a`
+        r_fin = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {tenant_a_admin_jwt}"},
+            json={
+                "tenant_id": "tenant_a",
+                "kb_id": "kb_ent_fin",
+                "builtin_bundle": "enterprise_finance",
+                "stage_as_proposal": False,
+                "default_acl_groups": ["public", "treasury"],
+            },
+        )
+        assert r_fin.status_code == 200, r_fin.text
+        fin_rep = r_fin.json()
+        assert fin_rep["domain_paths_discovered"] == ["finance", "finance/billing", "finance/treasury"]
+        assert fin_rep["subclass_relations_induced"] == 1
+        assert fin_rep["unresolved_links"] == []
+
+        tbox_a = await svc.load_or_get_tbox("tenant_a")
+        sov_cls = tbox_a.classes["SovereignCounterparty"]
+        assert sov_cls.parent_class == "Customer"
+        assert sov_cls.domain_path == "finance/treasury"
+        assert sov_cls.upper_category == UpperOntologyCategory.ACTOR_OR_ORG
+        assert "legal_country" in sov_cls.required_properties
+        assert "sovereign_rating" in sov_cls.required_properties
+        assert "SUBCLASS_OF" in tbox_a.relations
+
+        # Prefix domain_filter=['finance'] matches finance + finance/billing + finance/treasury
+        ents_all_fin = await svc.search_kg_entities(
+            EntitySearchRequest(tenant_id="tenant_a", query="e", domain_filter=["finance"], top_k=20)
+        )
+        doms_found = {e.domain_path for e in ents_all_fin}
+        assert {"finance", "finance/billing", "finance/treasury"} <= doms_found
+
+        ents_treasury_only = await svc.search_kg_entities(
+            EntitySearchRequest(tenant_id="tenant_a", query="e", domain_filter=["finance/treasury"], top_k=20)
+        )
+        assert ents_treasury_only
+        assert all(e.domain_path == "finance/treasury" for e in ents_treasury_only)
+
+        chunks_treasury = await svc.search_vector_chunks(
+            ChunkSearchRequest(tenant_id="tenant_a", query="intraday repo sovereign", domain_filter=["finance/treasury"])
+        )
+        assert chunks_treasury
+        assert all(c.domain_tag == "finance/treasury" for c in chunks_treasury)
+
+        # 2. Cross-bundle `okf://` link from a child subdomain bundle (`finance/treasury/fx`)
+        fx_bundle = {
+            "index.md": (
+                "---\n"
+                "okf_version: '0.2'\n"
+                "id: okf_fin_fx\n"
+                "domain: finance/treasury/fx\n"
+                "title: FX Liquidity Subdomain\n"
+                "types:\n"
+                "  FxSwapLine:\n"
+                "    extends: LiquidityFacility\n"
+                "    description: Cross-currency intraday FX swap facility.\n"
+                "---\n"
+                "# FX Liquidity\n"
+            ),
+            "swaps/eur-nok-swap.md": (
+                "---\n"
+                "type: FxSwapLine\n"
+                "title: eur-nok-swap\n"
+                "description: Intraday EUR/NOK central-bank FX swap line.\n"
+                "acl_groups: [treasury]\n"
+                "verified:\n"
+                "  by: fx-desk\n"
+                "relations:\n"
+                "  - type: settles_to_account\n"
+                "    target: okf://okf_enterprise_finance/domains/finance/accounts/euroclear-main-account.md\n"
+                "---\n"
+                "# eur-nok-swap\n"
+            ),
+        }
+        r_fx = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {tenant_a_admin_jwt}"},
+            json={
+                "tenant_id": "tenant_a",
+                "kb_id": "kb_ent_fx",
+                "files": fx_bundle,
+                "stage_as_proposal": False,
+                "default_acl_groups": ["public", "treasury"],
+            },
+        )
+        assert r_fx.status_code == 200, r_fx.text
+        assert r_fx.json()["cross_bundle_links_resolved"] == 1
+        assert r_fx.json()["unresolved_links"] == []
+
+        # Build topic clusters so `include_evidence_passages=True` exports both passages & TopicCluster pages
+        await svc.rebuild_chunk_clusters("tenant_a", target_cluster_size=2, summarize_with_llm=False)
+
+        # 3. Scoped `KB -> OKF` export (`domain_prefix=finance/treasury`, `include_evidence_passages=true`)
+        #    under `public`-only caller: must include `nordic-sovereign-fund` + evidence passages,
+        #    and MUST NOT leak `treasury`-restricted `eur-nok-swap` or `finance/billing` `inv-2026-8840`!
+        r_scoped_exp = await client.get(
+            "/v1/ontology/export.okf.json?tenant_id=tenant_a&domain_prefix=finance/treasury&include_evidence_passages=true",
+            headers={"Authorization": f"Bearer {tenant_a_public_jwt}"},
+        )
+        assert r_scoped_exp.status_code == 200, r_scoped_exp.text
+        scoped_data = r_scoped_exp.json()
+        assert "domains/finance/treasury/index.md" in scoped_data["files"]
+        scoped_joined = "\n".join(scoped_data["files"].values())
+        assert "nordic-sovereign-fund" in scoped_joined
+        assert "## Source Evidence Passages" in scoped_joined
+        assert "eur-nok-swap" not in scoped_joined  # ABAC treasury-only hidden from public caller!
+        assert "inv-2026-8840" not in scoped_joined  # finance/billing excluded by domain_prefix!
+
+        r_scoped_zip = await client.get(
+            "/v1/ontology/export.okf.zip?tenant_id=tenant_a&domain_prefix=finance/treasury&include_evidence_passages=true",
+            headers={"Authorization": f"Bearer {tenant_a_public_jwt}"},
+        )
+        assert r_scoped_zip.status_code == 200
+        r_reimp = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {platform_admin_jwt}"},
+            json={
+                "tenant_id": "tenant_rt_sub",
+                "kb_id": "kb_rt_sub",
+                "zip_base64": base64.b64encode(r_scoped_zip.content).decode("ascii"),
+                "stage_as_proposal": False,
+            },
+        )
+        assert r_reimp.status_code == 200, r_reimp.text
+        assert r_reimp.json()["unresolved_links"] == []
+        assert "finance/treasury" in r_reimp.json()["domain_paths_discovered"]
+
+        # 4. Shared KBs (`shared_across_tenants=True` / `SHARED_TENANT_ID = '__shared__'`):
+        #    4a. Tenant-bound admin (`tenant_a`) MUST be blocked from creating a shared KB (403)
+        r_forbid_shared = await client.post(
+            "/v1/kbs/register",
+            headers={"Authorization": f"Bearer {tenant_a_admin_jwt}"},
+            json={
+                "kb_id": "kb_evil_shared",
+                "domain_tag": "compliance",
+                "shared_across_tenants": True,
+                "source_type": "MANAGED_RAW_DOC_KB",
+                "table_name": "pgvec_evil",
+            },
+        )
+        assert r_forbid_shared.status_code == 403
+
+        #    4b. Global `platform_admin` publishes a shared compliance KB (1 public doc + 1 secops-only doc)
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="shared_pci_doc",
+                    kb_id="kb_corp_compliance_shared",
+                    shared_across_tenants=True,
+                    domain_tag="compliance/pci",
+                    title="Corporate PCI-DSS-4.0 Baseline",
+                    acl_groups=["public"],
+                    content="ComplianceStandard PCI-DSS-4.0 requires HSM key rotation every 90 days across all payment gateways.",
+                ),
+                RawDocumentInput(
+                    doc_id="shared_secops_embargo",
+                    kb_id="kb_corp_compliance_shared",
+                    shared_across_tenants=True,
+                    domain_tag="compliance/secops",
+                    title="Embargoed Zero-Day Directive",
+                    acl_groups=["secops"],
+                    content="Vulnerability CVE-2026-9911 requires immediate WAF block rule WAF-ZERO-9911.",
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id=SHARED_TENANT_ID)
+        await svc.build_or_update_knowledge_graph(tenant_id=SHARED_TENANT_ID, incremental=True)
+
+        #    4c. `tenant_a` (public reader) sees shared public KB & PCI-DSS-4.0, CANNOT see secops embargo or tenant_b!
+        r_kbs_a = await client.get(
+            "/v1/kbs?tenant_id=tenant_a",
+            headers={"Authorization": f"Bearer {tenant_a_public_jwt}"},
+        )
+        assert r_kbs_a.status_code == 200
+        kb_ids_a = {k["kb_id"] for k in r_kbs_a.json()}
+        assert "kb_corp_compliance_shared" in kb_ids_a
+        assert "kb_ent_fin" in kb_ids_a
+
+        r_rag_a = await client.post(
+            "/v1/rag/query",
+            headers={"Authorization": f"Bearer {tenant_a_public_jwt}"},
+            json={"tenant_id": "tenant_a", "query": "PCI-DSS-4.0 HSM key rotation"},
+        )
+        assert r_rag_a.status_code == 200
+        assert "PCI-DSS-4.0" in r_rag_a.json()["synthesized_answer"]
+
+        r_rag_a_embargo = await client.post(
+            "/v1/rag/query",
+            headers={"Authorization": f"Bearer {tenant_a_public_jwt}"},
+            json={"tenant_id": "tenant_a", "query": "CVE-2026-9911 WAF-ZERO-9911"},
+        )
+        assert r_rag_a_embargo.status_code == 200
+        assert "WAF-ZERO-9911" not in r_rag_a_embargo.json()["synthesized_answer"]
+
+        #    4d. `tenant_b` (with `secops` ACL) sees BOTH shared docs, CANNOT see `tenant_a`'s private finance entities!
+        r_rag_b_sec = await client.post(
+            "/v1/rag/query",
+            headers={"Authorization": f"Bearer {tenant_b_secops_jwt}"},
+            json={"tenant_id": "tenant_b", "query": "CVE-2026-9911 WAF-ZERO-9911"},
+        )
+        assert r_rag_b_sec.status_code == 200
+        assert "WAF-ZERO-9911" in r_rag_b_sec.json()["synthesized_answer"]
+
+        r_rag_b_no_a = await client.post(
+            "/v1/rag/query",
+            headers={"Authorization": f"Bearer {tenant_b_secops_jwt}"},
+            json={"tenant_id": "tenant_b", "query": "nordic-sovereign-fund inv-2026-8840"},
+        )
+        assert r_rag_b_no_a.status_code == 200
+        assert "nordic-sovereign-fund" not in r_rag_b_no_a.json()["synthesized_answer"]
+        assert "inv-2026-8840" not in r_rag_b_no_a.json()["synthesized_answer"]
+
+        #    4e. Tenant-bound admin (`tenant_a`) cannot delete the shared KB (403)
+        r_del_shared = await client.delete(
+            "/v1/kbs/kb_corp_compliance_shared?tenant_id=__shared__",
+            headers={"Authorization": f"Bearer {tenant_a_admin_jwt}"},
+        )
+        assert r_del_shared.status_code == 403
+
+    await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Unit tests for native Ollama (`qwen3:8b` + `nomic-embed-text`) adapters:
+      - `OllamaEmbeddingProvider` batch `/api/embed`, dimension fitting, caching, and fail-loud errors.
+      - `StructuredLLMExtractorAdapter(provider='ollama')` grammar-constrained JSON extraction,
+        `think: False`, `<think>...</think>` stripping, token accounting, grounding filter,
+        and `KGQualityAuditor` LLM-as-a-judge integration.
+    """
+    import httpx
+    from enterprise_kg_fabric import (
+        EnterpriseCompiledTBox,
+        EnterpriseKGOntologyService,
+        OllamaEmbeddingProvider,
+        RawDocumentInput,
+        StructuredLLMExtractorAdapter,
+        VectorChunkRecord,
+        create_embedding_provider_from_env,
+    )
+
+    calls: list[tuple[str, dict]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("boom", request=None, response=None)  # type: ignore[arg-type]
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _fake_post(url: str, *, json: dict | None = None, timeout: float = 30.0, **kwargs):
+        assert json is not None
+        calls.append((url, json))
+        if url.endswith("/api/embed"):
+            inp = json["input"]
+            items = [inp] if isinstance(inp, str) else list(inp)
+            vecs = [[float((idx + j + 1) % 7) + 0.1 for j in range(16)] for idx, _ in enumerate(items)]
+            return _FakeResp({"embeddings": vecs})
+        if url.endswith("/api/chat"):
+            assert json.get("think") is False
+            prompt_blob = " ".join(
+                str(m.get("content", "")) for m in json.get("messages", [])
+            )
+            if "Faithfulness Auditor" in prompt_blob:
+                assert "format" in json
+                return _FakeResp(
+                    {
+                        "prompt_eval_count": 90,
+                        "eval_count": 25,
+                        "message": {
+                            "content": '<think>checking entailment</think>\n{"scores": [0.95]}'
+                        },
+                    }
+                )
+            if "induce a concise" in prompt_blob:
+                assert "format" in json
+                return _FakeResp(
+                    {
+                        "prompt_eval_count": 100,
+                        "eval_count": 40,
+                        "message": {
+                            "content": (
+                                '{"classes": [{"name": "Microservice", "upper_category": "p:SystemOrAsset", '
+                                '"description": "Backend service"}], '
+                                '"relations": [{"predicate": "DEPENDS_ON", "domain_class": "Microservice", '
+                                '"range_class": "DatabaseCluster", "description": "Dependency", "is_functional": false}]}'
+                            )
+                        },
+                    }
+                )
+            if "format" in json:
+                return _FakeResp(
+                    {
+                        "prompt_eval_count": 120,
+                        "eval_count": 45,
+                        "message": {
+                            "content": (
+                                '{"triples": ['
+                                '{"subject": "payment-router-01", "subject_class": "Microservice", '
+                                '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
+                                '"object_class": "DatabaseCluster", "confidence": 0.96, "qualifiers": {}},'
+                                '{"subject": "invented-hallucination-99", "subject_class": "Microservice", '
+                                '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
+                                '"object_class": "DatabaseCluster", "confidence": 0.80, "qualifiers": {}}'
+                                "]}"
+                            )
+                        },
+                    }
+                )
+            return _FakeResp(
+                {
+                    "prompt_eval_count": 80,
+                    "eval_count": 20,
+                    "message": {"content": "<think>internal reasoning</think>\n0.95"},
+                }
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "ollama")
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+
+    emb = create_embedding_provider_from_env(default_dim=32)
+    assert isinstance(emb, OllamaEmbeddingProvider)
+    v1 = emb.embed_text("hello world", dim=32)
+    assert len(v1) == 32
+    vb = emb.embed_batch(["alpha", "beta"], dim=8)
+    assert len(vb) == 2 and len(vb[0]) == 8
+
+    llm = StructuredLLMExtractorAdapter(
+        provider="ollama",
+        model_name="qwen3:8b",
+        use_live_llm=True,
+    )
+    assert llm.active_backend == "ollama:qwen3:8b"
+    chk = VectorChunkRecord(
+        chunk_id="c1",
+        kb_id="kb1",
+        doc_id="d1",
+        text="Microservice payment-router-01 depends on aurora-ledger-01 in production.",
+    )
+    ext_res = llm.extract_from_chunk(chk, EnterpriseCompiledTBox())
+    # Grounded triple kept; ungrounded hallucinated entity rejected!
+    assert len(ext_res.triples) == 1
+    assert ext_res.triples[0].subject_name == "payment-router-01"
+    assert ext_res.triples[0].object_name == "aurora-ledger-01"
+
+    txt_out = llm.generate_text_sync("Score faithfulness", "Judge")
+    assert txt_out == "0.95"  # `<think>...</think>` stripped!
+    assert llm.llm_usage["calls"] == 2
+    assert llm.llm_usage["input_tokens"] == 200
+    assert llm.llm_usage["output_tokens"] == 65
+
+    # Verify KGQualityAuditor LLM judge routes through `llm_extractor` for provider='ollama'
+    svc = EnterpriseKGOntologyService(
+        embedding_provider=emb,
+        llm_extractor=llm,
+        canonical_embedding_dim=32,
+        use_live_llm=True,
+    )
+    await svc.ingest_raw_documents(
+        [
+            RawDocumentInput(
+                doc_id="d_q",
+                kb_id="kb_q",
+                title="Router Doc",
+                content="Microservice payment-router-01 depends on aurora-ledger-01 in production.",
+            )
+        ],
+        native_kb_dim=32,
+    )
+    await svc.build_or_update_knowledge_graph(incremental=True)
+    q_rep = await svc.audit_kg_quality(sample_size_faithfulness=5, use_llm_judge=True)
+    assert q_rep.extraction_er_metrics.faithfulness_judge_mode == "llm_judge:ollama:qwen3:8b"
+    assert q_rep.extraction_er_metrics.sampled_triple_faithfulness_score == pytest.approx(0.95, abs=0.01)
+    await svc.close()
+
+    # Fail-loud guarantee: when `fallback_on_error=False` (default), HTTP failure raises loudly!
+    def _fail_post(*args, **kwargs):
+        return _FakeResp({}, status_code=503)
+
+    monkeypatch.setattr(httpx, "post", _fail_post)
+    strict_emb = OllamaEmbeddingProvider(default_dim=16, fallback_on_error=False)
+    with pytest.raises(httpx.HTTPStatusError):
+        strict_emb.embed_text("uncached failure text")
+
+    # IRI/SHACL regression guard: LLM-proposed spaced class/predicate names must serialize cleanly to Turtle
+    from enterprise_kg_fabric.models import (
+        OntologyClassDef,
+        OntologyRelationDef,
+        UpperOntologyCategory,
+        normalize_ontology_class_name,
+        normalize_ontology_predicate,
+    )
+    from enterprise_kg_fabric.ontology_inducer import OWLSHACLCompiler
+
+    assert normalize_ontology_class_name("TLS Terminator") == "TLSTerminator"
+    assert normalize_ontology_predicate("requires immediate/deployment") == "REQUIRES_IMMEDIATE_DEPLOYMENT"
+    spaced_tbox = EnterpriseCompiledTBox(
+        tenant_id="__shared__",
+        classes={
+            "TLS Terminator": OntologyClassDef(
+                class_name="TLS Terminator",
+                upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+                description="Edge TLS proxy",
+                synonyms=["SSL Proxy / Gateway"],
+            )
+        },
+        relations={
+            "protects / routes": OntologyRelationDef(
+                predicate="protects / routes",
+                domain_classes=["TLS Terminator"],
+                range_classes=["TLS Terminator"],
+                description="Routes traffic",
+            )
+        },
+    )
+    ttl = OWLSHACLCompiler.export_turtle(spaced_tbox)
+    assert "TLS_TerminatorShape" in ttl
+    shacl_ok, _ = OWLSHACLCompiler.validate_abox_with_shacl(spaced_tbox, [], [])
+    assert shacl_ok is True
+

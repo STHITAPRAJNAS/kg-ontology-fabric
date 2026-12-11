@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+SHARED_TENANT_ID = "__shared__"
 
 
 def utc_now_iso() -> str:
@@ -14,6 +18,78 @@ def utc_now_iso() -> str:
 
 def compute_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def normalize_domain_path(raw: str | None) -> str:
+    """
+    Normalizes an enterprise Domain / Subdomain hierarchy path (e.g. 'Finance / Treasury' -> 'finance/treasury').
+    Rejects '..' path traversal segments while preserving flat domain tags like 'sre_cloud'.
+    """
+    if not raw:
+        return ""
+    cleaned = str(raw).strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    segments: list[str] = []
+    for part in cleaned.split("/"):
+        seg = part.strip()
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise ValueError(f"Path traversal ('..') is forbidden in domain_path: '{raw[:120]}'")
+        slug = re.sub(r"[^a-z0-9._-]+", "_", seg.lower()).strip("_")
+        if slug in ("", ".", ".."):
+            raise ValueError(f"Invalid segment in domain_path: '{raw[:120]}'")
+        segments.append(slug)
+    return "/".join(segments)
+
+
+def domain_matches_filter(item_domain: str | None, domain_filters: Sequence[str] | None) -> bool:
+    """
+    Hierarchical prefix match for Domain / Subdomain filters:
+    `domain_filters=['finance']` matches `'finance'`, `'finance/billing'`, and `'finance/treasury'`,
+    without matching sibling domains like `'finances'`.
+    """
+    if not domain_filters:
+        return True
+    norm_item = normalize_domain_path(item_domain)
+    if not norm_item:
+        return False
+    normalized_filters = [normalize_domain_path(f) for f in domain_filters if f and normalize_domain_path(f)]
+    if not normalized_filters:
+        return True
+    return any(norm_item == nf or norm_item.startswith(f"{nf}/") for nf in normalized_filters)
+
+
+def normalize_ontology_class_name(raw: str | None) -> str:
+    """
+    Normalizes an LLM- or user-proposed ontology class name into a clean PascalCase IRI-safe
+    identifier (e.g. 'TLS Terminator' -> 'TLSTerminator', 'hardware security module' -> 'HardwareSecurityModule').
+    Preserves clean single-token PascalCase names (e.g. 'CloudService', 'SLAContract').
+    """
+    cleaned = str(raw or "").strip()
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", cleaned):
+        return cleaned[0].upper() + cleaned[1:]
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", cleaned) if p]
+    if not parts:
+        return "DomainConcept"
+    joined = "".join(p if p[0].isupper() else (p[0].upper() + p[1:]) for p in parts)
+    if joined[0].isdigit():
+        joined = f"Concept{joined}"
+    return joined
+
+
+def normalize_ontology_predicate(raw: str | None) -> str:
+    """
+    Normalizes an LLM- or user-proposed ontology relation predicate into UPPER_SNAKE_CASE
+    (e.g. 'requires immediate/deployment' -> 'REQUIRES_IMMEDIATE_DEPLOYMENT').
+    """
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", str(raw or "").strip().upper()).strip("_")
+    if not cleaned:
+        return "RELATED_TO"
+    if cleaned[0].isdigit():
+        cleaned = f"REL_{cleaned}"
+    return cleaned
 
 
 class UpperOntologyCategory(str, Enum):
@@ -60,8 +136,18 @@ class VectorKBRegistration(BaseModel):
     """
 
     kb_id: str = Field(..., description="Unique KB identifier, e.g. 'kb_014_sre_incidents'")
-    tenant_id: str = Field(default="enterprise_default")
-    domain_tag: str = Field(..., description="Business domain tag, e.g. 'sre_cloud', 'finops', 'secops', 'compliance'")
+    tenant_id: str = Field(
+        default="enterprise_default",
+        description="Hard database isolation boundary (PostgreSQL RLS + Neo4j tenant_id). Use '__shared__' or shared_across_tenants=True for cross-tenant reference KBs.",
+    )
+    domain_tag: str = Field(
+        ...,
+        description="Enterprise domain or hierarchical domain/subdomain path, e.g. 'finance', 'finance/treasury', 'sre_cloud'.",
+    )
+    shared_across_tenants: bool = Field(
+        default=False,
+        description="When True (or tenant_id='__shared__'), this KB is readable across all isolated DB tenants (still governed by ABAC acl_groups). Writes require platform_admin.",
+    )
     source_type: KBSourceType = Field(default=KBSourceType.EXISTING_PGVECTOR_KB)
     postgres_dsn_alias: str = Field(default="primary_pgvector_cluster")
     schema_name: str = Field(default="public")
@@ -73,6 +159,13 @@ class VectorKBRegistration(BaseModel):
     security_classification: str = Field(default="INTERNAL")
     registered_at: str = Field(default_factory=utc_now_iso)
 
+    def model_post_init(self, __context: Any) -> None:
+        self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
+        if self.shared_across_tenants:
+            self.tenant_id = SHARED_TENANT_ID
+        elif self.tenant_id == SHARED_TENANT_ID:
+            self.shared_across_tenants = True
+
 
 class RawDocumentInput(BaseModel):
     """Raw unstructured or semi-structured document ingested via LlamaIndex node parsing."""
@@ -81,12 +174,20 @@ class RawDocumentInput(BaseModel):
     kb_id: str
     tenant_id: str = "enterprise_default"
     domain_tag: str = "general"
+    shared_across_tenants: bool = False
     title: str
     source_uri: str = ""
     mime_type: str = "text/markdown"
     content: str
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def model_post_init(self, __context: Any) -> None:
+        self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
+        if self.shared_across_tenants:
+            self.tenant_id = SHARED_TENANT_ID
+        elif self.tenant_id == SHARED_TENANT_ID:
+            self.shared_across_tenants = True
 
 
 class VectorChunkRecord(BaseModel):
@@ -114,6 +215,7 @@ class VectorChunkRecord(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
     def model_post_init(self, __context: Any) -> None:
+        self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
         if not self.content_sha256:
             self.content_sha256 = compute_sha256(self.text)
         if self.native_embedding and not self.native_embedding_dim:
@@ -121,10 +223,18 @@ class VectorChunkRecord(BaseModel):
 
 
 class OntologyClassDef(BaseModel):
-    """Terminological Box (TBox) Class Definition with cross-KB alignment provenance."""
+    """Terminological Box (TBox) Class Definition with cross-KB alignment & Domain/Subdomain provenance."""
 
     class_name: str
     upper_category: UpperOntologyCategory
+    domain_path: str = Field(
+        default="",
+        description="Optional enterprise domain or domain/subdomain path owning/specializing this class (e.g. 'finance/treasury').",
+    )
+    parent_class: str | None = Field(
+        default=None,
+        description="Optional parent ontology class (`rdfs:subClassOf` / OKF `extends`) when a subdomain specializes a parent domain class.",
+    )
     description: str = ""
     synonyms: list[str] = Field(default_factory=list)
     required_properties: list[str] = Field(default_factory=list)
@@ -133,11 +243,19 @@ class OntologyClassDef(BaseModel):
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
     status: OntologyStatus = OntologyStatus.APPROVED
 
+    def model_post_init(self, __context: Any) -> None:
+        if self.domain_path:
+            self.domain_path = normalize_domain_path(self.domain_path)
+
 
 class OntologyRelationDef(BaseModel):
     """Terminological Box (TBox) Object Property / Predicate Rule."""
 
     predicate: str
+    domain_path: str = Field(
+        default="",
+        description="Optional enterprise domain or domain/subdomain path defining this predicate.",
+    )
     domain_classes: list[str] = Field(default_factory=list)
     range_classes: list[str] = Field(default_factory=list)
     description: str = ""
@@ -149,6 +267,10 @@ class OntologyRelationDef(BaseModel):
     support_chunk_count: int = 1
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
     status: OntologyStatus = OntologyStatus.APPROVED
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.domain_path:
+            self.domain_path = normalize_domain_path(self.domain_path)
 
 
 class OntologyAuditEntry(BaseModel):
@@ -207,11 +329,11 @@ class EnterpriseCompiledTBox(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
     def resolve_class(self, raw_class_name: str) -> str:
-        norm = raw_class_name.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
-        return self.class_alias_to_canonical.get(norm, raw_class_name.strip())
+        norm = re.sub(r"[^a-z0-9]", "", raw_class_name.strip().lower())
+        return self.class_alias_to_canonical.get(norm, normalize_ontology_class_name(raw_class_name))
 
     def resolve_predicate(self, raw_predicate: str) -> str:
-        norm = raw_predicate.strip().upper().replace(" ", "_").replace("-", "_")
+        norm = normalize_ontology_predicate(raw_predicate)
         return self.relation_alias_to_canonical.get(norm, norm)
 
 
@@ -264,6 +386,10 @@ class KGEntityNode(BaseModel):
     canonical_name: str
     ontology_class: str
     upper_category: UpperOntologyCategory
+    domain_path: str = Field(
+        default="",
+        description="Optional enterprise domain or domain/subdomain path (e.g. 'finance', 'finance/treasury').",
+    )
     aliases: list[str] = Field(default_factory=list)
     summary: str = ""
     properties: dict[str, Any] = Field(default_factory=dict)
@@ -275,6 +401,12 @@ class KGEntityNode(BaseModel):
     governance_bucket: OntologyStatus = OntologyStatus.APPROVED
     embedding: list[float] = Field(default_factory=list)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+    def model_post_init(self, __context: Any) -> None:
+        raw_dom = self.domain_path or str(self.properties.get("domain_path") or "")
+        if raw_dom:
+            self.domain_path = normalize_domain_path(raw_dom)
+            self.properties.setdefault("domain_path", self.domain_path)
 
 
 class KGRelationEdge(BaseModel):
@@ -445,6 +577,7 @@ class EntitySearchRequest(BaseModel):
     tenant_id: str = "enterprise_default"
     query: str
     ontology_class_filter: str | None = None
+    domain_filter: list[str] | None = None
     top_k: int = Field(default=8, ge=1, le=50)
     include_quarantined: bool = False
     caller_acl_groups: list[str] | None = None
@@ -455,6 +588,7 @@ class EntitySearchMatch(BaseModel):
     canonical_name: str
     ontology_class: str
     upper_category: UpperOntologyCategory
+    domain_path: str = ""
     aliases: list[str] = Field(default_factory=list)
     source_kb_ids: list[str] = Field(default_factory=list)
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])

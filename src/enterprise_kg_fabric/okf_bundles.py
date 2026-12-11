@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from .catalog_ingestor import DataPlatformCatalogIngestor
 from .models import (
+    SHARED_TENANT_ID,
     EnterpriseCompiledTBox,
     KGEntityNode,
     KGRelationEdge,
@@ -28,7 +29,10 @@ from .models import (
     OntologyRelationDef,
     OntologyStatus,
     RawDocumentInput,
+    RetrievedChunkContext,
     UpperOntologyCategory,
+    domain_matches_filter,
+    normalize_domain_path,
     utc_now_iso,
 )
 from .ontology_governance import CORE_META_CLASSES, _is_acl_visible, _NoAliasSafeLoader
@@ -36,6 +40,36 @@ from .schema_ontology_inducer import RelationalSchemaOntologyInducer, TableArche
 
 MAX_OKF_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap across uncompressed bundle files
 MAX_OKF_BUNDLE_FILES = 1000
+
+_OKF_CROSS_BUNDLE_URI_RE = re.compile(r"^okf://([A-Za-z0-9._-]+)/(.+)$", re.I)
+_STRUCTURAL_OKF_DIRS: frozenset[str] = frozenset(
+    {
+        "concepts",
+        "services",
+        "ledgers",
+        "playbooks",
+        "protocols",
+        "cohorts",
+        "metrics",
+        "limits",
+        "desks",
+        "tables",
+        "policies",
+        "entities",
+        "topics",
+        "runbooks",
+        "models",
+        "agreements",
+        "controls",
+        "systems",
+        "actors",
+        "events",
+        "invoices",
+        "customers",
+        "counterparties",
+        "facilities",
+    }
+)
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)(.*)\Z", re.S)
 _FENCED_CODE_RE = re.compile(r"(?:```.*?```|~~~.*?~~~)", re.S)
@@ -104,9 +138,17 @@ class OKFBundleIngestionRequest(BaseModel):
     tenant_id: str = "enterprise_default"
     kb_id: str = "kb_okf_bundle"
     bundle_id: str = ""
+    domain_path: str = Field(
+        default="",
+        description="Optional enterprise domain or domain/subdomain path (e.g. 'finance', 'finance/treasury') applied as default domain scope.",
+    )
+    shared_across_tenants: bool = Field(
+        default=False,
+        description="When True (platform_admin only), publishes this OKF bundle into the cross-tenant '__shared__' KB scope.",
+    )
     files: dict[str, str] | None = Field(
         default=None,
-        description="Mapping of relative bundle POSIX paths (e.g. 'index.md', 'services/router.md') to UTF-8 Markdown.",
+        description="Mapping of relative bundle POSIX paths (e.g. 'index.md', 'domains/finance/treasury/index.md') to UTF-8 Markdown.",
     )
     zip_base64: str | None = Field(
         default=None,
@@ -114,7 +156,7 @@ class OKFBundleIngestionRequest(BaseModel):
     )
     builtin_bundle: str | None = Field(
         default=None,
-        description="Optional built-in starter domain bundle name ('payments_sre', 'healthcare_clinical', 'financial_risk').",
+        description="Optional built-in starter domain bundle name ('payments_sre', 'healthcare_clinical', 'financial_risk', 'enterprise_finance').",
     )
     stage_as_proposal: bool = Field(
         default=True,
@@ -128,6 +170,14 @@ class OKFBundleIngestionRequest(BaseModel):
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
 
+    def model_post_init(self, __context: Any) -> None:
+        if self.domain_path:
+            self.domain_path = normalize_domain_path(self.domain_path)
+        if self.shared_across_tenants:
+            self.tenant_id = SHARED_TENANT_ID
+        elif self.tenant_id == SHARED_TENANT_ID:
+            self.shared_across_tenants = True
+
 
 class OKFBundleIngestionReport(BaseModel):
     tenant_id: str
@@ -137,13 +187,16 @@ class OKFBundleIngestionReport(BaseModel):
     okf_version: str = "0.2"
     staged_as_proposal: bool
     proposal_id: str | None = None
+    domain_paths_discovered: list[str] = Field(default_factory=list)
     concept_files_parsed: int = 0
     ignored_non_okf_files: int = 0
     log_entries_parsed: int = 0
     domain_classes_induced: int = 0
     domain_relations_induced: int = 0
+    subclass_relations_induced: int = 0
     entities_staged: int = 0
     relationships_resolved: int = 0
+    cross_bundle_links_resolved: int = 0
     cross_plane_resource_bridges: int = 0
     unresolved_links: list[str] = Field(default_factory=list)
     documents_ingested: int = 0
@@ -154,6 +207,9 @@ class OKFBundleExportResponse(BaseModel):
     okf_version: str = "0.2"
     tenant_id: str
     tbox_version: str
+    domain_prefix: str = ""
+    kb_ids: list[str] = Field(default_factory=list)
+    domain_paths: list[str] = Field(default_factory=list)
     file_count: int
     files: dict[str, str]
 
@@ -425,6 +481,183 @@ verified:
 Operates under [sovereign-cva-limit](../limits/sovereign-cva-limit.md).
 """,
     },
+    "enterprise_finance": {
+        "index.md": """---
+okf_version: "0.2"
+id: okf_enterprise_finance
+title: Enterprise Finance Multi-Subdomain Bundle
+description: Hierarchical Finance domain ontology spanning Billing and Treasury subdomains.
+---
+
+# Enterprise Finance Knowledge Bundle
+
+- [Finance Core Domain](domains/finance/index.md)
+- [Finance / Billing Subdomain](domains/finance/billing/index.md)
+- [Finance / Treasury Subdomain](domains/finance/treasury/index.md)
+""",
+        "domains/finance/index.md": """---
+okf_version: "0.2"
+domain: finance
+title: Finance Core Domain
+description: Shared corporate finance classes inherited across Billing, Accounting, and Treasury.
+types:
+  Customer:
+    upper_category: p:ActorOrOrg
+    description: Legal corporate or institutional customer entity transacting with the enterprise.
+    required_properties: [legal_country]
+  SettlementAccount:
+    upper_category: p:SystemOrAsset
+    description: Regulated cash or clearing account receiving settled funds.
+relations:
+  SETTLES_TO_ACCOUNT:
+    domain_classes: [Customer]
+    range_classes: [SettlementAccount]
+    description: Default cash clearing account assigned to a customer or counterparty.
+---
+
+# Finance Core Domain
+
+Parent domain for [billing](billing/index.md) and [treasury](treasury/index.md).
+- [euroclear-main-account](accounts/euroclear-main-account.md)
+""",
+        "domains/finance/accounts/euroclear-main-account.md": """---
+type: SettlementAccount
+domain: finance
+title: euroclear-main-account
+description: Primary EUR institutional clearing account at Euroclear Brussels.
+status: active
+verified:
+  by: corporate-finance-ops
+---
+
+# euroclear-main-account
+
+Primary EUR settlement account shared across enterprise billing and sovereign treasury operations.
+""",
+        "domains/finance/billing/index.md": """---
+okf_version: "0.2"
+domain: finance/billing
+title: Commercial Billing Subdomain
+description: Enterprise invoicing and commercial accounts receivable.
+types:
+  CommercialInvoice:
+    upper_category: p:DataOrArtifact
+    description: Issued commercial receivable invoice governed by payment terms.
+relations:
+  BILLED_TO_CUSTOMER:
+    domain_classes: [CommercialInvoice]
+    range_classes: [Customer]
+    description: Links a commercial invoice to the billed customer account.
+    is_functional: true
+---
+
+# Commercial Billing Subdomain
+
+- [acme-emea-corp](customers/acme-emea-corp.md)
+- [inv-2026-8840](invoices/inv-2026-8840.md)
+""",
+        "domains/finance/billing/customers/acme-emea-corp.md": """---
+type: Customer
+domain: finance/billing
+title: acme-emea-corp
+description: Commercial EMEA enterprise SaaS customer billed quarterly in EUR.
+legal_country: "DE"
+status: active
+verified:
+  by: billing-operations
+relations:
+  - type: settles_to_account
+    target: ../../accounts/euroclear-main-account.md
+---
+
+# acme-emea-corp
+
+Settles EUR commercial receivables into [euroclear-main-account](../../accounts/euroclear-main-account.md).
+""",
+        "domains/finance/billing/invoices/inv-2026-8840.md": """---
+type: CommercialInvoice
+domain: finance/billing
+title: inv-2026-8840
+description: Q4 enterprise platform subscription invoice for acme-emea-corp.
+status: active
+verified:
+  by: billing-operations
+relations:
+  - type: billed_to_customer
+    target: ../customers/acme-emea-corp.md
+---
+
+# inv-2026-8840
+
+Issued to [acme-emea-corp](../customers/acme-emea-corp.md) on Net-30 terms.
+""",
+        "domains/finance/treasury/index.md": """---
+okf_version: "0.2"
+domain: finance/treasury
+title: Institutional Treasury & Liquidity Subdomain
+description: Specializes Finance Customer into SovereignCounterparty with intraday repo liquidity facilities.
+types:
+  SovereignCounterparty:
+    extends: Customer
+    description: Central bank or sovereign wealth counterparty eligible for repo liquidity facilities.
+    required_properties: [sovereign_rating]
+  LiquidityFacility:
+    upper_category: p:PolicyOrStandard
+    description: Committed intraday repo or central-bank collateralized liquidity line.
+relations:
+  BACKED_BY_FACILITY:
+    domain_classes: [SovereignCounterparty]
+    range_classes: [LiquidityFacility]
+    description: Intraday liquidity facility backing sovereign settlement obligations.
+---
+
+# Institutional Treasury & Liquidity Subdomain
+
+- [nordic-sovereign-fund](counterparties/nordic-sovereign-fund.md)
+- [ecb-intraday-repo-line](facilities/ecb-intraday-repo-line.md)
+""",
+        "domains/finance/treasury/counterparties/nordic-sovereign-fund.md": """---
+type: SovereignCounterparty
+domain: finance/treasury
+title: nordic-sovereign-fund
+description: AAA-rated sovereign wealth counterparty settling repo trades in EUR.
+legal_country: "NO"
+sovereign_rating: AAA
+status: active
+verified:
+  by: treasury-risk-committee
+relations:
+  - type: settles_to_account
+    target: ../../accounts/euroclear-main-account.md
+  - type: backed_by_facility
+    target: ../facilities/ecb-intraday-repo-line.md
+---
+
+# nordic-sovereign-fund
+
+Clears through [euroclear-main-account](../../accounts/euroclear-main-account.md) under
+[ecb-intraday-repo-line](../facilities/ecb-intraday-repo-line.md).
+""",
+        "domains/finance/treasury/facilities/ecb-intraday-repo-line.md": """---
+type: LiquidityFacility
+domain: finance/treasury
+title: ecb-intraday-repo-line
+description: EUR 500M collateralized intraday repo liquidity line with Eurosystem counterparties.
+status: active
+verified:
+  by: group-treasurer
+---
+
+# ecb-intraday-repo-line
+
+Provides intraday collateralized liquidity for [nordic-sovereign-fund](../counterparties/nordic-sovereign-fund.md).
+""",
+        "log.md": """# Knowledge Bundle Change Log
+
+## 2026-12-11
+- Added hierarchical `finance`, `finance/billing`, and `finance/treasury` OKF domain bundle.
+""",
+    },
 }
 
 
@@ -684,14 +917,133 @@ def _extract_prose_links_with_headings(markdown_body: str) -> list[tuple[str, st
 # ---------------------------------------------------------------------------
 
 
+def _resolve_cross_bundle_okf_target(
+    raw_target: str,
+    current_bundle_id: str,
+    concepts_by_key: dict[str, dict[str, Any]],
+    name_to_key: dict[str, str],
+    existing_by_bundle_path: dict[tuple[str, str], KGEntityNode],
+    existing_by_name: dict[str, KGEntityNode],
+    draft: EnterpriseCompiledTBox,
+    kb_id: str,
+    explicit_target_type: str = "",
+    explicit_target_title: str = "",
+) -> dict[str, Any] | None:
+    m = _OKF_CROSS_BUNDLE_URI_RE.match(raw_target.strip())
+    if not m:
+        return None
+    tgt_bundle = m.group(1).strip()
+    tgt_rel_raw = m.group(2).split("#", 1)[0].split("?", 1)[0].strip()
+    if not tgt_rel_raw:
+        return None
+    norm_rel = _normalize_bundle_path(tgt_rel_raw)
+    tgt_key = _concept_key_from_path(norm_rel)
+    tgt_stem = posixpath.basename(tgt_key)
+
+    if tgt_bundle.lower() == current_bundle_id.lower():
+        if tgt_key in concepts_by_key:
+            return concepts_by_key[tgt_key]
+        by_n = name_to_key.get(tgt_stem.lower())
+        if by_n and by_n in concepts_by_key:
+            return concepts_by_key[by_n]
+
+    ex_ent = (
+        existing_by_bundle_path.get((tgt_bundle.lower(), tgt_key.lower()))
+        or existing_by_bundle_path.get((tgt_bundle.lower(), tgt_stem.lower()))
+        or existing_by_name.get(explicit_target_title.strip().lower() if explicit_target_title.strip() else "")
+        or existing_by_name.get(tgt_stem.lower())
+    )
+    if ex_ent is not None:
+        return {
+            "entity_name": ex_ent.canonical_name,
+            "class_name": ex_ent.ontology_class,
+            "acl_groups": list(ex_ent.acl_groups),
+            "concept_key": f"okf://{tgt_bundle}/{tgt_key}",
+            "is_cross_bundle": True,
+        }
+
+    if explicit_target_type.strip():
+        cls_name = draft.resolve_class(_normalize_okf_type_name(explicit_target_type))
+        if cls_name not in draft.classes and cls_name not in CORE_META_CLASSES:
+            draft.classes[cls_name] = OntologyClassDef(
+                class_name=cls_name,
+                upper_category=_resolve_upper_category(None, cls_name),
+                description=f"Referenced via cross-bundle OKF link '{raw_target.strip()}'.",
+                source_kb_ids=[kb_id],
+            )
+        return {
+            "entity_name": explicit_target_title.strip() or tgt_stem,
+            "class_name": cls_name,
+            "acl_groups": None,
+            "concept_key": f"okf://{tgt_bundle}/{tgt_key}",
+            "is_cross_bundle": True,
+        }
+    return None
+
+
+def _infer_concept_domain_path(
+    rel_path: str,
+    fm: dict[str, Any],
+    cls_name: str,
+    dir_to_domain: dict[str, str],
+    root_domain: str,
+    draft: EnterpriseCompiledTBox,
+) -> str:
+    explicit_dom = fm.get("domain") or fm.get("domain_path")
+    if isinstance(explicit_dom, str) and explicit_dom.strip():
+        return normalize_domain_path(explicit_dom)
+
+    cls_slug = re.sub(r"[^a-z0-9._-]+", "-", cls_name.strip().lower()).strip("-")
+    cls_norm = re.sub(r"[^a-z0-9]+", "", cls_name.strip().lower())
+
+    def _is_structural_seg(seg: str) -> bool:
+        s_low = seg.strip().lower()
+        s_flat = re.sub(r"[^a-z0-9]+", "", s_low)
+        return (
+            s_low in _STRUCTURAL_OKF_DIRS
+            or s_low == cls_slug
+            or s_flat == cls_norm
+            or s_flat == f"{cls_norm}s"
+        )
+
+    parent_dir = posixpath.dirname(rel_path)
+    probe = parent_dir
+    while probe:
+        if probe in dir_to_domain:
+            base_dom = dir_to_domain[probe]
+            rem = parent_dir[len(probe) :].lstrip("/")
+            extra_segs = [s for s in rem.split("/") if s and not _is_structural_seg(s)]
+            joined = "/".join([p for p in [base_dom, *extra_segs] if p])
+            return normalize_domain_path(joined)
+        probe = posixpath.dirname(probe)
+
+    if rel_path.startswith("domains/"):
+        rem_dir = posixpath.dirname(rel_path[len("domains/") :])
+        dom_segs: list[str] = []
+        for seg in rem_dir.split("/"):
+            if not seg or _is_structural_seg(seg):
+                break
+            dom_segs.append(seg)
+        if dom_segs:
+            return normalize_domain_path("/".join(dom_segs))
+
+    if root_domain:
+        return root_domain
+    if cls_name in draft.classes and draft.classes[cls_name].domain_path:
+        return draft.classes[cls_name].domain_path
+    return ""
+
+
 def compile_okf_bundle(
     files: dict[str, str],
     base_tbox: EnterpriseCompiledTBox,
     tenant_id: str,
     kb_id: str,
     bundle_id_override: str = "",
+    domain_path_override: str = "",
     default_acl_groups: Sequence[str] = ("public",),
     quarantine_unverified_generated: bool = True,
+    existing_entities: dict[str, KGEntityNode] | None = None,
 ) -> tuple[
     EnterpriseCompiledTBox,
     list[RawDocumentInput],
@@ -699,13 +1051,14 @@ def compile_okf_bundle(
 ]:
     """
     Compiles a validated map of `{rel_posix_path: markdown}` into:
-      1. `draft_tbox`: cloned `EnterpriseCompiledTBox` enriched with bundle `types`, `relations`,
-         and emergent `type:` classes / link predicates (without mutating `base_tbox`).
-      2. `docs`: `RawDocumentInput` records carrying both full Markdown prose and deterministic
-         `structured_entities` + `structured_triples`.
+      1. `draft_tbox`: cloned `EnterpriseCompiledTBox` enriched with root & nested domain/subdomain
+         `index.md` `types` (including `extends:` class specialization), `relations`, and emergent concepts.
+      2. `docs`: `RawDocumentInput` records stamped with hierarchical `domain_tag` / `domain_path`,
+         full Markdown prose, and deterministic `structured_entities` + `structured_triples`.
       3. `stats`: counts & metadata for `OKFBundleIngestionReport`.
     """
     base_acls = [str(g).strip() for g in (default_acl_groups or ["public"]) if str(g).strip()] or ["public"]
+    norm_domain_override = normalize_domain_path(domain_path_override)
     draft = base_tbox.model_copy(deep=True)
     cat_classes, cat_relations = DataPlatformCatalogIngestor.get_catalog_tbox_definitions()
     for cname, cdef in cat_classes.items():
@@ -713,65 +1066,177 @@ def compile_okf_bundle(
     for rname, rdef in cat_relations.items():
         draft.relations.setdefault(rname, rdef.model_copy(deep=True))
 
-    # 1. Inspect root `index.md` and `log.md`
-    index_fm: dict[str, Any] = {}
+    existing_by_bundle_path: dict[tuple[str, str], KGEntityNode] = {}
+    existing_by_name: dict[str, KGEntityNode] = {}
+    for ex_ent in (existing_entities or {}).values():
+        if ex_ent.governance_bucket == OntologyStatus.DEPRECATED:
+            continue
+        existing_by_name.setdefault(ex_ent.canonical_name.lower(), ex_ent)
+        b_id_prop = str(ex_ent.properties.get("okf_bundle_id") or "").strip().lower()
+        p_prop = str(ex_ent.properties.get("okf_path") or "").strip().lower()
+        if b_id_prop and p_prop:
+            p_key = _concept_key_from_path(p_prop)
+            existing_by_bundle_path[(b_id_prop, p_key)] = ex_ent
+            existing_by_bundle_path.setdefault((b_id_prop, posixpath.basename(p_key)), ex_ent)
+
+    # 1. Inspect root `index.md`, nested `<domain>/<subdomain>/index.md` maps, and `log.md`
+    index_paths = sorted(
+        [p for p in files if posixpath.basename(p).lower() == "index.md"],
+        key=lambda p: (0 if p == "index.md" else 1, p.count("/"), p),
+    )
+    root_index_fm: dict[str, Any] = {}
     if "index.md" in files:
         parsed_idx, _ = _split_frontmatter(files["index.md"], "index.md")
-        index_fm = parsed_idx or {}
+        root_index_fm = parsed_idx or {}
 
-    okf_version = str(index_fm.get("okf_version") or index_fm.get("version") or "0.2").strip()
+    okf_version = str(root_index_fm.get("okf_version") or root_index_fm.get("version") or "0.2").strip()
     bundle_id = (
         bundle_id_override.strip()
-        or str(index_fm.get("id") or index_fm.get("bundle_id") or "").strip()
+        or str(root_index_fm.get("id") or root_index_fm.get("bundle_id") or "").strip()
         or f"okf_{kb_id}"
     )
-    bundle_title = str(index_fm.get("title") or bundle_id).strip()
+    bundle_title = str(root_index_fm.get("title") or bundle_id).strip()
+    root_domain = normalize_domain_path(
+        str(root_index_fm.get("domain") or root_index_fm.get("domain_path") or norm_domain_override)
+    )
 
     log_entries = 0
-    if "log.md" in files:
-        log_entries = len(re.findall(r"^##\s+\S+", files["log.md"], flags=re.M))
+    for lpath in [p for p in files if posixpath.basename(p).lower() == "log.md"]:
+        log_entries += len(re.findall(r"^##\s+\S+", files[lpath], flags=re.M))
 
     induced_classes: set[str] = set()
     induced_relations: set[str] = set()
+    discovered_domains: set[str] = {root_domain} if root_domain else set()
+    dir_to_domain: dict[str, str] = {}
+    parsed_indexes: list[tuple[str, str, dict[str, Any]]] = []
+    pending_extends: list[tuple[str, str, bool]] = []
+    subclass_relations_induced = 0
 
-    # Optional explicit TBox `types:` and `relations:` declarations in root `index.md`
-    raw_types_decl = index_fm.get("types")
-    if isinstance(raw_types_decl, dict):
-        for raw_tname, tspec in raw_types_decl.items():
-            cls_name = _normalize_okf_type_name(str(raw_tname))
-            if cls_name in CORE_META_CLASSES:
-                raise ValueError(f"OKF bundle `types` cannot redefine core catalog class '{cls_name}'.")
-            spec = tspec if isinstance(tspec, dict) else {}
-            syns = [str(s).strip() for s in (spec.get("synonyms") or []) if isinstance(spec.get("synonyms"), list) and str(s).strip()]
-            req_props = [
-                str(p).strip()
-                for p in (spec.get("required_properties") or [])
-                if isinstance(spec.get("required_properties"), list) and str(p).strip()
-            ]
-            raw_stat = str(spec.get("status", "active")).strip().lower()
-            c_status = (
-                OntologyStatus.DEPRECATED
-                if raw_stat == "deprecated"
-                else (OntologyStatus.QUARANTINED_CANDIDATE if raw_stat in {"draft", "candidate"} else OntologyStatus.APPROVED)
-            )
-            cdef = OntologyClassDef(
-                class_name=cls_name,
-                upper_category=_resolve_upper_category(spec.get("upper_category"), cls_name),
-                description=str(spec.get("description") or f"OKF domain class '{cls_name}' from bundle '{bundle_title}'."),
-                synonyms=syns,
-                required_properties=req_props,
+    for idx_path in index_paths:
+        fm_i, _ = _split_frontmatter(files[idx_path], idx_path)
+        idx_fm = fm_i or {}
+        idx_dir = posixpath.dirname(idx_path)
+        raw_idx_dom = idx_fm.get("domain") or idx_fm.get("domain_path")
+        if isinstance(raw_idx_dom, str) and raw_idx_dom.strip():
+            idx_dom = normalize_domain_path(raw_idx_dom)
+        elif idx_dir:
+            rel_dom_dir = idx_dir[len("domains/") :] if idx_dir.startswith("domains/") else idx_dir
+            idx_dom = normalize_domain_path(rel_dom_dir)
+        else:
+            idx_dom = root_domain
+        if idx_dir and idx_dom:
+            dir_to_domain[idx_dir] = idx_dom
+        if idx_dom:
+            discovered_domains.add(idx_dom)
+        parsed_indexes.append((idx_path, idx_dom, idx_fm))
+
+        raw_types_decl = idx_fm.get("types")
+        if isinstance(raw_types_decl, dict):
+            for raw_tname, tspec in raw_types_decl.items():
+                cls_name = _normalize_okf_type_name(str(raw_tname))
+                if cls_name in CORE_META_CLASSES:
+                    raise ValueError(f"OKF bundle `types` cannot redefine core catalog class '{cls_name}'.")
+                spec = tspec if isinstance(tspec, dict) else {}
+                syns = [
+                    str(s).strip()
+                    for s in (spec.get("synonyms") or [])
+                    if isinstance(spec.get("synonyms"), list) and str(s).strip()
+                ]
+                req_props = [
+                    str(p).strip()
+                    for p in (spec.get("required_properties") or [])
+                    if isinstance(spec.get("required_properties"), list) and str(p).strip()
+                ]
+                raw_extends = str(
+                    spec.get("extends") or spec.get("parent_class") or spec.get("subclass_of") or ""
+                ).strip()
+                parent_cls: str | None = None
+                explicit_cat = spec.get("upper_category")
+                if raw_extends:
+                    parent_cls = draft.resolve_class(_normalize_okf_type_name(raw_extends))
+                    pending_extends.append((cls_name, parent_cls, explicit_cat is not None))
+                cls_dom = normalize_domain_path(str(spec.get("domain") or idx_dom or ""))
+                if cls_dom:
+                    discovered_domains.add(cls_dom)
+                raw_stat = str(spec.get("status", "active")).strip().lower()
+                c_status = (
+                    OntologyStatus.DEPRECATED
+                    if raw_stat == "deprecated"
+                    else (
+                        OntologyStatus.QUARANTINED_CANDIDATE
+                        if raw_stat in {"draft", "candidate"}
+                        else OntologyStatus.APPROVED
+                    )
+                )
+                upper_cat = (
+                    draft.classes[parent_cls].upper_category
+                    if (explicit_cat is None and parent_cls and parent_cls in draft.classes)
+                    else _resolve_upper_category(explicit_cat, cls_name)
+                )
+                cdef = OntologyClassDef(
+                    class_name=cls_name,
+                    upper_category=upper_cat,
+                    domain_path=cls_dom,
+                    parent_class=parent_cls,
+                    description=str(
+                        spec.get("description")
+                        or f"OKF domain class '{cls_name}' from bundle '{bundle_title}'."
+                    ),
+                    synonyms=syns,
+                    required_properties=req_props,
+                    source_kb_ids=[kb_id],
+                    confidence=0.98,
+                    status=c_status,
+                )
+                draft.classes[cls_name] = cdef
+                for syn in [cls_name, *syns]:
+                    norm = syn.lower().replace(" ", "").replace("_", "").replace("-", "")
+                    if norm:
+                        draft.class_alias_to_canonical[norm] = cls_name
+                induced_classes.add(cls_name)
+
+    # Second pass on `extends:` specializations so parent required_properties & upper_category propagate regardless of file order
+    for child_cls, raw_parent, had_explicit_cat in pending_extends:
+        parent_cls = draft.resolve_class(raw_parent)
+        child_def = draft.classes[child_cls]
+        child_def.parent_class = parent_cls
+        if parent_cls not in draft.classes and parent_cls not in CORE_META_CLASSES:
+            draft.classes[parent_cls] = OntologyClassDef(
+                class_name=parent_cls,
+                upper_category=child_def.upper_category,
+                description=f"Parent class of '{child_cls}' referenced via OKF `extends`.",
                 source_kb_ids=[kb_id],
-                confidence=0.98,
-                status=c_status,
             )
-            draft.classes[cls_name] = cdef
-            for syn in [cls_name, *syns]:
-                norm = syn.lower().replace(" ", "").replace("_", "").replace("-", "")
-                if norm:
-                    draft.class_alias_to_canonical[norm] = cls_name
-            induced_classes.add(cls_name)
+            induced_classes.add(parent_cls)
+        parent_def = draft.classes.get(parent_cls)
+        if parent_def is not None:
+            if not had_explicit_cat:
+                child_def.upper_category = parent_def.upper_category
+            for p_req in parent_def.required_properties:
+                if p_req not in child_def.required_properties:
+                    child_def.required_properties.append(p_req)
+        if "SUBCLASS_OF" not in draft.relations:
+            draft.relations["SUBCLASS_OF"] = OntologyRelationDef(
+                predicate="SUBCLASS_OF",
+                domain_classes=[child_cls],
+                range_classes=[parent_cls],
+                description="Subdomain ontology class specialization (`rdfs:subClassOf` / OKF `extends`).",
+                is_transitive=True,
+                source_kb_ids=[kb_id],
+                confidence=1.0,
+                status=OntologyStatus.APPROVED,
+            )
+            draft.relation_alias_to_canonical["SUBCLASS_OF"] = "SUBCLASS_OF"
+            induced_relations.add("SUBCLASS_OF")
+        else:
+            sub_rel = draft.relations["SUBCLASS_OF"]
+            if child_cls not in sub_rel.domain_classes:
+                sub_rel.domain_classes.append(child_cls)
+            if parent_cls not in sub_rel.range_classes:
+                sub_rel.range_classes.append(parent_cls)
+        subclass_relations_induced += 1
 
-    # 2. First pass over non-reserved `.md` files: validate frontmatter `type` & index concept paths
+    # 2. First pass over non-reserved `.md` files: validate frontmatter `type`, resolve `domain_path`, & index concept paths
     concepts_by_key: dict[str, dict[str, Any]] = {}
     name_to_key: dict[str, str] = {}
     ignored_non_okf = 0
@@ -790,6 +1255,17 @@ def compile_okf_bundle(
         raw_type_norm = raw_type.strip().lower().replace(" ", "").replace("_", "").replace("-", "")
         if cls_name not in draft.classes and raw_type_norm in draft.class_alias_to_canonical:
             cls_name = draft.class_alias_to_canonical[raw_type_norm]
+
+        concept_domain = _infer_concept_domain_path(
+            rel_path=rel_path,
+            fm=fm,
+            cls_name=cls_name,
+            dir_to_domain=dir_to_domain,
+            root_domain=root_domain,
+            draft=draft,
+        )
+        if concept_domain:
+            discovered_domains.add(concept_domain)
 
         # Enforce per-file ACL narrowing against `base_acls`
         if isinstance(fm.get("acl_groups"), list) and fm["acl_groups"]:
@@ -821,6 +1297,7 @@ def compile_okf_bundle(
             draft.classes[cls_name] = OntologyClassDef(
                 class_name=cls_name,
                 upper_category=_resolve_upper_category(fm.get("upper_category"), cls_name),
+                domain_path=concept_domain,
                 description=f"Induced from OKF concept type '{raw_type.strip()}' in bundle '{bundle_title}'.",
                 synonyms=[raw_type.strip()] if raw_type.strip() != cls_name else [],
                 source_kb_ids=[kb_id],
@@ -837,12 +1314,13 @@ def compile_okf_bundle(
                     draft.class_alias_to_canonical[norm] = cls_name
             induced_classes.add(cls_name)
         elif cls_name in draft.classes and cls_name not in CORE_META_CLASSES:
-            # Upgrade a candidate class to APPROVED if at least one active/verified concept uses it
             if (
                 draft.classes[cls_name].status == OntologyStatus.QUARANTINED_CANDIDATE
                 and ent_status == OntologyStatus.APPROVED
             ):
                 draft.classes[cls_name].status = OntologyStatus.APPROVED
+            if concept_domain and not draft.classes[cls_name].domain_path:
+                draft.classes[cls_name].domain_path = concept_domain
 
         ckey = _concept_key_from_path(rel_path)
         stem = posixpath.basename(ckey)
@@ -854,6 +1332,7 @@ def compile_okf_bundle(
             "concept_key": ckey,
             "entity_name": entity_name,
             "class_name": cls_name,
+            "domain_path": concept_domain,
             "description": desc,
             "frontmatter": fm,
             "body": body,
@@ -864,19 +1343,21 @@ def compile_okf_bundle(
         name_to_key.setdefault(entity_name.lower(), ckey)
         name_to_key.setdefault(stem.lower(), ckey)
 
-    # Register explicit `relations:` from `index.md` AFTER all concept classes exist
-    raw_rels_decl = index_fm.get("relations")
-    if isinstance(raw_rels_decl, dict):
+    # Register explicit `relations:` from root & nested `index.md` files AFTER all concept classes exist
+    for _idx_path, idx_dom, idx_fm in parsed_indexes:
+        raw_rels_decl = idx_fm.get("relations")
+        if not isinstance(raw_rels_decl, dict):
+            continue
         for raw_pname, rspec in raw_rels_decl.items():
             pred = _normalize_predicate_name(str(raw_pname))
             spec = rspec if isinstance(rspec, dict) else {}
             doms = [
-                _normalize_okf_type_name(str(c))
+                draft.resolve_class(_normalize_okf_type_name(str(c)))
                 for c in (spec.get("domain_classes") or [])
                 if isinstance(spec.get("domain_classes"), list) and str(c).strip()
             ]
             rngs = [
-                _normalize_okf_type_name(str(c))
+                draft.resolve_class(_normalize_okf_type_name(str(c)))
                 for c in (spec.get("range_classes") or [])
                 if isinstance(spec.get("range_classes"), list) and str(c).strip()
             ]
@@ -885,6 +1366,7 @@ def compile_okf_bundle(
                     draft.classes[ref_c] = OntologyClassDef(
                         class_name=ref_c,
                         upper_category=_resolve_upper_category(None, ref_c),
+                        domain_path=idx_dom,
                         description=f"Referenced by OKF relation '{pred}' in bundle '{bundle_title}'.",
                         source_kb_ids=[kb_id],
                     )
@@ -894,11 +1376,15 @@ def compile_okf_bundle(
                 for s in (spec.get("synonyms") or [])
                 if isinstance(spec.get("synonyms"), list) and str(s).strip()
             ]
+            rel_dom = normalize_domain_path(str(spec.get("domain") or idx_dom or ""))
             draft.relations[pred] = OntologyRelationDef(
                 predicate=pred,
+                domain_path=rel_dom,
                 domain_classes=doms,
                 range_classes=rngs,
-                description=str(spec.get("description") or f"OKF relation '{pred}' from bundle '{bundle_title}'."),
+                description=str(
+                    spec.get("description") or f"OKF relation '{pred}' from bundle '{bundle_title}'."
+                ),
                 synonyms=syns,
                 is_functional=bool(spec.get("is_functional", False)),
                 is_transitive=bool(spec.get("is_transitive", False)),
@@ -912,10 +1398,13 @@ def compile_okf_bundle(
                     draft.relation_alias_to_canonical[norm] = pred
             induced_relations.add(pred)
 
-    def _ensure_relation(pred: str, subj_cls: str, obj_cls: str, conf: float, desc: str) -> None:
+    def _ensure_relation(
+        pred: str, subj_cls: str, obj_cls: str, conf: float, desc: str, dom_path: str = ""
+    ) -> None:
         if pred not in draft.relations:
             draft.relations[pred] = OntologyRelationDef(
                 predicate=pred,
+                domain_path=dom_path,
                 domain_classes=[subj_cls],
                 range_classes=[obj_cls],
                 description=desc,
@@ -932,9 +1421,10 @@ def compile_okf_bundle(
             if obj_cls not in rdef.range_classes and rdef.range_classes:
                 rdef.range_classes.append(obj_cls)
 
-    # 3. Second pass: resolve `relations:`, `sources:`, `resource:` bridges, and prose Markdown links
+    # 3. Second pass: resolve `relations:`, `sources:`, `resource:` bridges, cross-bundle `okf://`, and prose Markdown links
     docs: list[RawDocumentInput] = []
     relationships_resolved = 0
+    cross_bundle_links = 0
     cross_plane_bridges = 0
     unresolved_links: list[str] = []
 
@@ -943,6 +1433,8 @@ def compile_okf_bundle(
         "title",
         "name",
         "id",
+        "domain",
+        "domain_path",
         "description",
         "relations",
         "sources",
@@ -955,9 +1447,12 @@ def compile_okf_bundle(
         rel_path = cinfo["rel_path"]
         subj_name = cinfo["entity_name"]
         subj_cls = cinfo["class_name"]
+        c_dom = cinfo["domain_path"]
         conf = float(cinfo["confidence"])
 
         attrs: dict[str, Any] = {"okf_path": ckey, "okf_bundle_id": bundle_id}
+        if c_dom:
+            attrs["domain_path"] = c_dom
         for k, v in fm.items():
             if k not in reserved_fm_keys and isinstance(v, (str, int, float, bool, list, dict)):
                 attrs[str(k)] = v
@@ -987,7 +1482,21 @@ def compile_okf_bundle(
                 if not r_type or not r_tgt:
                     continue
                 pred = draft.resolve_predicate(_normalize_predicate_name(r_type))
-                resolved = _resolve_relative_okf_target(rel_path, r_tgt, concepts_by_key, name_to_key)
+                if r_tgt.lower().startswith("okf://"):
+                    resolved = _resolve_cross_bundle_okf_target(
+                        raw_target=r_tgt,
+                        current_bundle_id=bundle_id,
+                        concepts_by_key=concepts_by_key,
+                        name_to_key=name_to_key,
+                        existing_by_bundle_path=existing_by_bundle_path,
+                        existing_by_name=existing_by_name,
+                        draft=draft,
+                        kb_id=kb_id,
+                        explicit_target_type=str(item.get("target_type") or item.get("object_class") or ""),
+                        explicit_target_title=str(item.get("target_title") or item.get("object") or ""),
+                    )
+                else:
+                    resolved = _resolve_relative_okf_target(rel_path, r_tgt, concepts_by_key, name_to_key)
                 if resolved is None:
                     unresolved_links.append(f"{rel_path} -> {r_tgt}")
                     continue
@@ -999,9 +1508,13 @@ def compile_okf_bundle(
                     obj_cls,
                     conf,
                     f"OKF typed relation {subj_cls} --{pred}--> {obj_cls}.",
+                    dom_path=c_dom,
                 )
                 quals = dict(item.get("qualifiers")) if isinstance(item.get("qualifiers"), dict) else {}
-                quals.setdefault("provenance", "okf_frontmatter_relation")
+                quals.setdefault(
+                    "provenance",
+                    "okf_cross_bundle_relation" if resolved.get("is_cross_bundle") else "okf_frontmatter_relation",
+                )
                 _record_triple(
                     {
                         "subject": subj_name,
@@ -1017,6 +1530,8 @@ def compile_okf_bundle(
                 linked_targets_seen.add((pred, resolved["concept_key"]))
                 linked_targets_seen.add(("*", resolved["concept_key"]))
                 relationships_resolved += 1
+                if resolved.get("is_cross_bundle"):
+                    cross_bundle_links += 1
 
         # 3b. OKF v0.2 `sources:` lineage list
         raw_sources = fm.get("sources")
@@ -1024,7 +1539,19 @@ def compile_okf_bundle(
             for src_ref in raw_sources:
                 if not isinstance(src_ref, str) or not src_ref.strip():
                     continue
-                resolved_src = _resolve_relative_okf_target(rel_path, src_ref, concepts_by_key, name_to_key)
+                if src_ref.strip().lower().startswith("okf://"):
+                    resolved_src = _resolve_cross_bundle_okf_target(
+                        raw_target=src_ref,
+                        current_bundle_id=bundle_id,
+                        concepts_by_key=concepts_by_key,
+                        name_to_key=name_to_key,
+                        existing_by_bundle_path=existing_by_bundle_path,
+                        existing_by_name=existing_by_name,
+                        draft=draft,
+                        kb_id=kb_id,
+                    )
+                else:
+                    resolved_src = _resolve_relative_okf_target(rel_path, src_ref, concepts_by_key, name_to_key)
                 if resolved_src is not None:
                     _ensure_relation(
                         "DERIVED_FROM",
@@ -1032,6 +1559,7 @@ def compile_okf_bundle(
                         resolved_src["class_name"],
                         conf,
                         "OKF v0.2 `sources` lineage dependency.",
+                        dom_path=c_dom,
                     )
                     _record_triple(
                         {
@@ -1048,6 +1576,8 @@ def compile_okf_bundle(
                     linked_targets_seen.add(("DERIVED_FROM", resolved_src["concept_key"]))
                     linked_targets_seen.add(("*", resolved_src["concept_key"]))
                     relationships_resolved += 1
+                    if resolved_src.get("is_cross_bundle"):
+                        cross_bundle_links += 1
                 else:
                     m_res = _RESOURCE_TABLE_FQN_RE.match(src_ref.strip())
                     if m_res:
@@ -1058,6 +1588,7 @@ def compile_okf_bundle(
                             "DataTable",
                             conf,
                             "OKF v0.2 `sources` physical table lineage.",
+                            dom_path=c_dom,
                         )
                         triples.append(
                             {
@@ -1072,7 +1603,9 @@ def compile_okf_bundle(
                         )
                         cross_plane_bridges += 1
                         relationships_resolved += 1
-                    elif not re.match(r"^[a-z][a-z0-9+.-]*://", src_ref.strip(), re.I):
+                    elif src_ref.strip().lower().startswith("okf://") or not re.match(
+                        r"^[a-z][a-z0-9+.-]*://", src_ref.strip(), re.I
+                    ):
                         unresolved_links.append(f"{rel_path} -> {src_ref.strip()}")
 
         # 3c. OKF `resource:` URI bridge to physical warehouse `DataTable`
@@ -1088,6 +1621,7 @@ def compile_okf_bundle(
                         "DataTable",
                         conf,
                         "Bridges an OKF domain concept or runbook to a physical warehouse DataTable.",
+                        dom_path=c_dom,
                     )
                     triples.append(
                         {
@@ -1103,16 +1637,31 @@ def compile_okf_bundle(
                     cross_plane_bridges += 1
                     relationships_resolved += 1
 
-        # 3d. Relative Markdown links in prose body (`[label](../target.md)`)
+        # 3d. Relative Markdown links and `okf://` cross-bundle links in prose body
         for heading_low, href in _extract_prose_links_with_headings(cinfo["body"]):
-            if href.startswith("#") or re.match(r"^[a-z][a-z0-9+.-]*://", href, re.I) or href.startswith("mailto:"):
+            if href.startswith("#") or href.startswith("mailto:"):
+                continue
+            is_okf_uri = href.lower().startswith("okf://")
+            if not is_okf_uri and re.match(r"^[a-z][a-z0-9+.-]*://", href, re.I):
                 continue
             clean_href = href.split("#", 1)[0].split("?", 1)[0].strip()
-            if not clean_href or _is_reserved_okf_file(clean_href):
+            if not clean_href or (not is_okf_uri and _is_reserved_okf_file(clean_href)):
                 continue
-            resolved_link = _resolve_relative_okf_target(rel_path, clean_href, concepts_by_key, name_to_key)
+            if is_okf_uri:
+                resolved_link = _resolve_cross_bundle_okf_target(
+                    raw_target=clean_href,
+                    current_bundle_id=bundle_id,
+                    concepts_by_key=concepts_by_key,
+                    name_to_key=name_to_key,
+                    existing_by_bundle_path=existing_by_bundle_path,
+                    existing_by_name=existing_by_name,
+                    draft=draft,
+                    kb_id=kb_id,
+                )
+            else:
+                resolved_link = _resolve_relative_okf_target(rel_path, clean_href, concepts_by_key, name_to_key)
             if resolved_link is None:
-                if clean_href.lower().endswith(".md"):
+                if is_okf_uri or clean_href.lower().endswith(".md"):
                     unresolved_links.append(f"{rel_path} -> {clean_href}")
                 continue
             if resolved_link["concept_key"] == ckey:
@@ -1132,6 +1681,7 @@ def compile_okf_bundle(
                 resolved_link["class_name"],
                 round(min(conf, 0.90), 2),
                 f"OKF Markdown cross-link ({inferred_pred}).",
+                dom_path=c_dom,
             )
             _record_triple(
                 {
@@ -1147,6 +1697,8 @@ def compile_okf_bundle(
             )
             linked_targets_seen.add(("*", resolved_link["concept_key"]))
             relationships_resolved += 1
+            if resolved_link.get("is_cross_bundle"):
+                cross_bundle_links += 1
 
         prose_header = f"# {subj_name} ({subj_cls})\n"
         if cinfo["description"]:
@@ -1158,13 +1710,14 @@ def compile_okf_bundle(
             else f"{prose_header}{body_text}".strip()
         )
 
+        doc_domain_tag = c_dom or norm_domain_override or "okf_bundle"
         doc_slug = re.sub(r"[^A-Za-z0-9_]+", "_", f"{bundle_id}_{ckey}").strip("_")
         docs.append(
             RawDocumentInput(
                 doc_id=f"okf_{doc_slug}"[:120],
                 kb_id=kb_id,
                 tenant_id=tenant_id,
-                domain_tag="okf_bundle",
+                domain_tag=doc_domain_tag,
                 title=f"{subj_name} [{subj_cls}]",
                 source_uri=f"okf://{bundle_id}/{rel_path}",
                 acl_groups=cinfo["acl_groups"],
@@ -1174,6 +1727,7 @@ def compile_okf_bundle(
                     "okf_version": okf_version,
                     "okf_path": rel_path,
                     "okf_type": subj_cls,
+                    "domain_path": c_dom,
                     "structured_entities": [
                         {
                             "name": subj_name,
@@ -1193,7 +1747,7 @@ def compile_okf_bundle(
                     doc_id=f"okf_{doc_slug}_rel_{acl_idx}"[:120],
                     kb_id=kb_id,
                     tenant_id=tenant_id,
-                    domain_tag="okf_bundle",
+                    domain_tag=doc_domain_tag,
                     title=f"{subj_name} restricted links",
                     source_uri=f"okf://{bundle_id}/{rel_path}#restricted-{acl_idx}",
                     acl_groups=list(narrow_acls),
@@ -1202,6 +1756,7 @@ def compile_okf_bundle(
                         "okf_bundle_id": bundle_id,
                         "okf_version": okf_version,
                         "okf_path": rel_path,
+                        "domain_path": c_dom,
                         "structured_triples": narrow_triples,
                     },
                 )
@@ -1212,13 +1767,16 @@ def compile_okf_bundle(
         "bundle_id": bundle_id,
         "bundle_title": bundle_title,
         "okf_version": okf_version,
+        "domain_paths_discovered": sorted(d for d in discovered_domains if d),
         "concept_files_parsed": len(concepts_by_key),
         "ignored_non_okf_files": ignored_non_okf,
         "log_entries_parsed": log_entries,
         "domain_classes_induced": len(induced_classes),
         "domain_relations_induced": len(induced_relations),
+        "subclass_relations_induced": subclass_relations_induced,
         "entities_staged": len(concepts_by_key),
         "relationships_resolved": relationships_resolved,
+        "cross_bundle_links_resolved": cross_bundle_links,
         "cross_plane_resource_bridges": cross_plane_bridges,
         "unresolved_links": sorted(set(unresolved_links)),
     }
@@ -1226,7 +1784,7 @@ def compile_okf_bundle(
 
 
 # ---------------------------------------------------------------------------
-# ABAC-Filtered OKF v0.2 Bundle Exporter (JSON Map + ZIP Archive)
+# ABAC-Filtered & Domain/KB-Scoped OKF v0.2 Bundle Exporter (JSON Map + ZIP)
 # ---------------------------------------------------------------------------
 
 
@@ -1253,23 +1811,62 @@ def export_okf_bundle_files(
     entities: dict[str, KGEntityNode],
     active_edges: Sequence[KGRelationEdge],
     caller_acl_groups: Sequence[str] | None = None,
+    *,
+    kb_ids: Sequence[str] | None = None,
+    domain_prefix: str | None = None,
+    kb_domain_by_id: dict[str, str] | None = None,
+    evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None,
+    topic_clusters: Sequence[Any] | None = None,
 ) -> dict[str, str]:
     """
     Exports a tenant's ABAC-visible TBox classes/relations, Knowledge Graph entities,
-    active relationships, and governance audit trail into a portable OKF v0.2 Markdown bundle
-    (`index.md`, `log.md`, and `concepts/<class>/<entity>.md`).
+    active relationships, optional `pgvector` evidence passages + topic clusters, and
+    governance audit trail into a portable OKF v0.2 Markdown bundle.
+
+    Supports hierarchical `Domain -> Subdomain` layout (`domains/<domain>/<subdomain>/<class>/<entity>.md`
+    with progressive-disclosure `domains/<domain>/index.md` maps) and scoped `KB -> OKF` conversion
+    via `kb_ids` and `domain_prefix`.
     """
-    visible_entities = {
+    acl_visible_entities = {
         eid: ent
         for eid, ent in entities.items()
         if ent.governance_bucket != OntologyStatus.DEPRECATED
         and _is_acl_visible(ent.acl_groups, caller_acl_groups)
     }
+    # Only scrub names hidden by ABAC (never scrub public entities merely outside a domain/KB filter)
     hidden_names = {
         ent.canonical_name
         for eid, ent in entities.items()
-        if eid not in visible_entities and ent.canonical_name
+        if eid not in acl_visible_entities and ent.canonical_name
     }
+
+    kb_map = kb_domain_by_id or {}
+    kb_allow = {str(k).strip() for k in kb_ids if str(k).strip()} if kb_ids else None
+    norm_dom_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
+
+    def _effective_entity_domain(ent: KGEntityNode) -> str:
+        if ent.domain_path and ent.domain_path not in {"general", "okf_bundle"}:
+            return ent.domain_path
+        cdef = tbox.classes.get(ent.ontology_class)
+        if cdef and cdef.domain_path and cdef.domain_path not in {"general", "okf_bundle"}:
+            return cdef.domain_path
+        for kid in ent.source_kb_ids:
+            k_dom = normalize_domain_path(kb_map.get(kid, ""))
+            if k_dom and k_dom not in {"general", "okf_bundle"}:
+                return k_dom
+        return ""
+
+    eff_domain_by_eid: dict[str, str] = {}
+    visible_entities: dict[str, KGEntityNode] = {}
+    for eid, ent in acl_visible_entities.items():
+        if kb_allow is not None and not (set(ent.source_kb_ids) & kb_allow):
+            continue
+        edom = _effective_entity_domain(ent)
+        if norm_dom_prefix and not domain_matches_filter(edom, [norm_dom_prefix]):
+            continue
+        eff_domain_by_eid[eid] = edom
+        visible_entities[eid] = ent
+
     visible_edges = [
         e
         for e in active_edges
@@ -1278,20 +1875,24 @@ def export_okf_bundle_files(
         and e.source_entity_id in visible_entities
         and e.target_entity_id in visible_entities
         and _is_acl_visible(e.acl_groups, caller_acl_groups)
+        and (kb_allow is None or not e.source_kb_ids or bool(set(e.source_kb_ids) & kb_allow))
     ]
 
-    # Assign unique deterministic relative paths `concepts/<class_slug>/<entity_slug>.md`
+    # Assign unique deterministic relative paths (`domains/<domain_path>/<class>/<entity>.md` or `concepts/<class>/<entity>.md`)
     path_by_eid: dict[str, str] = {}
     used_paths: set[str] = set()
     for eid, ent in sorted(
-        visible_entities.items(), key=lambda kv: (kv[1].ontology_class, kv[1].canonical_name, kv[0])
+        visible_entities.items(),
+        key=lambda kv: (eff_domain_by_eid[kv[0]], kv[1].ontology_class, kv[1].canonical_name, kv[0]),
     ):
+        edom = eff_domain_by_eid[eid]
         c_slug = _slugify_segment(ent.ontology_class)
         e_slug = _slugify_segment(ent.canonical_name)
-        candidate = f"concepts/{c_slug}/{e_slug}.md"
+        folder = f"domains/{edom}/{c_slug}" if edom else f"concepts/{c_slug}"
+        candidate = f"{folder}/{e_slug}.md"
         suffix = 2
         while candidate in used_paths:
-            candidate = f"concepts/{c_slug}/{e_slug}-{suffix}.md"
+            candidate = f"{folder}/{e_slug}-{suffix}.md"
             suffix += 1
         used_paths.add(candidate)
         path_by_eid[eid] = candidate
@@ -1302,12 +1903,15 @@ def export_okf_bundle_files(
 
     files: dict[str, str] = {}
     entries_by_class: dict[str, list[tuple[str, str, str]]] = {}
+    entries_by_domain: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+    internal_prop_keys = {"okf_path", "okf_bundle_id", "domain_path"}
 
     for eid, ent in sorted(
         visible_entities.items(), key=lambda kv: (kv[1].ontology_class, kv[1].canonical_name)
     ):
         rel_path = path_by_eid[eid]
         src_dir = posixpath.dirname(rel_path)
+        edom = eff_domain_by_eid[eid]
         clean_desc = _scrub_hidden_fqns(ent.summary, hidden_names)
 
         out_edges = sorted(
@@ -1336,10 +1940,13 @@ def export_okf_bundle_files(
 
         fm_dict: dict[str, Any] = {
             "type": ent.ontology_class,
-            "title": ent.canonical_name,
-            "description": clean_desc or f"{ent.ontology_class} concept '{ent.canonical_name}'.",
-            "status": "active" if ent.governance_bucket == OntologyStatus.APPROVED else "draft",
         }
+        if edom:
+            fm_dict["domain"] = edom
+        fm_dict["title"] = ent.canonical_name
+        fm_dict["description"] = clean_desc or f"{ent.ontology_class} concept '{ent.canonical_name}'."
+        fm_dict["status"] = "active" if ent.governance_bucket == OntologyStatus.APPROVED else "draft"
+
         safe_aliases = [
             a
             for a in ent.aliases
@@ -1347,6 +1954,13 @@ def export_okf_bundle_files(
         ]
         if safe_aliases:
             fm_dict["aliases"] = safe_aliases
+        for pk, pv in sorted(ent.properties.items()):
+            if pk in internal_prop_keys or pk in fm_dict:
+                continue
+            if isinstance(pv, str) and any(h in pv for h in hidden_names):
+                continue
+            if isinstance(pv, (str, int, float, bool, list, dict)):
+                fm_dict[pk] = pv
         if ent.governance_bucket == OntologyStatus.APPROVED:
             fm_dict["verified"] = {"by": "enterprise-kg-ontology-fabric", "at": ent.updated_at}
         if fm_relations:
@@ -1361,53 +1975,240 @@ def export_okf_bundle_files(
         if prose_rel_lines:
             body_sections.extend(["", "## Relationships", "", *prose_rel_lines])
 
+        if evidence_chunks_by_id:
+            ev_lines: list[str] = []
+            for cid in ent.source_chunk_ids:
+                chk = evidence_chunks_by_id.get(cid)
+                if chk is None or not chk.text.strip():
+                    continue
+                if kb_allow is not None and chk.kb_id not in kb_allow:
+                    continue
+                raw_flat = _MD_LINK_RE.sub(r"\1", " ".join(chk.text.strip().split()))[:420]
+                passage = _scrub_hidden_fqns(raw_flat, hidden_names)
+                if passage:
+                    ev_lines.append(f"> **[{chk.kb_id} | {chk.doc_id}]**: {passage}")
+                if len(ev_lines) >= 3:
+                    break
+            if ev_lines:
+                body_sections.extend(["", "## Source Evidence Passages", "", *ev_lines])
+
         files[rel_path] = f"---\n{fm_yaml}\n---\n\n" + "\n".join(body_sections) + "\n"
         entries_by_class.setdefault(ent.ontology_class, []).append(
             (ent.canonical_name, rel_path, clean_desc)
         )
+        if edom:
+            entries_by_domain.setdefault(edom, {}).setdefault(ent.ontology_class, []).append(
+                (ent.canonical_name, rel_path, clean_desc)
+            )
 
-    # Build root `index.md`
+    # Optional TopicCluster Markdown pages from `ChunkClusterRecord`s (`KB -> OKF` rich distillation)
+    if topic_clusters:
+        entities_by_chunk: dict[str, list[str]] = {}
+        for eid, ent in visible_entities.items():
+            for cid in ent.source_chunk_ids:
+                entities_by_chunk.setdefault(cid, []).append(eid)
+        for cl in topic_clusters:
+            cl_acls = list(getattr(cl, "acl_groups", None) or ["public"])
+            if not _is_acl_visible(cl_acls, caller_acl_groups):
+                continue
+            cl_kb = str(getattr(cl, "kb_id", "") or "")
+            if kb_allow is not None and cl_kb not in kb_allow:
+                continue
+            cl_dom = normalize_domain_path(kb_map.get(cl_kb, ""))
+            if cl_dom in {"general", "okf_bundle"}:
+                cl_dom = ""
+            if norm_dom_prefix and not domain_matches_filter(cl_dom, [norm_dom_prefix]):
+                continue
+            cl_label = _scrub_hidden_fqns(str(getattr(cl, "label", "") or getattr(cl, "cluster_id", "topic")), hidden_names)
+            cl_summary = _scrub_hidden_fqns(str(getattr(cl, "summary", "") or ""), hidden_names)
+            cl_slug = _slugify_segment(f"{cl_kb}-{cl_label}"[:64])
+            folder = f"domains/{cl_dom}/topics" if cl_dom else "concepts/topiccluster"
+            t_path = f"{folder}/{cl_slug}.md"
+            suffix = 2
+            while t_path in used_paths:
+                t_path = f"{folder}/{cl_slug}-{suffix}.md"
+                suffix += 1
+            used_paths.add(t_path)
+            t_dir = posixpath.dirname(t_path)
+
+            mentioned_eids = sorted(
+                {
+                    eid
+                    for cid in (getattr(cl, "member_chunk_ids", None) or [])
+                    for eid in entities_by_chunk.get(cid, ())
+                }
+            )
+            t_rels: list[dict[str, Any]] = []
+            t_links: list[str] = []
+            for meid in mentioned_eids[:12]:
+                ment = visible_entities[meid]
+                href = posixpath.relpath(path_by_eid[meid], t_dir)
+                t_rels.append({"type": "mentions_concept", "target": href})
+                t_links.append(f"- [{ment.canonical_name}]({href}) (`{ment.ontology_class}`)")
+
+            t_fm: dict[str, Any] = {
+                "type": "TopicCluster",
+            }
+            if cl_dom:
+                t_fm["domain"] = cl_dom
+            t_fm["title"] = f"Topic: {cl_label}"
+            t_fm["description"] = cl_summary or f"Vector passage topic cluster from KB '{cl_kb}'."
+            t_fm["status"] = "active"
+            t_fm["source_kb_id"] = cl_kb
+            t_fm["cluster_size"] = int(getattr(cl, "size", 0) or 0)
+            if t_rels:
+                t_fm["relations"] = t_rels
+            t_yaml = yaml.safe_dump(t_fm, sort_keys=False, allow_unicode=True).strip()
+            t_body = [f"# Topic: {cl_label}", "", t_fm["description"]]
+            if t_links:
+                t_body.extend(["", "## Related Concepts", "", *t_links])
+            files[t_path] = f"---\n{t_yaml}\n---\n\n" + "\n".join(t_body) + "\n"
+            entries_by_class.setdefault("TopicCluster", []).append((t_fm["title"], t_path, cl_summary))
+            if cl_dom:
+                entries_by_domain.setdefault(cl_dom, {}).setdefault("TopicCluster", []).append(
+                    (t_fm["title"], t_path, cl_summary)
+                )
+
+    used_classes = {ent.ontology_class for ent in visible_entities.values()}
+
+    def _class_in_scope(cname: str, cdef: OntologyClassDef) -> bool:
+        if cname in CORE_META_CLASSES or cdef.status == OntologyStatus.DEPRECATED:
+            return False
+        if cname in used_classes:
+            return True
+        if kb_allow is not None and not (set(cdef.source_kb_ids) & kb_allow):
+            return False
+        if norm_dom_prefix and not domain_matches_filter(cdef.domain_path, [norm_dom_prefix]):
+            return False
+        return kb_allow is None and not norm_dom_prefix
+
     types_export: dict[str, Any] = {}
     for cname, cdef in sorted(tbox.classes.items()):
-        if cname in CORE_META_CLASSES or cdef.status == OntologyStatus.DEPRECATED:
+        if not _class_in_scope(cname, cdef):
             continue
-        types_export[cname] = {
+        t_entry: dict[str, Any] = {
             "upper_category": cdef.upper_category.value,
             "description": _scrub_hidden_fqns(cdef.description, hidden_names),
             "synonyms": [s for s in cdef.synonyms if not any(h in s for h in hidden_names)],
             "required_properties": list(cdef.required_properties),
             "status": "active" if cdef.status == OntologyStatus.APPROVED else "draft",
         }
+        if cdef.domain_path:
+            t_entry["domain"] = cdef.domain_path
+        if cdef.parent_class and not any(h in cdef.parent_class for h in hidden_names):
+            t_entry["extends"] = cdef.parent_class
+        types_export[cname] = t_entry
 
+    used_preds = {e.predicate for e in visible_edges}
+    exported_class_set = set(types_export.keys()) | CORE_META_CLASSES
     relations_export: dict[str, Any] = {}
     for rname, rdef in sorted(tbox.relations.items()):
         if rdef.status == OntologyStatus.DEPRECATED:
             continue
-        relations_export[rname] = {
+        if (kb_allow is not None or norm_dom_prefix) and rname not in used_preds:
+            if kb_allow is not None and not (set(rdef.source_kb_ids) & kb_allow):
+                continue
+            if norm_dom_prefix and not domain_matches_filter(rdef.domain_path, [norm_dom_prefix]):
+                continue
+            if rdef.domain_classes and not (set(rdef.domain_classes) & exported_class_set):
+                continue
+        r_entry: dict[str, Any] = {
             "domain_classes": list(rdef.domain_classes),
             "range_classes": list(rdef.range_classes),
             "description": _scrub_hidden_fqns(rdef.description, hidden_names),
             "is_functional": rdef.is_functional,
             "is_transitive": rdef.is_transitive,
         }
+        if rdef.domain_path:
+            r_entry["domain"] = rdef.domain_path
+        relations_export[rname] = r_entry
 
+    # Build progressive-disclosure nested `domains/<domain_path>/index.md` maps
+    all_domain_paths: set[str] = set(entries_by_domain.keys())
+    for cname, t_entry in types_export.items():
+        if t_entry.get("domain"):
+            all_domain_paths.add(str(t_entry["domain"]))
+    # Include ancestor domains (e.g. 'finance' for 'finance/treasury') unless scoped below them by `norm_dom_prefix`
+    for dpath in list(all_domain_paths):
+        parts = dpath.split("/")
+        for idx in range(1, len(parts)):
+            anc = "/".join(parts[:idx])
+            if not norm_dom_prefix or domain_matches_filter(anc, [norm_dom_prefix]):
+                all_domain_paths.add(anc)
+
+    for dpath in sorted(all_domain_paths):
+        d_idx_path = f"domains/{dpath}/index.md"
+        d_idx_dir = posixpath.dirname(d_idx_path)
+        d_types = {k: v for k, v in types_export.items() if v.get("domain") == dpath}
+        d_rels = {k: v for k, v in relations_export.items() if v.get("domain") == dpath}
+        d_fm: dict[str, Any] = {
+            "okf_version": "0.2",
+            "domain": dpath,
+            "title": f"{dpath} Domain Knowledge Map",
+            "description": f"Progressive-disclosure OKF domain index for '{dpath}'.",
+        }
+        if d_types:
+            d_fm["types"] = d_types
+        if d_rels:
+            d_fm["relations"] = d_rels
+
+        child_domains = sorted(
+            cand
+            for cand in all_domain_paths
+            if cand.startswith(f"{dpath}/") and "/" not in cand[len(dpath) + 1 :]
+        )
+        d_lines = [f"# Domain: `{dpath}`"]
+        if child_domains:
+            d_lines.extend(["", "## Subdomains"])
+            for cdom in child_domains:
+                c_href = posixpath.relpath(f"domains/{cdom}/index.md", d_idx_dir)
+                d_lines.append(f"- [`{cdom}`]({c_href})")
+
+        dom_cls_entries = entries_by_domain.get(dpath, {})
+        for cname in sorted(dom_cls_entries.keys()):
+            d_lines.extend(["", f"## {cname}"])
+            for ename, rpath, edesc in dom_cls_entries[cname]:
+                rel_href = posixpath.relpath(rpath, d_idx_dir)
+                suffix = f" — {edesc}" if edesc else ""
+                d_lines.append(f"- [{ename}]({rel_href}){suffix}")
+
+        d_yaml = yaml.safe_dump(d_fm, sort_keys=False, allow_unicode=True).strip()
+        files[d_idx_path] = f"---\n{d_yaml}\n---\n\n" + "\n".join(d_lines) + "\n"
+
+    # Build root `index.md`
+    scope_suffix = f" ({norm_dom_prefix})" if norm_dom_prefix else ""
+    bundle_slug = _slugify_segment(f"{tenant_id}-{norm_dom_prefix.replace('/', '-')}" if norm_dom_prefix else tenant_id)
     index_fm: dict[str, Any] = {
         "okf_version": "0.2",
-        "id": f"okf_{_slugify_segment(tenant_id)}",
-        "title": f"{tenant_id} Knowledge Graph & Ontology Bundle",
-        "description": f"Exported OKF v0.2 bundle for tenant '{tenant_id}' (TBox v{tbox.version}).",
+        "id": f"okf_{bundle_slug}",
+        "title": f"{tenant_id}{scope_suffix} Knowledge Graph & Ontology Bundle",
+        "description": f"Exported OKF v0.2 bundle for tenant '{tenant_id}'{scope_suffix} (TBox v{tbox.version}).",
         "tbox_version": tbox.version,
     }
+    if norm_dom_prefix:
+        index_fm["domain"] = norm_dom_prefix
     if types_export:
         index_fm["types"] = types_export
     if relations_export:
         index_fm["relations"] = relations_export
 
     idx_lines = [
-        f"# {tenant_id} Knowledge Bundle (TBox v{tbox.version})",
+        f"# {tenant_id}{scope_suffix} Knowledge Bundle (TBox v{tbox.version})",
         "",
         f"Contains {len(visible_entities)} visible concepts across {len(entries_by_class)} types.",
     ]
+    top_domains = sorted(
+        d for d in all_domain_paths if not any(d.startswith(f"{other}/") for other in all_domain_paths)
+    )
+    if top_domains:
+        idx_lines.extend(["", "## Domains & Subdomains"])
+        for tdom in top_domains:
+            idx_lines.append(f"- [`{tdom}`](domains/{tdom}/index.md)")
+            for subdom in sorted(d for d in all_domain_paths if d.startswith(f"{tdom}/")):
+                depth = subdom[len(tdom) :].count("/")
+                indent = "  " * depth
+                idx_lines.append(f"{indent}- [`{subdom}`](domains/{subdom}/index.md)")
+
     for cname in sorted(entries_by_class.keys()):
         idx_lines.extend(["", f"## {cname}"])
         for ename, rpath, edesc in entries_by_class[cname]:
