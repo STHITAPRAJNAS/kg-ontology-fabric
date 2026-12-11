@@ -29,6 +29,7 @@ class SiblingCollisionGuard:
     _REGION_RE = re.compile(r"\b(us|eu|ap|sa|ca|me|af)\-(east|west|central|north|south|northeast|southeast)\-\d\b", re.I)
     _ENV_TOKENS = {"prod", "production", "staging", "stage", "dev", "canary", "sandbox", "dr"}
     _NUMBER_SEQ_RE = re.compile(r"\d+(?:\.\d+)?")
+    _DOTTED_FQN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)+$")
 
     @classmethod
     def extract_numbers(cls, text: str) -> list[str]:
@@ -76,6 +77,16 @@ class SiblingCollisionGuard:
         if envs_a and envs_b and envs_a != envs_b:
             return False, f"Environment mismatch: {envs_a} vs {envs_b}"
 
+        # Distinct dotted namespaces/FQNs (e.g. `sales.gold.customers.customer_id` vs
+        # `treasury.gold.customers.customer_id`) are separate physical assets, never synonyms.
+        a_clean, b_clean = name_a.strip(), name_b.strip()
+        if (
+            cls._DOTTED_FQN_RE.match(a_clean)
+            and cls._DOTTED_FQN_RE.match(b_clean)
+            and a_clean.lower() != b_clean.lower()
+        ):
+            return False, f"Distinct qualified identifier mismatch: {a_clean} vs {b_clean}"
+
         return True, "OK"
 
 
@@ -86,6 +97,9 @@ class CrossKBEntityResolver:
     """
 
     _NOISE_SUFFIX_WORDS = {"service", "microservice", "cluster", "database", "db", "system", "workload", "standard"}
+    _EXACT_IDENTITY_CLASSES = frozenset(
+        {"DataCatalog", "DataSchema", "DataTable", "DataColumn", "DataContract"}
+    )
 
     def __init__(
         self,
@@ -233,14 +247,16 @@ class CrossKBEntityResolver:
             )
             mention_tokens = self.token_set(mention.surface_name)
 
-            # Gather blocked candidate IDs sharing >=1 token in the same ontology class
+            # Physical catalog & contract assets are keyed by their exact identifier/FQN;
+            # skip fuzzy token/embedding merging across distinct tables, columns, or contracts.
             candidate_eids: list[str] = []
-            seen_cands: set[str] = set()
-            for tok in mention_tokens:
-                for cand_eid in class_token_to_eids.get((canon_cls, tok), ()):
-                    if cand_eid not in seen_cands:
-                        seen_cands.add(cand_eid)
-                        candidate_eids.append(cand_eid)
+            if canon_cls not in self._EXACT_IDENTITY_CLASSES:
+                seen_cands: set[str] = set()
+                for tok in mention_tokens:
+                    for cand_eid in class_token_to_eids.get((canon_cls, tok), ()):
+                        if cand_eid not in seen_cands:
+                            seen_cands.add(cand_eid)
+                            candidate_eids.append(cand_eid)
 
             best_match: KGEntityNode | None = None
             best_score = 0.0
@@ -404,6 +420,11 @@ class CrossKBEntityResolver:
             entity.source_kb_ids.append(kb_id)
         if chunk_id not in entity.source_chunk_ids:
             entity.source_chunk_ids.append(chunk_id)
+        was_public = "public" in {g.lower() for g in entity.acl_groups}
+        adds_public = "public" in {g.lower() for g in (acl_groups or [])}
+        if not was_public and adds_public and mention.summary:
+            # Never carry a restricted KB's summary onto a node that becomes publicly visible.
+            entity.summary = mention.summary
         for acl in acl_groups or []:
             if acl not in entity.acl_groups:
                 entity.acl_groups.append(acl)

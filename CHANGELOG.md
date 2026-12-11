@@ -2,7 +2,7 @@
 
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
-## [0.3.0] - 2026-11-23
+## [Unreleased] (0.3.0)
 ### Added — Ontology Change Proposals, Blast Radius and Data Contracts (2026-12-10)
 - **Ontology changes go through proposals** (`/v1/ontology/proposals`, MCP `propose_ontology_changes`): a writer opens a proposal, reviewers comment (comments can revise it), an admin merges. A merge is rebased onto the live ontology and refused on conflict unless forced. Stored in `kg_ontology_proposals` under RLS.
 - **Blast radius** (`/v1/ontology/blast-radius`, MCP `check_ontology_blast_radius`): which tables, columns, data contracts, owner teams, relations and entities use a class or relation, filtered by the caller's ACLs. Retiring an in-use concept is refused unless it is relinked to another one; relinking renames entities in the graph and in the Postgres entity index together, and keeps the old name as a synonym.
@@ -13,9 +13,12 @@ All notable changes to `enterprise-kg-ontology-fabric` are documented in this fi
   - MCP tools `get_ontology_proposals` (list, or one proposal with its diff), `merge_ontology_proposal` (admin) and `close_ontology_proposal`; `propose_ontology_changes` takes `kb_ids`. 25 MCP tools.
   - A class or relation used only by assets the caller cannot see is no longer reported as safe to remove; `/review` rejections decide on the unfiltered graph. `proposed_action="modify"` reports usage without a "blocked" warning.
   - Proposals cannot change the core catalog classes (DataTable, DataColumn, BusinessTerm, ...), and contract terms cannot redefine them. A `rename X to Y` comment no longer overwrites an existing Y.
-  - LLM comment revisions apply only to concepts the comment names, run on a copy, and a bad model reply is recorded on the comment instead of failing the request.
+  - LLM comment revisions apply only to concepts the comment names (matched as whole identifiers, so mentioning `SupplierRegion` cannot authorise `Supplier`), run on a copy, and a bad model reply is recorded on the comment instead of failing the request.
   - Contract parsing: malformed YAML, deep nesting and fields of the wrong type are 400s, not 500s; YAML dates in service levels parse; JSON payloads have the same size cap as YAML; table names with more than catalog.schema.table parts are refused; OSI per-table ACLs can only narrow the request's groups (a table whose groups share none with the request is refused); OSI `CANDIDATE` terms stay candidates on import; OSI join constraint names include the table.
   - Removed the unused `delete_ontology_proposal` store method.
+  - **Targeted blast-radius Cypher queries & multi-catalog asset isolation**: `compute_ontology_blast_radius`, `/v1/ontology/review`, and `merge_ontology_proposal` now fetch only the concept's usage subgraph (`fetch_concept_usage_subgraph` with `(tenant_id, ontology_class)` and `predicate` Neo4j indexes, plus Neptune parity) instead of loading every entity and edge of the tenant. Physical catalog assets (`DataCatalog`, `DataSchema`, `DataTable`, `DataColumn`, `DataContract`) and distinct dotted FQNs (`sales.gold.customers.customer_id` vs `treasury.gold.customers.customer_id`) never fuzzy-merge across catalogs/ACLs during entity resolution, and hidden table FQNs referenced in shared TBox class descriptions are scrubbed from ACL-filtered OSI exports (`examples/live_docker_ontology_governance.py`).
+  - Measured on live Docker Postgres 16 (`kg_app_user` `NOBYPASSRLS`) + Neo4j 5 (`20,022` entities / `20,029` active edges): `18/18` checks passed; full-graph load took `5,662 ms` vs targeted blast-radius subgraph `33 ms` median (`287 ms` max) across `78` reports with `0` mismatches.
+  - Limits: `export_ontology_osi_yaml` and `audit_kg_quality` still load the tenant's active entities/edges when building a full-tenant semantic export or scorecard.
 
 ### Fixed — Revoked Access Reaches Topic Clusters; Deletes Leave Nothing Behind (2026-12-09)
 - **ACL sync now updates topic clusters.** Before, `POST /v1/acls/sync` changed chunks, entities and edges but not clusters, and cached clusters were served for up to 5 minutes, so a caller who had lost access still got a cluster's label, summary and member ids from `/v1/search/clusters`, `/v1/discover` and the matching MCP tools. A cluster is now visible only to groups that can see every one of its members, and the cache is cleared on sync.
