@@ -94,6 +94,7 @@ class EnterpriseHybridGraphRAGEngine:
                         "entity_hint": {"type": "string"},
                     },
                     "required": ["predicate", "entity_hint"],
+                    "additionalProperties": False,
                 }
                 sys_plan = "Return ONLY valid JSON with keys predicate and entity_hint."
                 if "json_format" in inspect.signature(gen_async).parameters:
@@ -315,16 +316,50 @@ class EnterpriseHybridGraphRAGEngine:
                 ))
 
             if route == QueryRouteDecision.GLOBAL_SENSEMAKING:
+                g_vec = await run_blocking(self.embedding_provider.embed_text, request.query, self.canonical_dim)
+                g_raw_chunks = await self.vector_store.hybrid_search_chunks(
+                    tenant_id=request.tenant_id,
+                    query_text=request.query,
+                    query_embedding=g_vec,
+                    top_k=max(request.top_k_chunks * 2, 10),
+                    kb_filter=request.kb_filter,
+                    domain_filter=request.domain_filter,
+                    caller_acl_groups=request.caller_acl_groups,
+                )
+                g_chunks = self.reranker.rerank_chunks(
+                    request.query,
+                    g_raw_chunks,
+                    top_k=request.top_k_chunks,
+                    enable_mmr=request.enable_mmr_diversity,
+                )
                 contributing_kbs = sorted(
                     {kb for comm in global_res.communities_matched for kb in comm.contributing_kb_ids}
+                    | {c.kb_id for c in g_chunks}
+                )
+                g_lines = [global_res.synthesized_global_answer]
+                if g_chunks:
+                    g_lines.append("\n### Supporting Vector KB Evidence")
+                    for chk in g_chunks[:4]:
+                        g_lines.append(
+                            f"- **[{chk.kb_id} | {chk.chunk_id}]** (score={chk.rrf_score:.4f}): "
+                            f"{chk.text[:700].replace(chr(10), ' ')}..."
+                        )
+                g_det = "\n".join(g_lines)
+                g_ans = (
+                    await self._synthesize_grounded_llm_answer(
+                        request.query, [], g_chunks, g_det
+                    )
+                    if (request.synthesize_with_llm and allow_llm_calls and (global_res.communities_matched or g_chunks))
+                    else g_det
                 )
                 return GraphRAGQueryResponse(
                     query=request.query,
                     tenant_id=request.tenant_id,
                     tbox_version=tbox.version,
                     route_taken=route,
-                    synthesized_answer=global_res.synthesized_global_answer,
-                    generated_opencypher_query="-- Routed to Persisted Leiden Community Global Sensemaking",
+                    synthesized_answer=g_ans,
+                    generated_opencypher_query="-- Routed to Persisted Leiden Community Global Sensemaking + Vector RRF",
+                    chunk_contexts=g_chunks,
                     community_summaries_used=[
                         c.model_dump(exclude={"embedding"}) for c in global_res.communities_matched
                     ],
@@ -506,19 +541,21 @@ class EnterpriseHybridGraphRAGEngine:
                 )
             )
 
-            # HippoRAG 2 Associative Passage Feedback: pull multi-hop provenance chunks discovered by
-            # bipartite PPR that direct vector/BM25 search missed (strictly RLS + ABAC filtered!)
+            # HippoRAG 2 Associative Passage Feedback: fuse multi-hop provenance chunks on the SAME
+            # Reciprocal Rank Fusion (`1 / (60 + rank)`) scale as dense + BM25 so dual-channel vector+BM25
+            # hits are reinforced (never evicted by noisy single-hop graph neighbors on partial graphs),
+            # while missing multi-hop bridge passages beat weak single-channel tail vector hits.
             if request.enable_bipartite_passage_ppr and ppr_res.top_ranked_passages:
                 existing_by_cid = {c.chunk_id: c for c in raw_chunks}
                 missing_ppr_cids: list[str] = []
-                ppr_score_by_cid: dict[str, float] = {}
-                for p_item in ppr_res.top_ranked_passages:
+                ppr_rank_by_cid: dict[str, int] = {}
+                for p_rank, p_item in enumerate(ppr_res.top_ranked_passages, start=1):
                     cid = str(p_item["chunk_id"])
-                    psc = float(p_item["ppr_score"])
-                    ppr_score_by_cid[cid] = psc
+                    ppr_rank_by_cid[cid] = p_rank
+                    ppr_rrf = 1.0 / (60.0 + p_rank)
                     if cid in existing_by_cid:
                         chk_ex = existing_by_cid[cid]
-                        chk_ex.rrf_score = round(chk_ex.rrf_score + (0.30 * psc), 5)
+                        chk_ex.rrf_score = round(chk_ex.rrf_score + ppr_rrf, 5)
                         if "hipporag2_bipartite_passage_ppr" not in chk_ex.retrieval_channels:
                             chk_ex.retrieval_channels.append("hipporag2_bipartite_passage_ppr")
                     else:
@@ -532,8 +569,8 @@ class EnterpriseHybridGraphRAGEngine:
                         caller_acl_groups=request.caller_acl_groups,
                     )
                     for p_chk in fetched_ppr_chunks:
-                        psc = ppr_score_by_cid.get(p_chk.chunk_id, 0.0)
-                        p_chk.rrf_score = round(0.022 + (0.45 * psc), 5)
+                        p_rank = ppr_rank_by_cid.get(p_chk.chunk_id, 10)
+                        p_chk.rrf_score = round(0.95 / (60.0 + p_rank), 5)
                         raw_chunks.append(p_chk)
 
         # Rerank & diversify across all seed entities + complementary KBs via MMR
@@ -545,9 +582,14 @@ class EnterpriseHybridGraphRAGEngine:
             enable_mmr=request.enable_mmr_diversity,
         )
 
-        # Path 4: Text-to-OpenCypher Structured Query Execution (with strict fail-closed ABAC post-filtering)
+        # Path 4: Text-to-OpenCypher Structured Query Execution (with strict fail-closed ABAC post-filtering).
+        # Avoid firing a slow live LLM planning call on fast non-synthesizing retrieval requests unless
+        # the query routed to STRUCTURED_AGGREGATION.
+        use_llm_for_cypher = allow_llm_calls and (
+            request.synthesize_with_llm or route == QueryRouteDecision.STRUCTURED_AGGREGATION
+        )
         cypher_query, cypher_params = await self.synthesize_opencypher_async(
-            request.query, tbox, seed_entities, allow_llm_plan=allow_llm_calls
+            request.query, tbox, seed_entities, allow_llm_plan=use_llm_for_cypher
         )
         raw_opencypher_rows = await self.graph_store.execute_opencypher(
             tenant_id=request.tenant_id,

@@ -433,7 +433,7 @@ class AutomatedOntologyInducer:
         )
         prompt = (
             "Given these representative enterprise knowledge-base excerpts, induce a concise "
-            "domain ontology as strict JSON with keys 'classes' and 'relations'.\n"
+            "domain ontology (at most 10 core classes and 10 core relations) as strict JSON with keys 'classes' and 'relations'.\n"
             'Each class item: {"name": "PascalCase", "upper_category": '
             '"p:SystemOrAsset|p:ActorOrOrg|p:ProcessOrEvent|p:PolicyOrStandard|p:DataOrArtifact|p:LocationOrRegion|p:MetricOrFinancial", '
             '"description": "..."}\n'
@@ -453,6 +453,7 @@ class AutomatedOntologyInducer:
                             "description": {"type": "string"},
                         },
                         "required": ["name", "upper_category", "description"],
+                        "additionalProperties": False,
                     },
                 },
                 "relations": {
@@ -467,10 +468,12 @@ class AutomatedOntologyInducer:
                             "is_functional": {"type": "boolean"},
                         },
                         "required": ["predicate", "domain_class", "range_class", "description"],
+                        "additionalProperties": False,
                     },
                 },
             },
             "required": ["classes", "relations"],
+            "additionalProperties": False,
         }
         import inspect
         import logging

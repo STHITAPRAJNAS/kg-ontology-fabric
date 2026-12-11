@@ -121,14 +121,15 @@ class PluggableCrossEncoderReranker:
             for idx, chk in enumerate(chunks):
                 overlap = q_tokens & token_sets[idx]
                 coverage = len(overlap) / max(1, len(q_tokens))
+                # Technical asset/CVE/version tokens carry digits (e.g. payment-router-01, 27001, cve-2026-9911);
+                # plain hyphenated English adjectives ("cross-border", "role-based") must not override RRF.
                 id_bonus = sum(
-                    0.08 for tok in overlap if "-" in tok or any(ch.isdigit() for ch in tok)
+                    0.012 for tok in overlap if any(ch.isdigit() for ch in tok)
                 )
                 ppr_bonus = (
-                    0.06 if "hipporag2_bipartite_passage_ppr" in chk.retrieval_channels else 0.0
+                    0.003 if "hipporag2_bipartite_passage_ppr" in chk.retrieval_channels else 0.0
                 )
-                # Word overlap is a tie-breaker (worth a few ranks), never a re-sort: adjacent RRF
-                # ranks differ by ~0.0003, so the old 0.05 weight ordered results by overlap alone.
+                # Word overlap and PPR channel tags act as RRF-scale tie-breakers rather than 5x overrides.
                 raw_scores.append(chk.rrf_score + (0.004 * coverage) + id_bonus + ppr_bonus)
             channel_tag = "reranked"
 

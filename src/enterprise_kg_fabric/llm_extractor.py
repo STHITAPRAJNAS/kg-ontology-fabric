@@ -236,6 +236,30 @@ class StructuredLLMExtractorAdapter:
         raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.S).strip()
         return _LLMStructuredExtractionPayload.model_validate_json(raw)
 
+    _OLLAMA_EXTRACTION_SCHEMA: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "triples": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "subject": {"type": "string"},
+                        "subject_class": {"type": "string"},
+                        "predicate": {"type": "string"},
+                        "object": {"type": "string"},
+                        "object_class": {"type": "string"},
+                        "confidence": {"type": "number"},
+                    },
+                    "required": ["subject", "subject_class", "predicate", "object", "object_class"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["triples"],
+        "additionalProperties": False,
+    }
+
     def _call_ollama_structured(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
     ) -> _LLMStructuredExtractionPayload:
@@ -248,18 +272,11 @@ class StructuredLLMExtractorAdapter:
                 "model": self.model_name,
                 "stream": False,
                 "think": False,
-                "format": _LLMStructuredExtractionPayload.model_json_schema(),
-                "options": {"temperature": 0.0, "num_predict": 1536},
+                "format": self._OLLAMA_EXTRACTION_SCHEMA,
+                "options": {"temperature": 0.0, "num_predict": 1024, "repeat_penalty": 1.05},
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Extract factual knowledge graph triples strictly using these ontology "
-                            "classes and predicates. Return empty triples when no fact holds.\n"
-                            f"{self._ontology_brief(tbox)}"
-                        ),
-                    },
-                    {"role": "user", "content": f"Text:\n{chunk.text}"},
+                    {"role": "system", "content": "You are a strict Knowledge Graph triple extractor."},
+                    {"role": "user", "content": self._build_extraction_prompt(chunk, tbox)},
                 ],
             },
         )
@@ -458,7 +475,7 @@ class StructuredLLMExtractorAdapter:
                     "model": self.model_name,
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.0, "num_predict": 2048},
+                    "options": {"temperature": 0.0, "num_predict": 2048, "repeat_penalty": 1.05},
                     "messages": msgs,
                 }
                 if json_format is not None:
