@@ -393,7 +393,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
             resp = httpx.post(
                 f"{self.base_url}/api/embed",
                 timeout=self.timeout_sec,
-                json={"model": self.model_name, "input": [text]},
+                json={"model": self.model_name, "input": [text], "truncate": True},
             )
             resp.raise_for_status()
             embs = resp.json().get("embeddings") or []
@@ -427,7 +427,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
                 resp = httpx.post(
                     f"{self.base_url}/api/embed",
                     timeout=self.timeout_sec,
-                    json={"model": self.model_name, "input": part},
+                    json={"model": self.model_name, "input": part, "truncate": True},
                 )
                 resp.raise_for_status()
                 embs = resp.json().get("embeddings") or []

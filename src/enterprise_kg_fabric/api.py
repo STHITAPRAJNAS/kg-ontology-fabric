@@ -113,6 +113,9 @@ class BuildGraphRequest(BaseModel):
     incremental: bool = True
     validate_shacl: bool = True
     allow_dynamic_emergent: bool = True
+    kb_ids: list[str] | None = None
+    max_chunks: int | None = None
+    max_chunks_per_kb: int | None = None
     wait: bool = False
 
 
@@ -963,6 +966,9 @@ def create_kg_fabric_app(
             incremental=req.incremental,
             validate_shacl=req.validate_shacl,
             allow_dynamic_emergent=req.allow_dynamic_emergent,
+            max_chunks=req.max_chunks,
+            kb_ids=req.kb_ids,
+            max_chunks_per_kb=req.max_chunks_per_kb,
         )
 
     # -------------------------------------------------------------------------

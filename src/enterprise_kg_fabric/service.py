@@ -932,6 +932,7 @@ class EnterpriseKGOntologyService:
                 build_rep = await self.build_or_update_knowledge_graph(
                     tenant_id=safe_tenant,
                     incremental=True,
+                    kb_ids=sorted({c.kb_id for c in created_chunks}),
                 )
                 graph_entities_total = build_rep.canonical_entities_after_er
                 graph_edges_total = build_rep.active_edges_upserted
@@ -990,7 +991,9 @@ class EnterpriseKGOntologyService:
             graph_edges_total = 0
             if scoped_req.auto_build_graph and created_chunks:
                 build_rep = await self.build_or_update_knowledge_graph(
-                    tenant_id=safe_tenant, incremental=True
+                    tenant_id=safe_tenant,
+                    incremental=True,
+                    kb_ids=sorted({c.kb_id for c in created_chunks}),
                 )
                 graph_entities_total = build_rep.canonical_entities_after_er
                 graph_edges_total = build_rep.active_edges_upserted
@@ -1042,9 +1045,17 @@ class EnterpriseKGOntologyService:
                     tables=tables,
                     semantic_models=sem_models,
                     default_acl_groups=list(default_acl_groups or ["public"]),
-                    auto_build_graph=auto_build_graph,
+                    auto_build_graph=False,
                 )
             )
+            if auto_build_graph:
+                dbt_build = await self.build_or_update_knowledge_graph(
+                    tenant_id=tenant_id,
+                    incremental=True,
+                    kb_ids=[kb_id, f"{kb_id}_domain_onto"],
+                )
+                onto_res.graph_entities_total = dbt_build.canonical_entities_after_er
+                onto_res.graph_edges_total = dbt_build.active_edges_upserted
             rep.tbox_classes_added += onto_res.domain_classes_induced
             rep.tbox_relations_added += onto_res.domain_relations_induced
             rep.graph_entities_total = onto_res.graph_entities_total or rep.graph_entities_total
@@ -1101,7 +1112,9 @@ class EnterpriseKGOntologyService:
 
             if scoped_req.auto_build_graph and created_chunks:
                 build_rep = await self.build_or_update_knowledge_graph(
-                    tenant_id=safe_tenant, incremental=True
+                    tenant_id=safe_tenant,
+                    incremental=True,
+                    kb_ids=sorted({c.kb_id for c in created_chunks}),
                 )
                 ind_res.graph_entities_total = build_rep.canonical_entities_after_er
                 ind_res.graph_edges_total = build_rep.active_edges_upserted
@@ -1233,9 +1246,15 @@ class EnterpriseKGOntologyService:
                         tables=live_tables,
                         include_staging_tables=conn.include_staging_tables,
                         default_acl_groups=conn.default_acl_groups,
-                        auto_build_graph=auto_build_graph,
+                        auto_build_graph=False,
                     )
                 )
+                if auto_build_graph:
+                    await self.build_or_update_knowledge_graph(
+                        tenant_id=safe_tenant,
+                        incremental=True,
+                        kb_ids=[conn.kb_id, onto_kb_id],
+                    )
                 domain_classes = onto_rep.domain_classes_induced
                 domain_relations = onto_rep.domain_relations_induced
                 implicit_fks = onto_rep.implicit_fks_inferred
@@ -1487,22 +1506,27 @@ class EnterpriseKGOntologyService:
         refresh_communities: bool = True,
         max_inline_community_entities: int = 25_000,
         max_chunks: int | None = None,
+        kb_ids: list[str] | None = None,
+        max_chunks_per_kb: int | None = None,
     ) -> KGGraphBuildReport:
         with _otel_span("kg_fabric.build_or_update_knowledge_graph"):
             safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
-            await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant)
+            await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant, kb_ids=kb_ids)
             tbox = await self.load_or_get_tbox(safe_tenant)
             # Induce once. An induction that found nothing is still an induction: re-running it on
             # every build made a no-op build cost as much as a full pass over every chunk.
             if not tbox.classes and await self.vector_store.load_tbox(safe_tenant) is None:
-                tbox, _ = await self.induce_and_align_ontology(tenant_id=safe_tenant)
+                tbox, _ = await self.induce_and_align_ontology(tenant_id=safe_tenant, kb_ids=kb_ids)
 
             registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+            target_kb_filter = set(kb_ids) if kb_ids else None
             total_chunks_inspected = 0
             delta_chunks_to_extract: list[VectorChunkRecord] = []
             modified_chunk_ids: list[str] = []
 
             for kb in registered_kbs:
+                if target_kb_filter is not None and kb.kb_id not in target_kb_filter:
+                    continue
                 if incremental:
                     total_chunks_inspected += await self.vector_store.count_kb_chunks(
                         kb.kb_id, tenant_id=safe_tenant
@@ -1510,13 +1534,18 @@ class EnterpriseKGOntologyService:
                     budget = None if not max_chunks else max_chunks - len(delta_chunks_to_extract)
                     if budget is not None and budget <= 0:
                         continue
+                    per_kb_limit = budget
+                    if max_chunks_per_kb is not None and max_chunks_per_kb > 0:
+                        per_kb_limit = (
+                            min(budget, max_chunks_per_kb) if budget is not None else max_chunks_per_kb
+                        )
                     delta = await self.vector_store.fetch_kb_chunks(
                         kb.kb_id,
                         only_unindexed_or_changed=True,
                         target_tbox_version=tbox.version,
                         tenant_id=safe_tenant,
                         resolve_reference_text=True,
-                        limit=budget,
+                        limit=per_kb_limit,
                     )
                     delta_chunks_to_extract.extend(delta)
                     for chk in delta:
@@ -1527,6 +1556,7 @@ class EnterpriseKGOntologyService:
                         only_unindexed_or_changed=False,
                         tenant_id=safe_tenant,
                         resolve_reference_text=True,
+                        limit=max_chunks_per_kb if (max_chunks_per_kb and max_chunks_per_kb > 0) else None,
                     )
                     total_chunks_inspected += len(all_kb_chunks)
                     delta_chunks_to_extract.extend(all_kb_chunks)
@@ -2971,7 +3001,11 @@ class EnterpriseKGOntologyService:
             self._principal_enforcer.require_role(get_current_principal(), "writer")
         created = await self.ingest_raw_documents(docs) if docs else []
         if request.auto_build_graph and created:
-            await self.build_or_update_knowledge_graph(tenant_id=prop.tenant_id, incremental=True)
+            await self.build_or_update_knowledge_graph(
+                tenant_id=prop.tenant_id,
+                incremental=True,
+                kb_ids=sorted({c.kb_id for c in created}),
+            )
         if prop.staged_ingest_pending:
             prop.staged_ingest_pending = False
             prop.updated_at = utc_now_iso()
@@ -3107,7 +3141,11 @@ class EnterpriseKGOntologyService:
 
         created_chunks = await self.ingest_raw_documents(all_docs) if all_docs else []
         if request.auto_build_graph and created_chunks:
-            await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+            await self.build_or_update_knowledge_graph(
+                tenant_id=safe_tenant,
+                incremental=True,
+                kb_ids=sorted({c.kb_id for c in created_chunks}),
+            )
 
         return DataContractIngestionReport(
             tenant_id=safe_tenant,
@@ -3278,7 +3316,11 @@ class EnterpriseKGOntologyService:
 
         created_chunks = await self.ingest_raw_documents(docs) if docs else []
         if request.auto_build_graph and created_chunks:
-            await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+            await self.build_or_update_knowledge_graph(
+                tenant_id=safe_tenant,
+                incremental=True,
+                kb_ids=sorted({c.kb_id for c in created_chunks}),
+            )
 
         return OKFBundleIngestionReport(
             tenant_id=safe_tenant,
@@ -3651,8 +3693,8 @@ class EnterpriseKGOntologyService:
                         + "\n".join(f"- {t[:400]}" for t in texts),
                         "You label clusters of related enterprise knowledge-base passages.",
                     )
-                report.llm_summary_calls += 1
                 if out:
+                    report.llm_summary_calls += 1
                     rec.summary = out.strip()[:600]
 
         all_records = [r for recs in built.values() for r in recs]

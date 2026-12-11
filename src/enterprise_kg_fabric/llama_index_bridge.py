@@ -101,7 +101,10 @@ class LlamaIndexHierarchicalNodeParser:
         if not scrubbed_content:
             return []
 
-        raw_sections = re.split(r"\n(?=#{1,3}\s+)", scrubbed_content)
+        raw_sections = re.split(
+            r"\n(?=(?:#{1,3}\s+|={2,4}\s*[^=\n]+?\s*={2,4}\s*(?:\n|$)))",
+            scrubbed_content,
+        )
         records: list[VectorChunkRecord] = []
         parent_id = f"{doc.doc_id}::root"
 
@@ -110,10 +113,31 @@ class LlamaIndexHierarchicalNodeParser:
             if not sec_clean:
                 continue
             lines = sec_clean.splitlines()
-            header_line = lines[0].lstrip("#").strip() if lines[0].startswith("#") else doc.title
+            first_ln = lines[0].strip()
+            if first_ln.startswith("#"):
+                header_line = first_ln.lstrip("#").strip()
+            elif first_ln.startswith("==") and first_ln.endswith("=="):
+                header_line = first_ln.strip("=").strip()
+            else:
+                header_line = doc.title
             section_path = f"{doc.title} > {header_line}" if header_line != doc.title else doc.title
 
-            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", sec_clean) if p.strip()]
+            raw_paras = [p.strip() for p in re.split(r"\n\s*\n", sec_clean) if p.strip()]
+            paragraphs: list[str] = []
+            step = max(200, self.max_chunk_chars - self.chunk_overlap_chars)
+            for rp in raw_paras:
+                if len(rp) <= self.max_chunk_chars:
+                    paragraphs.append(rp)
+                else:
+                    # Split oversized single-newline blocks by line or sentence window so chunks never overflow max_chunk_chars
+                    sub_lines = [ln.strip() for ln in rp.splitlines() if ln.strip()]
+                    if len(sub_lines) > 1 and all(len(ln) <= self.max_chunk_chars for ln in sub_lines):
+                        paragraphs.extend(sub_lines)
+                    else:
+                        for start in range(0, len(rp), step):
+                            piece = rp[start : start + self.max_chunk_chars].strip()
+                            if piece:
+                                paragraphs.append(piece)
             buffer = ""
             sub_chunks: list[str] = []
             for para in paragraphs:
