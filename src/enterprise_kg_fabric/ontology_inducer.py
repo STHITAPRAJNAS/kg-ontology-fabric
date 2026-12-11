@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -17,6 +18,8 @@ from .models import (
     OntologyStatus,
     UpperOntologyCategory,
     VectorChunkRecord,
+    normalize_ontology_class_name,
+    normalize_ontology_predicate,
 )
 from .vector_clustering import EmbeddingProvider, SubLinearVectorCentroidSampler, cosine_similarity
 
@@ -431,30 +434,92 @@ class AutomatedOntologyInducer:
         prompt = (
             "Given these representative enterprise knowledge-base excerpts, induce a concise "
             "domain ontology as strict JSON with keys 'classes' and 'relations'.\n"
-            "Each class item: {\"name\": \"PascalCase\", \"upper_category\": \"SystemOrAsset|ActorOrOrg|PolicyOrStandard|MetricOrFinancial|LocationOrRegion|EventOrIncident|DataOrArtifact\", \"description\": \"...\"}\n"
-            "Each relation item: {\"predicate\": \"UPPER_SNAKE\", \"domain_class\": \"...\", \"range_class\": \"...\", \"description\": \"...\", \"is_functional\": false}\n\n"
+            'Each class item: {"name": "PascalCase", "upper_category": '
+            '"p:SystemOrAsset|p:ActorOrOrg|p:ProcessOrEvent|p:PolicyOrStandard|p:DataOrArtifact|p:LocationOrRegion|p:MetricOrFinancial", '
+            '"description": "..."}\n'
+            'Each relation item: {"predicate": "UPPER_SNAKE", "domain_class": "...", "range_class": "...", "description": "...", "is_functional": false}\n\n'
             f"Excerpts:\n{excerpts}"
         )
-        raw = gen(prompt, "You are an enterprise ontology engineer. Return ONLY valid JSON.")
+        schema_dict = {
+            "type": "object",
+            "properties": {
+                "classes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "upper_category": {"type": "string"},
+                            "description": {"type": "string"},
+                        },
+                        "required": ["name", "upper_category", "description"],
+                    },
+                },
+                "relations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "predicate": {"type": "string"},
+                            "domain_class": {"type": "string"},
+                            "range_class": {"type": "string"},
+                            "description": {"type": "string"},
+                            "is_functional": {"type": "boolean"},
+                        },
+                        "required": ["predicate", "domain_class", "range_class", "description"],
+                    },
+                },
+            },
+            "required": ["classes", "relations"],
+        }
+        import inspect
+        import logging
+
+        sys_prompt = "You are an enterprise ontology engineer. Return ONLY valid JSON."
+        try:
+            sig = inspect.signature(gen)
+            if "json_format" in sig.parameters:
+                raw = gen(prompt, sys_prompt, json_format=schema_dict)
+            else:
+                raw = gen(prompt, sys_prompt)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("LLM ontology induction call failed: %s", exc)
+            return [], []
         if not raw:
             return [], []
         try:
             import json as _json
 
-            m = re.search(r"\{.*\}", raw, re.S)
-            payload = _json.loads(m.group(0) if m else raw)
+            brace_idx = raw.find("{")
+            if brace_idx < 0:
+                return [], []
+            payload, _ = _json.JSONDecoder().raw_decode(raw[brace_idx:])
+            if not isinstance(payload, dict):
+                return [], []
             out_cls: list[RawCandidateClass] = []
             out_rel: list[RawCandidateRelation] = []
             first_kb = sampled_chunks[0].kb_id
             first_cid = sampled_chunks[0].chunk_id
+            cat_map = {
+                "systemorasset": UpperOntologyCategory.SYSTEM_OR_ASSET,
+                "actorororg": UpperOntologyCategory.ACTOR_OR_ORG,
+                "processorevent": UpperOntologyCategory.PROCESS_OR_EVENT,
+                "eventorincident": UpperOntologyCategory.PROCESS_OR_EVENT,
+                "policyorstandard": UpperOntologyCategory.POLICY_OR_STANDARD,
+                "dataorartifact": UpperOntologyCategory.DATA_OR_ARTIFACT,
+                "locationorregion": UpperOntologyCategory.LOCATION_OR_REGION,
+                "metricorfinancial": UpperOntologyCategory.METRIC_OR_FINANCIAL,
+            }
             for item in payload.get("classes", []) or []:
-                name = str(item.get("name", "")).strip()
-                if not name:
+                if not isinstance(item, dict):
                     continue
-                try:
-                    ucat = UpperOntologyCategory(str(item.get("upper_category", "SystemOrAsset")))
-                except ValueError:
-                    ucat = UpperOntologyCategory.SYSTEM_OR_ASSET
+                raw_name = str(item.get("name") or item.get("class_name") or "").strip()
+                if not raw_name:
+                    continue
+                name = normalize_ontology_class_name(raw_name)
+                raw_cat = str(item.get("upper_category", "p:SystemOrAsset")).strip()
+                norm_cat = re.sub(r"^p:", "", raw_cat, flags=re.I).lower().replace("_", "").replace(" ", "")
+                ucat = cat_map.get(norm_cat, UpperOntologyCategory.SYSTEM_OR_ASSET)
                 out_cls.append(
                     RawCandidateClass(
                         raw_name=name,
@@ -466,14 +531,19 @@ class AutomatedOntologyInducer:
                     )
                 )
             for item in payload.get("relations", []) or []:
-                pred = str(item.get("predicate", "")).strip().upper().replace(" ", "_")
-                if not pred:
+                if not isinstance(item, dict):
                     continue
+                raw_pred = str(item.get("predicate", "")).strip()
+                if not raw_pred:
+                    continue
+                pred = normalize_ontology_predicate(raw_pred)
+                dom_raw = item.get("domain_class") or (item.get("domain_classes") or ["SystemOrAsset"])[0]
+                rng_raw = item.get("range_class") or (item.get("range_classes") or ["SystemOrAsset"])[0]
                 out_rel.append(
                     RawCandidateRelation(
                         raw_predicate=pred,
-                        domain_class=str(item.get("domain_class", "SystemOrAsset")),
-                        range_class=str(item.get("range_class", "SystemOrAsset")),
+                        domain_class=normalize_ontology_class_name(str(dom_raw)),
+                        range_class=normalize_ontology_class_name(str(rng_raw)),
                         description=str(item.get("description", f"LLM-induced relation {pred}")),
                         kb_id=first_kb,
                         chunk_id=first_cid,
@@ -482,7 +552,8 @@ class AutomatedOntologyInducer:
                     )
                 )
             return out_cls, out_rel
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed parsing LLM ontology induction JSON: %s", exc)
             return [], []
 
     def discover_candidates_from_chunk(
@@ -997,6 +1068,14 @@ class OWLSHACLCompiler:
     """
 
     @staticmethod
+    def _safe_iri_local(raw: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_\-]", "_", str(raw or "").strip())
+        cleaned = re.sub(r"_+", "_", cleaned).strip("_") or "Concept"
+        if cleaned[0].isdigit():
+            cleaned = f"n_{cleaned}"
+        return cleaned
+
+    @staticmethod
     def export_turtle(tbox: EnterpriseCompiledTBox) -> str:
         g = Graph()
         g.bind("ent", ENT_NS)
@@ -1005,30 +1084,36 @@ class OWLSHACLCompiler:
         g.bind("rdfs", RDFS)
         g.bind("sh", SH)
 
-        ontology_uri = URIRef(f"https://enterprise.kg.fabric/tenants/{tbox.tenant_id}/ontology/{tbox.version}")
+        safe_tid = urllib.parse.quote(str(tbox.tenant_id), safe="A-Za-z0-9_-")
+        safe_ver = urllib.parse.quote(str(tbox.version), safe="A-Za-z0-9._-")
+        ontology_uri = URIRef(f"https://enterprise.kg.fabric/tenants/{safe_tid}/ontology/{safe_ver}")
         g.add((ontology_uri, RDF.type, OWL.Ontology))
         g.add((ontology_uri, OWL.versionInfo, Literal(tbox.version)))
 
         # 1. Declare Upper Ontology Classes
         for upper in UpperOntologyCategory:
-            u_name = upper.value.split(":")[-1]
+            u_name = OWLSHACLCompiler._safe_iri_local(upper.value.split(":")[-1])
             u_uri = UPPER_NS[u_name]
             g.add((u_uri, RDF.type, OWL.Class))
             g.add((u_uri, RDFS.label, Literal(u_name)))
 
         # 2. Declare Induced Domain Classes & SHACL NodeShapes
         for cls_name, cls_def in tbox.classes.items():
-            c_uri = ENT_NS[cls_name]
-            u_name = cls_def.upper_category.value.split(":")[-1]
+            safe_cls = OWLSHACLCompiler._safe_iri_local(cls_name)
+            c_uri = ENT_NS[safe_cls]
+            u_name = OWLSHACLCompiler._safe_iri_local(cls_def.upper_category.value.split(":")[-1])
             g.add((c_uri, RDF.type, OWL.Class))
-            g.add((c_uri, RDFS.subClassOf, UPPER_NS[u_name]))
+            if cls_def.parent_class:
+                g.add((c_uri, RDFS.subClassOf, ENT_NS[OWLSHACLCompiler._safe_iri_local(cls_def.parent_class)]))
+            else:
+                g.add((c_uri, RDFS.subClassOf, UPPER_NS[u_name]))
             g.add((c_uri, RDFS.label, Literal(cls_name)))
             g.add((c_uri, RDFS.comment, Literal(cls_def.description)))
             for syn in cls_def.synonyms:
-                g.add((c_uri, OWL.equivalentClass, ENT_NS[syn.replace(" ", "")]))
+                g.add((c_uri, OWL.equivalentClass, ENT_NS[OWLSHACLCompiler._safe_iri_local(syn)]))
 
             # SHACL NodeShape ensuring every entity node has a canonicalName string
-            shape_uri = ENT_NS[f"{cls_name}Shape"]
+            shape_uri = ENT_NS[f"{safe_cls}Shape"]
             g.add((shape_uri, RDF.type, SH.NodeShape))
             g.add((shape_uri, SH.targetClass, c_uri))
             prop_bnode = BNode()
@@ -1039,7 +1124,7 @@ class OWLSHACLCompiler:
 
         # 3. Declare Induced ObjectProperties (Relations)
         for pred_name, rel_def in tbox.relations.items():
-            p_uri = ENT_NS[pred_name]
+            p_uri = ENT_NS[OWLSHACLCompiler._safe_iri_local(pred_name)]
             g.add((p_uri, RDF.type, OWL.ObjectProperty))
             if rel_def.is_functional:
                 g.add((p_uri, RDF.type, OWL.FunctionalProperty))
@@ -1048,9 +1133,9 @@ class OWLSHACLCompiler:
             g.add((p_uri, RDFS.label, Literal(pred_name)))
             g.add((p_uri, RDFS.comment, Literal(rel_def.description)))
             if len(rel_def.domain_classes) == 1:
-                g.add((p_uri, RDFS.domain, ENT_NS[rel_def.domain_classes[0]]))
+                g.add((p_uri, RDFS.domain, ENT_NS[OWLSHACLCompiler._safe_iri_local(rel_def.domain_classes[0])]))
             if len(rel_def.range_classes) == 1:
-                g.add((p_uri, RDFS.range, ENT_NS[rel_def.range_classes[0]]))
+                g.add((p_uri, RDFS.range, ENT_NS[OWLSHACLCompiler._safe_iri_local(rel_def.range_classes[0])]))
 
         return g.serialize(format="turtle")
 
@@ -1067,12 +1152,12 @@ class OWLSHACLCompiler:
         data_graph.bind("ent", ENT_NS)
 
         for ent in entities:
-            e_uri = ENT_NS[re.sub(r"[^a-zA-Z0-9_\-]", "_", ent.entity_id)]
-            data_graph.add((e_uri, RDF.type, ENT_NS[ent.ontology_class]))
+            e_uri = ENT_NS[OWLSHACLCompiler._safe_iri_local(ent.entity_id)]
+            data_graph.add((e_uri, RDF.type, ENT_NS[OWLSHACLCompiler._safe_iri_local(ent.ontology_class)]))
             data_graph.add((e_uri, ENT_NS.canonicalName, Literal(ent.canonical_name, datatype=XSD.string)))
 
         entity_id_map = {
-            e.entity_id: ENT_NS[re.sub(r"[^a-zA-Z0-9_\-]", "_", e.entity_id)]
+            e.entity_id: ENT_NS[OWLSHACLCompiler._safe_iri_local(e.entity_id)]
             for e in entities
         }
         for edge in edges:
@@ -1081,7 +1166,7 @@ class OWLSHACLCompiler:
             s_uri = entity_id_map.get(edge.source_entity_id)
             o_uri = entity_id_map.get(edge.target_entity_id)
             if s_uri is not None and o_uri is not None:
-                data_graph.add((s_uri, ENT_NS[edge.predicate], o_uri))
+                data_graph.add((s_uri, ENT_NS[OWLSHACLCompiler._safe_iri_local(edge.predicate)], o_uri))
 
         try:
             from pyshacl import validate

@@ -97,6 +97,7 @@ from .llama_index_bridge import (
 from .llm_extractor import AsyncCircuitBreaker, StructuredLLMExtractorAdapter
 from .mcp_server import KGFabricMcpServer, create_fastmcp_server
 from .models import (
+    SHARED_TENANT_ID,
     AnswerabilityCheckRequest,
     AnswerabilityCheckResponse,
     ChunkExtractionResult,
@@ -146,6 +147,8 @@ from .models import (
     VectorChunkRecord,
     VectorKBColumnMapping,
     VectorKBRegistration,
+    domain_matches_filter,
+    normalize_domain_path,
 )
 from .multimodal_ingestor import MultimodalDocumentIngestor
 from .ontology_inducer import AutomatedOntologyInducer, OWLSHACLCompiler
@@ -163,6 +166,7 @@ from .vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
     GeminiOrFallbackEmbeddingProvider,
+    OllamaEmbeddingProvider,
     OpenAIEmbeddingProvider,
     SemanticFeatureHashEmbeddingProvider,
     SentenceTransformerEmbeddingProvider,
@@ -243,6 +247,9 @@ __all__ = [
     "KGQualityScorecardReport",
     "KGQualityAuditor",
     "get_rls_app_role_ddl",
+    "SHARED_TENANT_ID",
+    "normalize_domain_path",
+    "domain_matches_filter",
     "UpperOntologyCategory",
     "OntologyStatus",
     "KBSourceType",
@@ -289,6 +296,7 @@ __all__ = [
     "FederatedEmbeddingModelRouter",
     "SemanticFeatureHashEmbeddingProvider",
     "GeminiOrFallbackEmbeddingProvider",
+    "OllamaEmbeddingProvider",
     "OpenAIEmbeddingProvider",
     "BedrockEmbeddingProvider",
     "SentenceTransformerEmbeddingProvider",

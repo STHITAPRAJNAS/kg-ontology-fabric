@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Sequence
 
 from ..models import (
+    SHARED_TENANT_ID,
     CommunitySummaryRecord,
     DLQFailedChunkRecord,
     EnterpriseCompiledTBox,
@@ -22,6 +23,8 @@ from ..models import (
     SyncJobStatus,
     VectorChunkRecord,
     VectorKBRegistration,
+    domain_matches_filter,
+    normalize_domain_path,
     utc_now_iso,
 )
 from ..vector_clustering import (
@@ -46,6 +49,25 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_warehouse_connectors",
     "kg_ontology_proposals",
 }
+
+
+def _read_tenant_ids(tenant_id: str, include_shared: bool = True) -> list[str]:
+    if include_shared and tenant_id and tenant_id not in ("*", SHARED_TENANT_ID):
+        return [tenant_id, SHARED_TENANT_ID]
+    return [tenant_id]
+
+
+def _sql_domain_filters(domain_filter: Sequence[str] | None) -> tuple[list[str] | None, list[str] | None]:
+    if not domain_filter:
+        return None, None
+    exact = [normalize_domain_path(d) for d in domain_filter if d and normalize_domain_path(d)]
+    if not exact:
+        return None, None
+    prefixes = [
+        d.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+        for d in exact
+    ]
+    return exact, prefixes
 
 
 def is_job_heartbeat_stale(job: SyncJobRecord, stale_timeout_sec: float = 45.0) -> bool:
@@ -297,6 +319,14 @@ CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
     );
 
+DROP POLICY IF EXISTS rls_kb_federation_shared_read ON kb_federation_registry;
+CREATE POLICY rls_kb_federation_shared_read ON kb_federation_registry
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
 DROP POLICY IF EXISTS rls_unified_chunks_tenant ON unified_rag_chunks;
 CREATE POLICY rls_unified_chunks_tenant ON unified_rag_chunks
     USING (
@@ -308,6 +338,14 @@ CREATE POLICY rls_unified_chunks_tenant ON unified_rag_chunks
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
     );
 
+DROP POLICY IF EXISTS rls_unified_chunks_shared_read ON unified_rag_chunks;
+CREATE POLICY rls_unified_chunks_shared_read ON unified_rag_chunks
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
 DROP POLICY IF EXISTS rls_canonical_entities_tenant ON canonical_entity_embeddings;
 CREATE POLICY rls_canonical_entities_tenant ON canonical_entity_embeddings
     USING (
@@ -317,6 +355,14 @@ CREATE POLICY rls_canonical_entities_tenant ON canonical_entity_embeddings
     WITH CHECK (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_canonical_entities_shared_read ON canonical_entity_embeddings;
+CREATE POLICY rls_canonical_entities_shared_read ON canonical_entity_embeddings
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
     );
 
 DROP POLICY IF EXISTS rls_tbox_registry_tenant ON enterprise_tbox_registry;
@@ -361,6 +407,14 @@ CREATE POLICY rls_community_summaries_tenant ON kg_community_summaries
     WITH CHECK (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_community_summaries_shared_read ON kg_community_summaries;
+CREATE POLICY rls_community_summaries_shared_read ON kg_community_summaries
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
     );
 
 DROP POLICY IF EXISTS rls_warehouse_connectors_tenant ON kg_warehouse_connectors;
@@ -453,6 +507,7 @@ class PgVectorStorePort(ABC):
         limit: int = 50,
         offset: int = 0,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[dict[str, Any]]:
         return []
 
@@ -461,7 +516,9 @@ class PgVectorStorePort(ABC):
     ) -> None:
         return None
 
-    async def load_community_summaries(self, tenant_id: str) -> list[CommunitySummaryRecord]:
+    async def load_community_summaries(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[CommunitySummaryRecord]:
         return []
 
     async def get_legacy_sync_cursor(self, kb_id: str) -> str | None:
@@ -554,7 +611,9 @@ class PgVectorStorePort(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def list_registered_kbs(self, tenant_id: str | None = None) -> list[VectorKBRegistration]:
+    async def list_registered_kbs(
+        self, tenant_id: str | None = None, include_shared: bool = False
+    ) -> list[VectorKBRegistration]:
         raise NotImplementedError
 
     @abstractmethod
@@ -602,6 +661,7 @@ class PgVectorStorePort(ABC):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         return []
 
@@ -629,6 +689,7 @@ class PgVectorStorePort(ABC):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         raise NotImplementedError
 
@@ -638,6 +699,7 @@ class PgVectorStorePort(ABC):
         tenant_id: str,
         query_embedding: list[float],
         top_k: int = 5,
+        include_shared: bool = True,
     ) -> list[tuple[KGEntityNode, float]]:
         raise NotImplementedError
 
@@ -785,11 +847,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         limit: int = 50,
         offset: int = 0,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[dict[str, Any]]:
         caller_set = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
+        allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared))
         chunks = []
         for c in self._kb_tables.get(kb_id, {}).values():
-            if c.tenant_id != tenant_id:
+            if c.tenant_id not in allowed_tenants:
                 continue
             if caller_set is not None:
                 c_acls = {g.lower() for g in (c.acl_groups or ["public"])}
@@ -803,7 +867,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 {
                     "doc_id": c.doc_id,
                     "kb_id": kb_id,
-                    "tenant_id": tenant_id,
+                    "tenant_id": c.tenant_id,
                     "chunk_count": 0,
                     "acl_groups": set(),
                     "title": c.metadata.get("title", c.doc_id),
@@ -825,8 +889,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
     ) -> None:
         self._communities[tenant_id] = list(summaries)
 
-    async def load_community_summaries(self, tenant_id: str) -> list[CommunitySummaryRecord]:
-        return list(self._communities.get(tenant_id, []))
+    async def load_community_summaries(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[CommunitySummaryRecord]:
+        out: list[CommunitySummaryRecord] = []
+        for tid in _read_tenant_ids(tenant_id, include_shared):
+            out.extend(self._communities.get(tid, []))
+        return out
 
     async def get_legacy_sync_cursor(self, kb_id: str) -> str | None:
         return self._legacy_cursors.get(kb_id)
@@ -934,10 +1003,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             "dlq_records_removed": before_dlq - len(self._dlq_records),
         }
 
-    async def list_registered_kbs(self, tenant_id: str | None = None) -> list[VectorKBRegistration]:
+    async def list_registered_kbs(
+        self, tenant_id: str | None = None, include_shared: bool = False
+    ) -> list[VectorKBRegistration]:
         all_kbs = list(self._kb_registry.values())
         if tenant_id is not None:
-            return [kb for kb in all_kbs if kb.tenant_id == tenant_id]
+            allowed = set(_read_tenant_ids(tenant_id, include_shared))
+            return [kb for kb in all_kbs if kb.tenant_id in allowed]
         return all_kbs
 
     async def upsert_kb_chunks(self, kb_id: str, chunks: Sequence[VectorChunkRecord]) -> int:
@@ -1010,19 +1082,21 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         if not chunk_ids:
             return []
         target_ids = set(chunk_ids)
+        allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared))
         caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
         out_by_id: dict[str, RetrievedChunkContext] = {}
         for kid, table in self._kb_tables.items():
             if kb_filter is not None and kid not in kb_filter:
                 continue
             for cid, chk in table.items():
-                if cid not in target_ids or chk.tenant_id != tenant_id:
+                if cid not in target_ids or chk.tenant_id not in allowed_tenants:
                     continue
-                if domain_filter is not None and chk.domain_tag not in domain_filter:
+                if domain_filter is not None and not domain_matches_filter(chk.domain_tag, domain_filter):
                     continue
                 chk_acls = list(chk.acl_groups or ["public"])
                 if caller_acls is not None:
@@ -1119,19 +1193,20 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         candidate_chunks: list[VectorChunkRecord] = []
         kb_allow = set(kb_filter) if kb_filter else None
-        dom_allow = set(domain_filter) if domain_filter else None
+        allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared))
         caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
 
         for kb_id, table in self._kb_tables.items():
             if kb_allow is not None and kb_id not in kb_allow:
                 continue
             for chk in table.values():
-                if chk.tenant_id != tenant_id:
+                if chk.tenant_id not in allowed_tenants:
                     continue
-                if dom_allow is not None and chk.domain_tag not in dom_allow:
+                if domain_filter is not None and not domain_matches_filter(chk.domain_tag, domain_filter):
                     continue
                 if caller_acls is not None:
                     chk_acls = {g.lower() for g in chk.acl_groups}
@@ -1222,10 +1297,12 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         tenant_id: str,
         query_embedding: list[float],
         top_k: int = 5,
+        include_shared: bool = True,
     ) -> list[tuple[KGEntityNode, float]]:
+        allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared))
         scored: list[tuple[KGEntityNode, float]] = []
         for ent in self._entity_index.values():
-            if ent.tenant_id != tenant_id:
+            if ent.tenant_id not in allowed_tenants:
                 continue
             sim = cosine_similarity(query_embedding, ent.embedding)
             scored.append((ent, sim))
@@ -1805,12 +1882,15 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 "dlq_records_removed": dlq_removed,
             }
 
-    async def list_registered_kbs(self, tenant_id: str | None = None) -> list[VectorKBRegistration]:
+    async def list_registered_kbs(
+        self, tenant_id: str | None = None, include_shared: bool = False
+    ) -> list[VectorKBRegistration]:
         async with self._scoped_conn(tenant_id or "*") as conn:
             if tenant_id:
+                tids = _read_tenant_ids(tenant_id, include_shared)
                 rows = await conn.fetch(
-                    "SELECT * FROM kb_federation_registry WHERE tenant_id = $1 ORDER BY kb_id",
-                    tenant_id,
+                    "SELECT * FROM kb_federation_registry WHERE tenant_id = ANY($1::text[]) ORDER BY kb_id",
+                    tids,
                 )
             else:
                 rows = await conn.fetch("SELECT * FROM kb_federation_registry ORDER BY kb_id")
@@ -1819,6 +1899,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     kb_id=r["kb_id"],
                     tenant_id=r["tenant_id"],
                     domain_tag=r["domain_tag"],
+                    shared_across_tenants=(r["tenant_id"] == SHARED_TENANT_ID),
                     source_type=r["source_type"],
                     postgres_dsn_alias=r["postgres_dsn_alias"],
                     schema_name=r["schema_name"],
@@ -2024,23 +2105,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         limit: int = 50,
         offset: int = 0,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[dict[str, Any]]:
+        tids = _read_tenant_ids(tenant_id, include_shared)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
                 SELECT doc_id,
+                       MIN(tenant_id) AS owner_tenant_id,
                        count(*) AS chunk_count,
                        MAX(updated_at) AS last_updated,
                        MIN(metadata->>'title') AS title
                 FROM unified_rag_chunks
-                WHERE tenant_id = $1
+                WHERE tenant_id = ANY($1::text[])
                   AND kb_id = $2
                   AND ($5::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $5::text[])
                 GROUP BY doc_id
                 ORDER BY doc_id ASC
                 LIMIT $3 OFFSET $4
                 """,
-                tenant_id,
+                tids,
                 kb_id,
                 limit,
                 offset,
@@ -2050,7 +2134,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 {
                     "doc_id": str(r["doc_id"]),
                     "kb_id": kb_id,
-                    "tenant_id": tenant_id,
+                    "tenant_id": str(r["owner_tenant_id"] or tenant_id),
                     "chunk_count": int(r["chunk_count"]),
                     "title": r["title"] or str(r["doc_id"]),
                     "updated_at": r["last_updated"].isoformat() if r["last_updated"] else utc_now_iso(),
@@ -2082,11 +2166,14 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     rows,
                 )
 
-    async def load_community_summaries(self, tenant_id: str) -> list[CommunitySummaryRecord]:
+    async def load_community_summaries(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[CommunitySummaryRecord]:
+        tids = _read_tenant_ids(tenant_id, include_shared)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
-                "SELECT summary_json FROM kg_community_summaries WHERE tenant_id = $1 ORDER BY community_id ASC",
-                tenant_id,
+                "SELECT summary_json FROM kg_community_summaries WHERE tenant_id = ANY($1::text[]) ORDER BY community_id ASC",
+                tids,
             )
             return [
                 CommunitySummaryRecord.model_validate(self._parse_json_safe(r["summary_json"]))
@@ -2241,9 +2328,14 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             return
         regs = {
             kb.kb_id: kb
-            for kb in (kbs if kbs is not None else await self.list_registered_kbs(tenant_id=tenant_id))
+            for kb in (
+                kbs
+                if kbs is not None
+                else await self.list_registered_kbs(tenant_id=tenant_id, include_shared=True)
+            )
             if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
         }
+        allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared=True)) if tenant_id else None
         todo: dict[tuple[str, str], list[tuple[VectorKBRegistration, list[Any], list[str]]]] = {}
         for kb_id, pending in by_kb.items():
             kb = regs.get(kb_id)
@@ -2259,7 +2351,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             # A pointer may only resolve inside the KB owner's tenant: `{tenant}::{kb}::{row_id}`
             pending = [it for it in pending if it.chunk_id.startswith(f"{kb.tenant_id}::{kb.kb_id}::")]
-            if not pending or (tenant_id is not None and kb.tenant_id != tenant_id):
+            if not pending or (allowed_tenants is not None and kb.tenant_id not in allowed_tenants):
                 continue
             row_ids = [it.chunk_id.split("::", 2)[2] for it in pending]
             todo.setdefault((kb.postgres_dsn_alias or "primary", kb.tenant_id), []).append((kb, pending, row_ids))
@@ -2538,25 +2630,33 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         if not chunk_ids:
             return []
+        tids = _read_tenant_ids(tenant_id, include_shared)
+        dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
                 SELECT chunk_id, kb_id, domain_tag, doc_id, text, acl_groups, metadata
                 FROM unified_rag_chunks
-                WHERE tenant_id = $1
+                WHERE tenant_id = ANY($1::text[])
                   AND chunk_id = ANY($2::text[])
                   AND ($3::text[] IS NULL OR kb_id = ANY($3::text[]))
-                  AND ($4::text[] IS NULL OR domain_tag = ANY($4::text[]))
+                  AND (
+                        $4::text[] IS NULL
+                        OR lower(domain_tag) = ANY($4::text[])
+                        OR lower(domain_tag) LIKE ANY($6::text[])
+                  )
                   AND ($5::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $5::text[])
                 """,
-                tenant_id,
+                tids,
                 list(chunk_ids),
                 kb_filter,
-                domain_filter,
+                dom_exact,
                 list(caller_acl_groups) if caller_acl_groups is not None else None,
+                dom_prefixes,
             )
         caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
         out_by_id: dict[str, RetrievedChunkContext] = {}
@@ -2653,8 +2753,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         kb_filter: list[str] | None = None,
         domain_filter: list[str] | None = None,
         caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
         vec_str = "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]"
+        tids = _read_tenant_ids(tenant_id, include_shared)
+        dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
@@ -2668,9 +2771,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     SELECT chunk_id, kb_id, domain_tag, doc_id, text, acl_groups, metadata,
                            ROW_NUMBER() OVER (ORDER BY canonical_embedding <=> $2::vector) AS dense_rank
                     FROM unified_rag_chunks
-                    WHERE tenant_id = $1
+                    WHERE tenant_id = ANY($1::text[])
                       AND ($5::text[] IS NULL OR kb_id = ANY($5::text[]))
-                      AND ($6::text[] IS NULL OR domain_tag = ANY($6::text[]))
+                      AND (
+                            $6::text[] IS NULL
+                            OR lower(domain_tag) = ANY($6::text[])
+                            OR lower(domain_tag) LIKE ANY($9::text[])
+                      )
                       AND ($8::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $8::text[])
                       AND canonical_embedding IS NOT NULL
                     ORDER BY canonical_embedding <=> $2::vector
@@ -2681,9 +2788,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                            ROW_NUMBER() OVER (ORDER BY ts_rank_cd(c.tsv, q_ts.tsq) DESC) AS lex_rank
                     FROM unified_rag_chunks c
                     CROSS JOIN q_ts
-                    WHERE c.tenant_id = $1
+                    WHERE c.tenant_id = ANY($1::text[])
                       AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
-                      AND ($6::text[] IS NULL OR c.domain_tag = ANY($6::text[]))
+                      AND (
+                            $6::text[] IS NULL
+                            OR lower(c.domain_tag) = ANY($6::text[])
+                            OR lower(c.domain_tag) LIKE ANY($9::text[])
+                      )
                       AND ($8::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $8::text[])
                       AND q_ts.tsq::text <> ''
                       AND c.tsv @@ q_ts.tsq
@@ -2709,14 +2820,15 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 ORDER BY rrf_score DESC
                 LIMIT $7
                 """,
-                tenant_id,
+                tids,
                 vec_str,
                 query_text,
                 max(top_k * 4, 25),
                 kb_filter,
-                domain_filter,
+                dom_exact,
                 top_k,
                 list(caller_acl_groups) if caller_acl_groups is not None else None,
+                dom_prefixes,
             )
             caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
             results: list[RetrievedChunkContext] = []
@@ -2756,7 +2868,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         # (Executed AFTER releasing the primary `_scoped_conn` above to prevent asyncpg pool exhaustion!)
         if self.allowed_legacy_tables:
             try:
-                kbs = await self.list_registered_kbs(tenant_id=tenant_id)
+                kbs = await self.list_registered_kbs(tenant_id=tenant_id, include_shared=include_shared)
             except Exception:
                 kbs = []
             legacy_kbs = [
@@ -2764,7 +2876,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 for kb in kbs
                 if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
                 and (kb_filter is None or kb.kb_id in kb_filter)
-                and (domain_filter is None or kb.domain_tag in domain_filter)
+                and (domain_filter is None or domain_matches_filter(kb.domain_tag, domain_filter))
             ]
             if legacy_kbs and kb_filter is None and self.kb_router is not None:
                 legacy_kbs = await self.kb_router(tenant_id, query_text, legacy_kbs)
@@ -2813,7 +2925,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     async with sem:
                         try:
                             selects = [_legacy_select(kb, k) for k, kb in enumerate(batch)]
-                            async with self._scoped_alias_conn(batch[0].postgres_dsn_alias, tenant_id) as lconn:
+                            async with self._scoped_alias_conn(batch[0].postgres_dsn_alias, batch[0].tenant_id) as lconn:
                                 rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, top_k)
                             return [(kb, [r for r in rows if r["k"] == k]) for k, kb in enumerate(batch)]
                         except Exception as exc:
@@ -2822,10 +2934,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     retried = await asyncio.gather(*[_query_legacy_batch([kb]) for kb in batch])
                     return [o for outs in retried for o in outs]
 
-                by_source: dict[tuple[str, str, int], list[VectorKBRegistration]] = {}
+                by_source: dict[tuple[str, str, str, int], list[VectorKBRegistration]] = {}
                 for kb in legacy_kbs:
                     by_source.setdefault(
-                        (kb.postgres_dsn_alias or "primary", kb.embedding_model_id, kb.embedding_dim), []
+                        (kb.postgres_dsn_alias or "primary", kb.tenant_id, kb.embedding_model_id, kb.embedding_dim), []
                     ).append(kb)
                 per_stmt = 4  # measured: latency as low as one KB per statement, twice the throughput
                 leg_outcomes = [
@@ -2840,7 +2952,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     for o in outs
                 ]
                 native_cids = [
-                    f"{tenant_id}::{o[0].kb_id}::{lr['cid']}"
+                    f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}"
                     for o in leg_outcomes
                     if not isinstance(o, BaseException)
                     for lr in o[1]
@@ -2850,8 +2962,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         r["chunk_id"]: self._parse_json_safe(r["acl_groups"]) or ["public"]
                         for r in await pconn.fetch(
                             "SELECT chunk_id, acl_groups FROM unified_rag_chunks "
-                            "WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
-                            tenant_id,
+                            "WHERE tenant_id = ANY($1::text[]) AND chunk_id = ANY($2::text[])",
+                            tids,
                             native_cids,
                         )
                     }
@@ -2865,7 +2977,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     for lr in outcome[1]:
                         by_model.setdefault(
                             (outcome[0].embedding_model_id, outcome[0].embedding_dim), []
-                        ).append((float(lr["dist"]), f"{tenant_id}::{outcome[0].kb_id}::{lr['cid']}"))
+                        ).append((float(lr["dist"]), f"{outcome[0].tenant_id}::{outcome[0].kb_id}::{lr['cid']}"))
                 model_rank = rank_hits_across_models(by_model)
                 common_text: dict[str, str] = {}
                 if len(by_model) > 1:
@@ -2874,7 +2986,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     # list. The best few hits of each model are re-scored against the query in one
                     # space (the fabric's own embedding model) and ranked together.
                     kb_of = {
-                        f"{tenant_id}::{o[0].kb_id}::{lr['cid']}": o[0]
+                        f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}": o[0]
                         for o in leg_outcomes
                         if not isinstance(o, BaseException)
                         for lr in o[1]
@@ -2905,7 +3017,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     kb, lrows = outcome
                     chan_name = f"pgvector_native_{kb.embedding_model_id}({kb.embedding_dim}d)"
                     for lr in lrows:
-                        cid = f"{tenant_id}::{kb.kb_id}::{lr['cid']}"
+                        cid = f"{kb.tenant_id}::{kb.kb_id}::{lr['cid']}"
                         # Only rows the fabric has synced are served, under the fabric's own ACLs
                         # (so POST /v1/acls/sync also governs source-table hits).
                         if cid not in pointer_acls:
@@ -2948,10 +3060,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         tenant_id: str,
         query_embedding: list[float],
         top_k: int = 5,
+        include_shared: bool = True,
     ) -> list[tuple[KGEntityNode, float]]:
         from ..models import UpperOntologyCategory
 
         vec_str = "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]"
+        tids = _read_tenant_ids(tenant_id, include_shared)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
@@ -2959,11 +3073,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                        upper_category, source_kb_ids,
                        (1.0 - (embedding <=> $2::vector)) AS cosine_sim
                 FROM canonical_entity_embeddings
-                WHERE tenant_id = $1
+                WHERE tenant_id = ANY($1::text[])
                 ORDER BY embedding <=> $2::vector
                 LIMIT $3
                 """,
-                tenant_id,
+                tids,
                 vec_str,
                 top_k,
             )

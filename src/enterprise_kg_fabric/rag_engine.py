@@ -15,6 +15,7 @@ from .models import (
     KGEntityNode,
     OntologyStatus,
     QueryRouteDecision,
+    domain_matches_filter,
 )
 from .vector_clustering import EmbeddingProvider, run_blocking
 
@@ -84,15 +85,30 @@ class EnterpriseHybridGraphRAGEngine:
                     '{"predicate": "UPPER_SNAKE_OR_EMPTY", "entity_hint": "entity_or_empty"}.\n'
                     f"Allowed Predicates: {preds}\nCandidate Entities: {seeds}\nQuestion: {query}"
                 )
-                raw = await gen_async(
-                    prompt, "Return ONLY valid JSON with keys predicate and entity_hint."
-                )
+                import inspect
+
+                plan_schema = {
+                    "type": "object",
+                    "properties": {
+                        "predicate": {"type": "string"},
+                        "entity_hint": {"type": "string"},
+                    },
+                    "required": ["predicate", "entity_hint"],
+                }
+                sys_plan = "Return ONLY valid JSON with keys predicate and entity_hint."
+                if "json_format" in inspect.signature(gen_async).parameters:
+                    raw = await gen_async(prompt, sys_plan, json_format=plan_schema)
+                else:
+                    raw = await gen_async(prompt, sys_plan)
                 if raw:
                     try:
                         import json as _json
 
-                        m = re.search(r"\{.*\}", raw, re.S)
-                        plan = _json.loads(m.group(0) if m else raw)
+                        brace_idx = raw.find("{")
+                        if brace_idx >= 0:
+                            plan, _ = _json.JSONDecoder().raw_decode(raw[brace_idx:])
+                        else:
+                            plan = _json.loads(raw)
                         cand_pred = str(plan.get("predicate", "")).strip()
                         if cand_pred:
                             resolved_p = tbox.resolve_predicate(cand_pred)
@@ -266,7 +282,9 @@ class EnterpriseHybridGraphRAGEngine:
         drift_communities: list[Any] = []
         drift_global_header: str = ""
         if route in (QueryRouteDecision.GLOBAL_SENSEMAKING, QueryRouteDecision.HYBRID_DRIFT):
-            persisted = await self.vector_store.load_community_summaries(request.tenant_id)
+            persisted = await self.vector_store.load_community_summaries(
+                request.tenant_id, include_shared=True
+            )
             top_c = 4 if route == QueryRouteDecision.GLOBAL_SENSEMAKING else 3
             if persisted:
                 global_res = await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
@@ -342,14 +360,22 @@ class EnterpriseHybridGraphRAGEngine:
             )
             answer_lines = ["### Direct Vector KB Evidence (Adaptive Fast Path)"]
             for chk in chunk_contexts[:4]:
-                snippet = chk.text[:180].replace("\n", " ")
+                snippet = chk.text[:700].replace("\n", " ")
                 answer_lines.append(f"- **[{chk.kb_id} | {chk.chunk_id}]** (score={chk.rrf_score:.4f}): {snippet}...")
+            det_fast = "\n".join(answer_lines)
+            fast_ans = (
+                await self._synthesize_grounded_llm_answer(
+                    request.query, [], chunk_contexts, det_fast
+                )
+                if (request.synthesize_with_llm and allow_llm_calls and chunk_contexts)
+                else det_fast
+            )
             return GraphRAGQueryResponse(
                 query=request.query,
                 tenant_id=request.tenant_id,
                 tbox_version=tbox.version,
                 route_taken=route,
-                synthesized_answer="\n".join(answer_lines),
+                synthesized_answer=fast_ans,
                 generated_opencypher_query="-- Skipped via AdaptiveQueryRouter (FACTUAL_VECTOR)",
                 chunk_contexts=chunk_contexts,
                 provenance_kbs_contributing=sorted({c.kb_id for c in chunk_contexts}),
@@ -363,12 +389,16 @@ class EnterpriseHybridGraphRAGEngine:
         seed_entities: list[KGEntityNode] = []
 
         # 3a. Indexed lexical / alias lookup in graph store (Neo4j index / InMemory)
+        search_kw: dict[str, Any] = {}
+        if request.domain_filter is not None:
+            search_kw["domain_filter"] = request.domain_filter
         indexed_matches = await self.graph_store.search_entities_indexed(
             tenant_id=request.tenant_id,
             query=request.query,
             limit=12,
             include_quarantined=request.include_quarantined_overflow,
             caller_acl_groups=request.caller_acl_groups,
+            **search_kw,
         )
         for ent in indexed_matches:
             names_to_check = [ent.canonical_name] + list(ent.aliases)
@@ -398,6 +428,10 @@ class EnterpriseHybridGraphRAGEngine:
                 if not request.include_quarantined_overflow and ent.governance_bucket != OntologyStatus.APPROVED:
                     continue
                 if not _is_acl_allowed(ent.acl_groups, request.caller_acl_groups):
+                    continue
+                if request.domain_filter and ent.domain_path and not domain_matches_filter(
+                    ent.domain_path, request.domain_filter
+                ):
                     continue
                 if ent.entity_id not in seed_entity_ids:
                     seed_entity_ids.append(ent.entity_id)
@@ -573,7 +607,7 @@ class EnterpriseHybridGraphRAGEngine:
         if chunk_contexts:
             answer_lines.append("\n### Supporting Vector KB Evidence (`pgvector` Hybrid RRF + HippoRAG-2 Passage PPR + MMR)")
             for chk in chunk_contexts[:6]:
-                snippet = chk.text[:220].replace("\n", " ")
+                snippet = chk.text[:700].replace("\n", " ")
                 answer_lines.append(
                     f"- **[{chk.kb_id} | {chk.chunk_id}]** (score={chk.rrf_score:.4f}): {snippet}..."
                 )

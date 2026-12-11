@@ -98,16 +98,34 @@ class StructuredLLMExtractorAdapter:
 
     def __init__(
         self,
-        provider: str = "auto",  # "gemini" | "openai" | "anthropic" | "bedrock" | "offline" | "auto"
+        provider: str = "auto",  # "gemini" | "openai" | "anthropic" | "bedrock" | "ollama" | "offline" | "auto"
         model_name: str | None = None,
         use_live_llm: bool = False,
         fallback_extractor: LlamaIndexSchemaAndDynamicExtractor | None = None,
+        ollama_base_url: str | None = None,
+        ollama_timeout_sec: float = 120.0,
     ):
         self.provider = provider
-        default_model = "claude-haiku-5-5" if provider == "anthropic" else "gemini-2.5-flash"
+        if provider == "anthropic":
+            default_model = "claude-haiku-5-5"
+        elif provider == "ollama":
+            default_model = "qwen3:8b"
+        else:
+            default_model = "gemini-2.5-flash"
         self.model_name = model_name or os.environ.get("KG_FABRIC_LLM_MODEL", default_model)
         self.api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
         self.openai_key = os.environ.get("OPENAI_API_KEY")
+        self.openai_base_url = (os.environ.get("OPENAI_BASE_URL") or "").strip() or None
+        self.ollama_base_url = (
+            ollama_base_url
+            or os.environ.get("KG_FABRIC_OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_HOST")
+            or "http://127.0.0.1:11434"
+        ).rstrip("/")
+        if not self.ollama_base_url.startswith(("http://", "https://")):
+            self.ollama_base_url = f"http://{self.ollama_base_url}"
+        self.ollama_timeout_sec = float(ollama_timeout_sec)
         # Anthropic is used only when asked for by name, so an ANTHROPIC_API_KEY that happens to be
         # in the environment never silently changes which model an "auto" deployment calls.
         self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -121,9 +139,11 @@ class StructuredLLMExtractorAdapter:
     def active_backend(self) -> str:
         if not self.use_live_llm:
             return "deterministic_llamaindex_extractor"
+        if self.provider == "ollama":
+            return f"ollama:{self.model_name}"
         if self.provider in ("gemini", "auto") and self.api_key:
             return f"google_genai:{self.model_name}"
-        if self.provider in ("openai", "auto") and self.openai_key:
+        if self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
             return f"openai:{self.model_name}"
         if self.provider == "anthropic" and self.anthropic_key:
             return f"anthropic:{self.model_name}"
@@ -202,7 +222,7 @@ class StructuredLLMExtractorAdapter:
     ) -> _LLMStructuredExtractionPayload:
         from openai import OpenAI
 
-        client = OpenAI(api_key=self.openai_key)
+        client = OpenAI(api_key=self.openai_key or "local", base_url=self.openai_base_url)
         resp = client.chat.completions.create(
             model=self.model_name,
             temperature=0.0,
@@ -213,6 +233,43 @@ class StructuredLLMExtractorAdapter:
             ],
         )
         raw = resp.choices[0].message.content or "{}"
+        raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.S).strip()
+        return _LLMStructuredExtractionPayload.model_validate_json(raw)
+
+    def _call_ollama_structured(
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
+    ) -> _LLMStructuredExtractionPayload:
+        import httpx
+
+        resp = httpx.post(
+            f"{self.ollama_base_url}/api/chat",
+            timeout=self.ollama_timeout_sec,
+            json={
+                "model": self.model_name,
+                "stream": False,
+                "think": False,
+                "format": _LLMStructuredExtractionPayload.model_json_schema(),
+                "options": {"temperature": 0.0, "num_predict": 1536},
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Extract factual knowledge graph triples strictly using these ontology "
+                            "classes and predicates. Return empty triples when no fact holds.\n"
+                            f"{self._ontology_brief(tbox)}"
+                        ),
+                    },
+                    {"role": "user", "content": f"Text:\n{chunk.text}"},
+                ],
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self.llm_usage["calls"] += 1
+        self.llm_usage["input_tokens"] += int(data.get("prompt_eval_count") or 0)
+        self.llm_usage["output_tokens"] += int(data.get("eval_count") or 0)
+        raw = str((data.get("message") or {}).get("content") or "{}").strip()
+        raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.S).strip()
         return _LLMStructuredExtractionPayload.model_validate_json(raw)
 
     def _anthropic_client(self) -> Any:
@@ -288,9 +345,11 @@ class StructuredLLMExtractorAdapter:
 
         live_caller = None
         if self.use_live_llm and self.circuit_breaker.state != "OPEN":
-            if self.provider in ("gemini", "auto") and self.api_key:
+            if self.provider == "ollama":
+                live_caller = self._call_ollama_structured
+            elif self.provider in ("gemini", "auto") and self.api_key:
                 live_caller = self._call_gemini_structured
-            elif self.provider in ("openai", "auto") and self.openai_key:
+            elif self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
                 live_caller = self._call_openai_structured
             elif self.provider == "anthropic" and self.anthropic_key:
                 live_caller = self._call_anthropic_structured
@@ -372,42 +431,88 @@ class StructuredLLMExtractorAdapter:
 
         return base_result
 
-    def generate_text_sync(self, prompt: str, system_prompt: str = "") -> str | None:
+    def generate_text_sync(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        *,
+        json_format: dict[str, Any] | str | None = None,
+    ) -> str | None:
         """
-        Shared live LLM text-generation primitive (Gemini / OpenAI / AWS Bedrock)
-        used for optional grounded answer synthesis, LLM-assisted ontology induction,
-        and LLM text-to-OpenCypher. Returns None when offline or circuit is open.
+        Shared live LLM text-generation primitive (Ollama / Gemini / OpenAI / Anthropic / Bedrock)
+        used for optional grounded answer synthesis, LLM-assisted ontology induction, steward
+        comment revision, and LLM text-to-OpenCypher. When `json_format` is set (`"json"` or a
+        JSON Schema dict), grammar-constrained JSON output is enabled on providers that support it.
         """
         if not self.use_live_llm or self.circuit_breaker.state == "OPEN":
             return None
         try:
+            if self.provider == "ollama":
+                import httpx
+
+                msgs: list[dict[str, str]] = []
+                if system_prompt:
+                    msgs.append({"role": "system", "content": system_prompt})
+                msgs.append({"role": "user", "content": prompt})
+                req_body: dict[str, Any] = {
+                    "model": self.model_name,
+                    "stream": False,
+                    "think": False,
+                    "options": {"temperature": 0.0, "num_predict": 2048},
+                    "messages": msgs,
+                }
+                if json_format is not None:
+                    req_body["format"] = json_format
+                resp = httpx.post(
+                    f"{self.ollama_base_url}/api/chat",
+                    timeout=self.ollama_timeout_sec,
+                    json=req_body,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                self.llm_usage["calls"] += 1
+                self.llm_usage["input_tokens"] += int(data.get("prompt_eval_count") or 0)
+                self.llm_usage["output_tokens"] += int(data.get("eval_count") or 0)
+                self.circuit_breaker.record_success()
+                content = str((data.get("message") or {}).get("content") or "").strip()
+                content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.S).strip()
+                return content or None
             if self.provider in ("gemini", "auto") and self.api_key:
                 from google import genai
 
                 client = genai.Client(api_key=self.api_key)
                 full_prompt = f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt
+                g_cfg: dict[str, Any] = {"temperature": 0.0}
+                if json_format is not None:
+                    g_cfg["response_mime_type"] = "application/json"
                 resp = client.models.generate_content(
                     model=self.model_name,
                     contents=full_prompt,
-                    config={"temperature": 0.0},
+                    config=g_cfg,
                 )
                 self.circuit_breaker.record_success()
                 return (getattr(resp, "text", None) or "").strip() or None
-            if self.provider in ("openai", "auto") and self.openai_key:
+            if self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
                 from openai import OpenAI
 
-                client = OpenAI(api_key=self.openai_key)
+                client = OpenAI(api_key=self.openai_key or "local", base_url=self.openai_base_url)
                 msgs = []
                 if system_prompt:
                     msgs.append({"role": "system", "content": system_prompt})
                 msgs.append({"role": "user", "content": prompt})
+                oa_kwargs: dict[str, Any] = {}
+                if json_format is not None:
+                    oa_kwargs["response_format"] = {"type": "json_object"}
                 resp = client.chat.completions.create(
                     model=self.model_name,
                     temperature=0.0,
                     messages=msgs,
+                    **oa_kwargs,
                 )
                 self.circuit_breaker.record_success()
-                return (resp.choices[0].message.content or "").strip() or None
+                out = (resp.choices[0].message.content or "").strip()
+                out = re.sub(r"<think>.*?</think>\s*", "", out, flags=re.S).strip()
+                return out or None
             if self.provider == "anthropic" and self.anthropic_key:
                 kwargs: dict[str, Any] = {"system": system_prompt} if system_prompt else {}
                 response = self._anthropic_client().messages.create(
@@ -441,12 +546,26 @@ class StructuredLLMExtractorAdapter:
             self.circuit_breaker.record_failure()
         return None
 
-    async def generate_text_async(self, prompt: str, system_prompt: str = "") -> str | None:
+    async def generate_text_async(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        *,
+        json_format: dict[str, Any] | str | None = None,
+    ) -> str | None:
         """Non-blocking wrapper around `generate_text_sync` so FastAPI/Uvicorn never stalls."""
         import asyncio
+        import inspect
 
         if not self.use_live_llm:
             return None
+        if (
+            json_format is not None
+            and "json_format" in inspect.signature(self.generate_text_sync).parameters
+        ):
+            return await asyncio.to_thread(
+                lambda: self.generate_text_sync(prompt, system_prompt, json_format=json_format)
+            )
         return await asyncio.to_thread(self.generate_text_sync, prompt, system_prompt)
 
     async def extract_from_chunk_async(

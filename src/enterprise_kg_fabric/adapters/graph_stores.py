@@ -8,13 +8,33 @@ from collections import deque
 from typing import Any, Sequence
 
 from ..models import (
+    SHARED_TENANT_ID,
     EnterpriseCompiledTBox,
     KGEntityNode,
     KGRelationEdge,
     OntologyStatus,
     RetrievedGraphFact,
     UpperOntologyCategory,
+    domain_matches_filter,
 )
+
+
+def _graph_read_tenants(tenant_id: str, include_shared: bool = True) -> list[str]:
+    if include_shared and tenant_id and tenant_id not in ("*", SHARED_TENANT_ID):
+        return [tenant_id, SHARED_TENANT_ID]
+    return [tenant_id]
+
+
+def _loads_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
 
 
 class PropertyGraphStorePort(ABC):
@@ -55,6 +75,7 @@ class PropertyGraphStorePort(ABC):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[list[RetrievedGraphFact], list[str]]:
         """
         Traverses 1..K hops from seed entities, returning:
@@ -83,20 +104,28 @@ class PropertyGraphStorePort(ABC):
         return [], 0
 
     async def get_entity_by_id(
-        self, tenant_id: str, entity_id: str
+        self, tenant_id: str, entity_id: str, include_shared: bool = True
     ) -> KGEntityNode | None:
-        all_ents = await self.get_all_entities(tenant_id)
-        return all_ents.get(entity_id)
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            all_ents = await self.get_all_entities(tid)
+            if entity_id in all_ents:
+                return all_ents[entity_id]
+        return None
 
     async def get_entities_by_ids(
-        self, tenant_id: str, entity_ids: Sequence[str]
+        self, tenant_id: str, entity_ids: Sequence[str], include_shared: bool = False
     ) -> dict[str, KGEntityNode]:
         """Fetches only the requested canonical entities (zero full-tenant graph scan for HNSW-backed ER)."""
         id_set = set(entity_ids)
         if not id_set:
             return {}
-        all_ents = await self.get_all_entities(tenant_id)
-        return {eid: ent for eid, ent in all_ents.items() if eid in id_set}
+        out: dict[str, KGEntityNode] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            all_ents = await self.get_all_entities(tid)
+            for eid, ent in all_ents.items():
+                if eid in id_set and eid not in out:
+                    out[eid] = ent
+        return out
 
     async def count_entities(self, tenant_id: str) -> int:
         """Returns the total entity count for a tenant (used to gate inline vs external Leiden)."""
@@ -226,7 +255,9 @@ class PropertyGraphStorePort(ABC):
         """Replaces every chunk cluster of `kb_id` (an empty list removes them)."""
         raise NotImplementedError("Chunk clusters are not supported on this graph backend yet.")
 
-    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
+    async def list_chunk_clusters(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[Any]:
         return []
 
     async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
@@ -324,8 +355,13 @@ class PropertyGraphStorePort(ABC):
         limit: int = 10,
         include_quarantined: bool = False,
         caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[KGEntityNode]:
-        all_ents = await self.get_all_entities(tenant_id)
+        all_ents: dict[str, KGEntityNode] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            for eid, e in (await self.get_all_entities(tid)).items():
+                all_ents.setdefault(eid, e)
         q_low = query.strip().lower()
         q_tokens = self._extract_entity_query_tokens(q_low)
         scored: list[tuple[int, int, int, KGEntityNode]] = []
@@ -333,6 +369,8 @@ class PropertyGraphStorePort(ABC):
             if not include_quarantined and ent.governance_bucket != OntologyStatus.APPROVED:
                 continue
             if ontology_class and ent.ontology_class.lower() != ontology_class.lower():
+                continue
+            if domain_filter and not domain_matches_filter(ent.domain_path, domain_filter):
                 continue
             if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(ent.acl_groups, caller_acl_groups):
                 continue
@@ -364,10 +402,14 @@ class PropertyGraphStorePort(ABC):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
         """Returns a bounded K-hop ego-subgraph around seed entities (avoids loading the full tenant graph)."""
-        all_ents = await self.get_all_entities(tenant_id)
-        all_edges = await self.get_all_edges(tenant_id, active_only=(as_of_iso is None))
+        all_ents: dict[str, KGEntityNode] = {}
+        all_edges: list[KGRelationEdge] = []
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            all_ents.update(await self.get_all_entities(tid))
+            all_edges.extend(await self.get_all_edges(tid, active_only=(as_of_iso is None)))
         return all_ents, all_edges
 
     async def rename_concept_in_graph(
@@ -410,8 +452,11 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         self._chunk_clusters[(tenant_id, kb_id)] = list(clusters)
         return len(clusters)
 
-    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
-        return [c for (tid, _), cs in self._chunk_clusters.items() if tid == tenant_id for c in cs]
+    async def list_chunk_clusters(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[Any]:
+        allowed = set(_graph_read_tenants(tenant_id, include_shared))
+        return [c for (tid, _), cs in self._chunk_clusters.items() if tid in allowed for c in cs]
 
     async def persist_ontology_tbox(self, tbox: EnterpriseCompiledTBox) -> None:
         self._tboxes[tbox.tenant_id] = tbox
@@ -512,6 +557,10 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                 for al in ent.aliases:
                     if al not in existing.aliases:
                         existing.aliases.append(al)
+                if ent.domain_path and not existing.domain_path:
+                    existing.domain_path = ent.domain_path
+                if ent.properties:
+                    existing.properties.update(ent.properties)
                 existing.mention_count = max(existing.mention_count, ent.mention_count)
                 existing.governance_bucket = ent.governance_bucket
 
@@ -593,9 +642,13 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[list[RetrievedGraphFact], list[str]]:
-        ent_store = self._entities.get(tenant_id, {})
-        edge_store = self._edges.get(tenant_id, {})
+        ent_store: dict[str, KGEntityNode] = {}
+        edge_store: dict[str, KGRelationEdge] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            ent_store.update(self._entities.get(tid, {}))
+            edge_store.update(self._edges.get(tid, {}))
 
         allowed_seeds = [
             eid
@@ -732,15 +785,24 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         return results[:25]
 
     async def get_entity_by_id(
-        self, tenant_id: str, entity_id: str
+        self, tenant_id: str, entity_id: str, include_shared: bool = True
     ) -> KGEntityNode | None:
-        return self._entities.get(tenant_id, {}).get(entity_id)
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            ent = self._entities.get(tid, {}).get(entity_id)
+            if ent is not None:
+                return ent
+        return None
 
     async def get_entities_by_ids(
-        self, tenant_id: str, entity_ids: Sequence[str]
+        self, tenant_id: str, entity_ids: Sequence[str], include_shared: bool = False
     ) -> dict[str, KGEntityNode]:
-        store = self._entities.get(tenant_id, {})
-        return {eid: store[eid] for eid in entity_ids if eid in store}
+        out: dict[str, KGEntityNode] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            store = self._entities.get(tid, {})
+            for eid in entity_ids:
+                if eid in store and eid not in out:
+                    out[eid] = store[eid]
+        return out
 
     async def count_entities(self, tenant_id: str) -> int:
         return len(self._entities.get(tenant_id, {}))
@@ -753,6 +815,8 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         limit: int = 10,
         include_quarantined: bool = False,
         caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[KGEntityNode]:
         raw_tokens = [
             t.lower()
@@ -762,26 +826,35 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         q_lower = query.strip().lower()
         tokens = raw_tokens if raw_tokens else ([q_lower] if q_lower else [])
         scored: list[tuple[int, int, KGEntityNode]] = []
-        for ent in self._entities.get(tenant_id, {}).values():
-            if ontology_class and ent.ontology_class != ontology_class:
-                continue
-            if not include_quarantined and ent.governance_bucket != OntologyStatus.APPROVED:
-                continue
-            if not self._is_acl_allowed(ent.acl_groups, caller_acl_groups):
-                continue
-            cname_low = ent.canonical_name.lower()
-            aliases_low = [a.lower() for a in ent.aliases]
-            tier = 99
-            if cname_low == q_lower or any(a == q_lower for a in aliases_low):
-                tier = 0
-            elif any(cname_low == tok for tok in tokens):
-                tier = 1
-            elif q_lower and (q_lower in cname_low or any(q_lower in a for a in aliases_low)):
-                tier = 2
-            elif any(tok in cname_low or any(tok in a for a in aliases_low) for tok in tokens):
-                tier = 3
-            if tier < 99:
-                scored.append((tier, -int(ent.mention_count), ent))
+        seen_ids: set[str] = set()
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            for ent in self._entities.get(tid, {}).values():
+                if ent.entity_id in seen_ids:
+                    continue
+                seen_ids.add(ent.entity_id)
+                if ontology_class and ent.ontology_class != ontology_class:
+                    continue
+                if domain_filter and not domain_matches_filter(ent.domain_path, domain_filter):
+                    continue
+                if not include_quarantined and ent.governance_bucket != OntologyStatus.APPROVED:
+                    continue
+                if not self._is_acl_allowed(ent.acl_groups, caller_acl_groups):
+                    continue
+                cname_low = ent.canonical_name.lower()
+                aliases_low = [a.lower() for a in ent.aliases]
+                tier = 99
+                if not q_lower:
+                    tier = 2
+                elif cname_low == q_lower or any(a == q_lower for a in aliases_low):
+                    tier = 0
+                elif any(cname_low == tok for tok in tokens):
+                    tier = 1
+                elif q_lower in cname_low or any(q_lower in a for a in aliases_low):
+                    tier = 2
+                elif any(tok in cname_low or any(tok in a for a in aliases_low) for tok in tokens):
+                    tier = 3
+                if tier < 99:
+                    scored.append((tier, -int(ent.mention_count), ent))
         scored.sort(key=lambda item: (item[0], item[1]))
         return [ent for _, _, ent in scored[:limit]]
 
@@ -822,9 +895,13 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
-        ent_store = self._entities.get(tenant_id, {})
-        edge_store = self._edges.get(tenant_id, {})
+        ent_store: dict[str, KGEntityNode] = {}
+        edge_store: dict[str, KGRelationEdge] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            ent_store.update(self._entities.get(tid, {}))
+            edge_store.update(self._edges.get(tid, {}))
         frontier = {
             eid
             for eid in seed_entity_ids
@@ -945,6 +1022,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     UNWIND $classes AS c
                     MERGE (cls:OntologyClass {class_name: c.class_name, tenant_id: $tenant_id})
                     SET cls.upper_category = c.upper_category,
+                        cls.domain_path = c.domain_path,
+                        cls.parent_class = c.parent_class,
                         cls.description = c.description,
                         cls.synonyms = c.synonyms,
                         cls.status = c.status,
@@ -960,7 +1039,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     """
                     UNWIND $rels AS r
                     MERGE (rel:OntologyRelation {predicate: r.predicate, tenant_id: $tenant_id})
-                    SET rel.domain_classes = r.domain_classes,
+                    SET rel.domain_path = r.domain_path,
+                        rel.domain_classes = r.domain_classes,
                         rel.range_classes = r.range_classes,
                         rel.is_functional = r.is_functional,
                         rel.is_transitive = r.is_transitive,
@@ -1000,7 +1080,11 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         edges: Sequence[KGRelationEdge],
     ) -> int:
         driver = self._get_driver()
-        ent_rows = [e.model_dump(exclude={"embedding"}) for e in entities]
+        ent_rows = []
+        for e in entities:
+            d = e.model_dump(exclude={"embedding"})
+            d["properties_json"] = json.dumps(e.properties)
+            ent_rows.append(d)
         sorted_edges = sorted(edges, key=lambda e: e.t_valid)
         superseded_closed = 0
 
@@ -1014,6 +1098,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     SET n.canonical_name = e.canonical_name,
                         n.ontology_class = e.ontology_class,
                         n.upper_category = e.upper_category,
+                        n.domain_path = e.domain_path,
+                        n.properties_json = e.properties_json,
                         n.aliases = e.aliases,
                         n.summary = e.summary,
                         n.source_kb_ids = e.source_kb_ids,
@@ -1182,6 +1268,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        n.canonical_name AS canonical_name,
                        n.ontology_class AS ontology_class,
                        n.upper_category AS upper_category,
+                       coalesce(n.domain_path, '') AS domain_path,
+                       coalesce(n.properties_json, '{{}}') AS properties_json,
                        coalesce(n.aliases, []) AS aliases,
                        coalesce(n.summary, '') AS summary,
                        coalesce(n.source_kb_ids, []) AS source_kb_ids,
@@ -1203,6 +1291,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 canonical_name=r["canonical_name"],
                 ontology_class=r["ontology_class"],
                 upper_category=UpperOntologyCategory(r["upper_category"]),
+                domain_path=r["domain_path"],
+                properties=_loads_json_dict(r["properties_json"]),
                 aliases=list(r["aliases"]),
                 summary=r["summary"],
                 source_kb_ids=list(r["source_kb_ids"]),
@@ -1281,6 +1371,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[list[RetrievedGraphFact], list[str]]:
         if not seed_entity_ids:
             return [], []
@@ -1292,6 +1383,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         facts: list[RetrievedGraphFact] = []
         bridge_entities: set[str] = set()
         caller_acls_list = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
 
         async with driver.session() as session:
             for hop in range(1, max_hops + 1):
@@ -1299,8 +1391,10 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     break
                 result = await session.run(
                     """
-                    MATCH (a:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]-(b:Entity {tenant_id: $tenant_id})
-                    WHERE a.entity_id IN $frontier
+                    MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
+                    WHERE a.tenant_id IN $tenant_ids
+                      AND b.tenant_id = a.tenant_id
+                      AND a.entity_id IN $frontier
                       AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
                       AND (
                         $caller_acls IS NULL
@@ -1336,7 +1430,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                            neighbor_id,
                            nbr_deg
                     """,
-                    tenant_id=tenant_id,
+                    tenant_ids=tenant_ids,
                     frontier=frontier,
                     include_q=include_quarantined,
                     as_of=as_of_iso,
@@ -1535,18 +1629,22 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         return deleted_entities, deleted_edges
 
     async def get_entity_by_id(
-        self, tenant_id: str, entity_id: str
+        self, tenant_id: str, entity_id: str, include_shared: bool = True
     ) -> KGEntityNode | None:
         driver = self._get_driver()
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         async with driver.session() as session:
             res = await session.run(
                 """
-                MATCH (n:Entity {tenant_id: $tenant_id, entity_id: $entity_id})
+                MATCH (n:Entity)
+                WHERE n.tenant_id IN $tenant_ids AND n.entity_id = $entity_id
                 RETURN n.entity_id AS entity_id,
                        n.tenant_id AS tenant_id,
                        n.canonical_name AS canonical_name,
                        n.ontology_class AS ontology_class,
                        n.upper_category AS upper_category,
+                       coalesce(n.domain_path, '') AS domain_path,
+                       coalesce(n.properties_json, '{}') AS properties_json,
                        coalesce(n.aliases, []) AS aliases,
                        coalesce(n.summary, '') AS summary,
                        coalesce(n.source_kb_ids, []) AS source_kb_ids,
@@ -1557,7 +1655,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 LIMIT 1
                 """,
-                tenant_id=tenant_id,
+                tenant_ids=tenant_ids,
                 entity_id=entity_id,
             )
             r = await res.single()
@@ -1569,6 +1667,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 canonical_name=r["canonical_name"],
                 ontology_class=r["ontology_class"],
                 upper_category=UpperOntologyCategory(r["upper_category"]),
+                domain_path=r["domain_path"],
+                properties=_loads_json_dict(r["properties_json"]),
                 aliases=list(r["aliases"]),
                 summary=r["summary"],
                 source_kb_ids=list(r["source_kb_ids"]),
@@ -1580,23 +1680,26 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
 
     async def get_entities_by_ids(
-        self, tenant_id: str, entity_ids: Sequence[str]
+        self, tenant_id: str, entity_ids: Sequence[str], include_shared: bool = False
     ) -> dict[str, KGEntityNode]:
         ids = list(dict.fromkeys(entity_ids))
         if not ids:
             return {}
         driver = self._get_driver()
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         out: dict[str, KGEntityNode] = {}
         async with driver.session() as session:
             res = await session.run(
                 """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE n.entity_id IN $entity_ids
+                MATCH (n:Entity)
+                WHERE n.tenant_id IN $tenant_ids AND n.entity_id IN $entity_ids
                 RETURN n.entity_id AS entity_id,
                        n.tenant_id AS tenant_id,
                        n.canonical_name AS canonical_name,
                        n.ontology_class AS ontology_class,
                        n.upper_category AS upper_category,
+                       coalesce(n.domain_path, '') AS domain_path,
+                       coalesce(n.properties_json, '{}') AS properties_json,
                        coalesce(n.aliases, []) AS aliases,
                        coalesce(n.summary, '') AS summary,
                        coalesce(n.source_kb_ids, []) AS source_kb_ids,
@@ -1606,7 +1709,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.confidence, 0.9) AS confidence,
                        coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
-                tenant_id=tenant_id,
+                tenant_ids=tenant_ids,
                 entity_ids=ids,
             )
             async for r in res:
@@ -1616,6 +1719,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     canonical_name=r["canonical_name"],
                     ontology_class=r["ontology_class"],
                     upper_category=UpperOntologyCategory(r["upper_category"]),
+                    domain_path=r["domain_path"],
+                    properties=_loads_json_dict(r["properties_json"]),
                     aliases=list(r["aliases"]),
                     summary=r["summary"],
                     source_kb_ids=list(r["source_kb_ids"]),
@@ -1694,14 +1799,17 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 )
         return len(rows)
 
-    async def list_chunk_clusters(self, tenant_id: str) -> list[Any]:
+    async def list_chunk_clusters(
+        self, tenant_id: str, include_shared: bool = False
+    ) -> list[Any]:
         from ..chunk_clusters import ChunkClusterRecord
 
         driver = self._get_driver()
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         async with driver.session() as session:
             res = await session.run(
-                "MATCH (c:ChunkCluster {tenant_id: $tenant_id}) RETURN properties(c) AS p",
-                tenant_id=tenant_id,
+                "MATCH (c:ChunkCluster) WHERE c.tenant_id IN $tenant_ids RETURN properties(c) AS p",
+                tenant_ids=tenant_ids,
             )
             return [ChunkClusterRecord.model_validate(dict(r["p"])) async for r in res]
 
@@ -1791,20 +1899,31 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         limit: int = 10,
         include_quarantined: bool = False,
         caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[KGEntityNode]:
+        from ..models import normalize_domain_path
+
         raw_q = query.strip()
         q_low = raw_q.lower()
         q_tokens = self._extract_entity_query_tokens(q_low)
         acl_low = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        dom_norm = [normalize_domain_path(d) for d in domain_filter if d and normalize_domain_path(d)] if domain_filter else None
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         driver = self._get_driver()
         async with driver.session() as session:
             # ABAC filter + match_tier ranking pushed directly into Cypher BEFORE `LIMIT` so
             # neither restricted nodes nor noisy partial token hits can crowd out exact mentions!
             res = await session.run(
                 """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE ($include_q OR coalesce(n.governance_bucket, 'APPROVED') = 'APPROVED')
+                MATCH (n:Entity)
+                WHERE n.tenant_id IN $tenant_ids
+                  AND ($include_q OR coalesce(n.governance_bucket, 'APPROVED') = 'APPROVED')
                   AND ($cls IS NULL OR toLower(n.ontology_class) = toLower($cls))
+                  AND (
+                        $doms IS NULL
+                        OR ANY(d IN $doms WHERE toLower(coalesce(n.domain_path, '')) = d OR toLower(coalesce(n.domain_path, '')) STARTS WITH (d + '/'))
+                  )
                   AND (
                         $acls IS NULL
                         OR ANY(g IN coalesce(n.acl_groups, ['public']) WHERE toLower(g) = 'public' OR toLower(g) IN $acls)
@@ -1834,6 +1953,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        n.canonical_name AS canonical_name,
                        n.ontology_class AS ontology_class,
                        n.upper_category AS upper_category,
+                       coalesce(n.domain_path, '') AS domain_path,
+                       coalesce(n.properties_json, '{}') AS properties_json,
                        coalesce(n.aliases, []) AS aliases,
                        coalesce(n.summary, '') AS summary,
                        coalesce(n.source_kb_ids, []) AS source_kb_ids,
@@ -1843,9 +1964,10 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.confidence, 0.9) AS confidence,
                        coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
-                tenant_id=tenant_id,
+                tenant_ids=tenant_ids,
                 include_q=include_quarantined,
                 cls=ontology_class,
+                doms=dom_norm,
                 acls=acl_low,
                 raw_q=raw_q,
                 q=q_low,
@@ -1865,6 +1987,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     canonical_name=r["canonical_name"],
                     ontology_class=r["ontology_class"],
                     upper_category=UpperOntologyCategory(r["upper_category"]),
+                    domain_path=r["domain_path"],
+                    properties=_loads_json_dict(r["properties_json"]),
                     aliases=list(r["aliases"]),
                     summary=r["summary"],
                     source_kb_ids=list(r["source_kb_ids"]),
@@ -1887,6 +2011,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
         if not seed_entity_ids:
             return {}, []
@@ -1897,6 +2022,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         visited_eids: set[str] = set(seed_entity_ids)
         frontier: list[str] = list(seed_entity_ids)
         caller_acls_list = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
 
         def _parse_node(nd: dict[str, Any]) -> KGEntityNode | None:
             eid = nd.get("entity_id")
@@ -1914,6 +2040,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 canonical_name=nd["canonical_name"],
                 ontology_class=nd["ontology_class"],
                 upper_category=UpperOntologyCategory(nd["upper_category"]),
+                domain_path=nd.get("domain_path") or "",
+                properties=_loads_json_dict(nd.get("properties_json")),
                 aliases=list(nd.get("aliases") or []),
                 summary=nd.get("summary") or "",
                 source_kb_ids=list(nd.get("source_kb_ids") or []),
@@ -1928,13 +2056,15 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             # Load seed nodes first
             seed_res = await session.run(
                 """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE n.entity_id IN $seed_ids
+                MATCH (n:Entity)
+                WHERE n.tenant_id IN $tenant_ids AND n.entity_id IN $seed_ids
                 RETURN n.entity_id AS entity_id,
                        n.tenant_id AS tenant_id,
                        n.canonical_name AS canonical_name,
                        n.ontology_class AS ontology_class,
                        n.upper_category AS upper_category,
+                       coalesce(n.domain_path, '') AS domain_path,
+                       coalesce(n.properties_json, '{}') AS properties_json,
                        coalesce(n.aliases, []) AS aliases,
                        coalesce(n.summary, '') AS summary,
                        coalesce(n.source_kb_ids, []) AS source_kb_ids,
@@ -1944,7 +2074,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.confidence, 0.9) AS confidence,
                        coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
-                tenant_id=tenant_id,
+                tenant_ids=tenant_ids,
                 seed_ids=frontier,
             )
             for sr in await seed_res.data():
@@ -1958,8 +2088,10 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     break
                 step_res = await session.run(
                     """
-                    MATCH (a:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]-(b:Entity {tenant_id: $tenant_id})
-                    WHERE a.entity_id IN $frontier
+                    MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
+                    WHERE a.tenant_id IN $tenant_ids
+                      AND b.tenant_id = a.tenant_id
+                      AND a.entity_id IN $frontier
                       AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
                       AND (
                         $caller_acls IS NULL
@@ -1982,6 +2114,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                            b.canonical_name AS b_name,
                            b.ontology_class AS b_cls,
                            b.upper_category AS b_cat,
+                           coalesce(b.domain_path, '') AS b_dom,
+                           coalesce(b.properties_json, '{}') AS b_props,
                            coalesce(b.aliases, []) AS b_aliases,
                            coalesce(b.summary, '') AS b_summary,
                            coalesce(b.source_kb_ids, []) AS b_kbs,
@@ -2006,7 +2140,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                            coalesce(rel.confidence, 0.9) AS e_conf,
                            coalesce(rel.governance_bucket, 'APPROVED') AS e_gov
                     """,
-                    tenant_id=tenant_id,
+                    tenant_ids=tenant_ids,
                     frontier=frontier,
                     include_q=include_quarantined,
                     as_of=as_of_iso,
@@ -2023,6 +2157,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                                 "canonical_name": r["b_name"],
                                 "ontology_class": r["b_cls"],
                                 "upper_category": r["b_cat"],
+                                "domain_path": r["b_dom"],
+                                "properties_json": r["b_props"],
                                 "aliases": r["b_aliases"],
                                 "summary": r["b_summary"],
                                 "source_kb_ids": r["b_kbs"],
@@ -2190,6 +2326,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 UNWIND $classes AS c
                 MERGE (cls:OntologyClass {class_name: c.class_name, tenant_id: $tenant_id})
                 SET cls.upper_category = c.upper_category,
+                    cls.domain_path = c.domain_path,
+                    cls.parent_class = c.parent_class,
                     cls.description = c.description,
                     cls.status = c.status,
                     cls.tbox_version = $version
@@ -2201,7 +2339,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 """
                 UNWIND $rels AS r
                 MERGE (rel:OntologyRelation {predicate: r.predicate, tenant_id: $tenant_id})
-                SET rel.is_functional = r.is_functional,
+                SET rel.domain_path = r.domain_path,
+                    rel.is_functional = r.is_functional,
                     rel.is_transitive = r.is_transitive,
                     rel.status = r.status,
                     rel.tbox_version = $version
@@ -2219,6 +2358,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         for e in entities:
             d = e.model_dump(exclude={"embedding"})
             d["aliases_json"] = json.dumps(e.aliases)
+            d["properties_json"] = json.dumps(e.properties)
             d["source_kb_ids_json"] = json.dumps(e.source_kb_ids)
             d["source_chunk_ids_json"] = json.dumps(e.source_chunk_ids)
             d["acl_groups_json"] = json.dumps(e.acl_groups)
@@ -2231,6 +2371,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 SET n.canonical_name = e.canonical_name,
                     n.ontology_class = e.ontology_class,
                     n.upper_category = e.upper_category,
+                    n.domain_path = e.domain_path,
+                    n.properties_json = e.properties_json,
                     n.aliases_json = e.aliases_json,
                     n.summary = e.summary,
                     n.source_kb_ids_json = e.source_kb_ids_json,
@@ -2428,6 +2570,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    n.canonical_name AS canonical_name,
                    n.ontology_class AS ontology_class,
                    n.upper_category AS upper_category,
+                   coalesce(n.domain_path, '') AS domain_path,
+                   coalesce(n.properties_json, '{{}}') AS properties_json,
                    n.aliases_json AS aliases_json,
                    coalesce(n.summary, '') AS summary,
                    n.source_kb_ids_json AS source_kb_ids_json,
@@ -2447,6 +2591,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 canonical_name=r["canonical_name"],
                 ontology_class=r["ontology_class"],
                 upper_category=UpperOntologyCategory(r["upper_category"]),
+                domain_path=r.get("domain_path", ""),
+                properties=_loads_json_dict(r.get("properties_json")),
                 aliases=self._loads_list(r.get("aliases_json")),
                 summary=r.get("summary", ""),
                 source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
@@ -2508,26 +2654,29 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         ]
 
     async def get_entity_by_id(
-        self, tenant_id: str, entity_id: str
+        self, tenant_id: str, entity_id: str, include_shared: bool = True
     ) -> KGEntityNode | None:
-        ents = await self.get_entities_by_ids(tenant_id, [entity_id])
+        ents = await self.get_entities_by_ids(tenant_id, [entity_id], include_shared=include_shared)
         return ents.get(entity_id)
 
     async def get_entities_by_ids(
-        self, tenant_id: str, entity_ids: Sequence[str]
+        self, tenant_id: str, entity_ids: Sequence[str], include_shared: bool = False
     ) -> dict[str, KGEntityNode]:
         ids = list(dict.fromkeys(entity_ids))
         if not ids:
             return {}
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         rows = await self._run_neptune_cypher(
             """
-            MATCH (n:Entity {tenant_id: $tenant_id})
-            WHERE n.entity_id IN $entity_ids
+            MATCH (n:Entity)
+            WHERE n.tenant_id IN $tenant_ids AND n.entity_id IN $entity_ids
             RETURN n.entity_id AS entity_id,
                    n.tenant_id AS tenant_id,
                    n.canonical_name AS canonical_name,
                    n.ontology_class AS ontology_class,
                    n.upper_category AS upper_category,
+                   coalesce(n.domain_path, '') AS domain_path,
+                   coalesce(n.properties_json, '{}') AS properties_json,
                    n.aliases_json AS aliases_json,
                    coalesce(n.summary, '') AS summary,
                    n.source_kb_ids_json AS source_kb_ids_json,
@@ -2537,7 +2686,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    coalesce(n.confidence, 0.9) AS confidence,
                    coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
             """,
-            {"tenant_id": tenant_id, "entity_ids": ids},
+            {"tenant_ids": tenant_ids, "entity_ids": ids},
         )
         out: dict[str, KGEntityNode] = {}
         for r in rows:
@@ -2547,6 +2696,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 canonical_name=r["canonical_name"],
                 ontology_class=r["ontology_class"],
                 upper_category=UpperOntologyCategory(r["upper_category"]),
+                domain_path=r.get("domain_path", ""),
+                properties=_loads_json_dict(r.get("properties_json")),
                 aliases=self._loads_list(r.get("aliases_json")),
                 summary=r.get("summary", ""),
                 source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
@@ -2573,6 +2724,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         limit: int = 10,
         include_quarantined: bool = False,
         caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> list[KGEntityNode]:
         """
         Strict OpenCypher 9 entity lookup for Amazon Neptune (zero Neo4j-5-only syntax,
@@ -2586,18 +2739,19 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         ]
         q_lower = query.strip().lower()
         tokens = raw_tokens[:10] if raw_tokens else ([q_lower] if q_lower else [])
-        if not tokens:
-            return []
         cls_clause = "AND n.ontology_class = $ontology_class" if ontology_class else ""
         gov_clause = "" if include_quarantined else "AND n.governance_bucket = 'APPROVED'"
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         rows = await self._run_neptune_cypher(
             f"""
-            MATCH (n:Entity {{tenant_id: $tenant_id}})
-            WHERE (
-                toLower(n.canonical_name) CONTAINS $q_lower
+            MATCH (n:Entity)
+            WHERE n.tenant_id IN $tenant_ids
+              AND (
+                $q_lower = ''
+                OR toLower(n.canonical_name) CONTAINS $q_lower
                 OR any(tok IN $tokens WHERE toLower(n.canonical_name) CONTAINS tok)
                 OR any(tok IN $tokens WHERE toLower(coalesce(n.aliases_json, '')) CONTAINS tok)
-            )
+              )
             {cls_clause}
             {gov_clause}
             WITH n,
@@ -2612,6 +2766,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    n.canonical_name AS canonical_name,
                    n.ontology_class AS ontology_class,
                    n.upper_category AS upper_category,
+                   coalesce(n.domain_path, '') AS domain_path,
+                   coalesce(n.properties_json, '{{}}') AS properties_json,
                    n.aliases_json AS aliases_json,
                    coalesce(n.summary, '') AS summary,
                    n.source_kb_ids_json AS source_kb_ids_json,
@@ -2624,7 +2780,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             LIMIT $scan_limit
             """,
             {
-                "tenant_id": tenant_id,
+                "tenant_ids": tenant_ids,
                 "q_lower": q_lower,
                 "tokens": tokens,
                 "ontology_class": ontology_class,
@@ -2636,6 +2792,9 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             acls = self._loads_list(r.get("acl_groups_json"), ["public"])
             if not self._is_acl_allowed(acls, caller_acl_groups):
                 continue
+            dom_val = r.get("domain_path", "")
+            if domain_filter and not domain_matches_filter(dom_val, domain_filter):
+                continue
             matched.append(
                 KGEntityNode(
                     entity_id=r["entity_id"],
@@ -2643,6 +2802,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                     canonical_name=r["canonical_name"],
                     ontology_class=r["ontology_class"],
                     upper_category=UpperOntologyCategory(r["upper_category"]),
+                    domain_path=dom_val,
+                    properties=_loads_json_dict(r.get("properties_json")),
                     aliases=self._loads_list(r.get("aliases_json")),
                     summary=r.get("summary", ""),
                     source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
@@ -2665,6 +2826,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[list[RetrievedGraphFact], list[str]]:
         """
         Strict OpenCypher 9 hop-by-hop bounded expansion for Amazon Neptune (zero full-tenant
@@ -2677,6 +2839,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         visited: set[str] = set(frontier)
         facts_by_edge: dict[str, RetrievedGraphFact] = {}
         bridge_names: set[str] = set()
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         gov_clause = "" if include_quarantined else "AND r.governance_bucket = 'APPROVED' AND b.governance_bucket = 'APPROVED'"
         temporal_clause = (
             "AND r.t_invalid = 'ACTIVE'"
@@ -2688,8 +2851,10 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 break
             rows = await self._run_neptune_cypher(
                 f"""
-                MATCH (a:Entity {{tenant_id: $tenant_id}})-[r:KG_RELATION]-(b:Entity {{tenant_id: $tenant_id}})
-                WHERE a.entity_id IN $frontier
+                MATCH (a:Entity)-[r:KG_RELATION]-(b:Entity)
+                WHERE a.tenant_id IN $tenant_ids
+                  AND b.tenant_id = a.tenant_id
+                  AND a.entity_id IN $frontier
                 {gov_clause}
                 {temporal_clause}
                 OPTIONAL MATCH (b)-[deg_r:KG_RELATION]-()
@@ -2719,7 +2884,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                 LIMIT 400
                 """,
                 {
-                    "tenant_id": tenant_id,
+                    "tenant_ids": tenant_ids,
                     "frontier": frontier[:60],
                     "as_of_iso": as_of_iso or "",
                 },
@@ -2774,6 +2939,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         include_quarantined: bool = False,
         as_of_iso: str | None = None,
         caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
     ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
         """Bounded OpenCypher 9 ego-subgraph fetch for HippoRAG 2 PPR on Amazon Neptune."""
         facts, _ = await self.expand_k_hop_subgraph(
@@ -2783,15 +2949,17 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             include_quarantined=include_quarantined,
             as_of_iso=as_of_iso,
             caller_acl_groups=caller_acl_groups,
+            include_shared=include_shared,
         )
         if not facts:
-            ents = await self.get_entities_by_ids(tenant_id, seed_entity_ids)
+            ents = await self.get_entities_by_ids(tenant_id, seed_entity_ids, include_shared=include_shared)
             return ents, []
         edge_ids = [f.edge_id for f in facts]
+        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
         rows = await self._run_neptune_cypher(
             """
-            MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
-            WHERE rel.edge_id IN $edge_ids
+            MATCH (s:Entity)-[rel:KG_RELATION]->(t:Entity)
+            WHERE s.tenant_id IN $tenant_ids AND t.tenant_id = s.tenant_id AND rel.edge_id IN $edge_ids
             RETURN rel.edge_id AS edge_id,
                    s.entity_id AS source_entity_id,
                    t.entity_id AS target_entity_id,
@@ -2807,7 +2975,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    rel.qualifiers_json AS qualifiers_json,
                    coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
             """,
-            {"tenant_id": tenant_id, "edge_ids": edge_ids},
+            {"tenant_ids": tenant_ids, "edge_ids": edge_ids},
         )
         edges: list[KGRelationEdge] = []
         ent_ids: set[str] = set(seed_entity_ids)
@@ -2833,7 +3001,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
             ent_ids.add(r["source_entity_id"])
             ent_ids.add(r["target_entity_id"])
-        ents = await self.get_entities_by_ids(tenant_id, list(ent_ids))
+        ents = await self.get_entities_by_ids(tenant_id, list(ent_ids), include_shared=include_shared)
         return ents, edges
 
     async def update_provenance_acls(

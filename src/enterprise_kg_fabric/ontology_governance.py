@@ -606,28 +606,82 @@ def apply_comment_and_revise_proposal(
         if llm_generate_fn is not None:
             class_names = sorted(proposal.draft_tbox.classes.keys())[:80]
             rel_names = sorted(proposal.draft_tbox.relations.keys())[:80]
+            comment_tokens = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", request.comment)}
+            context_defs: dict[str, Any] = {}
+            for cname, cdef in proposal.draft_tbox.classes.items():
+                if cname == request.target_concept or cname.lower() in comment_tokens:
+                    context_defs[f"CLASS:{cname}"] = cdef.model_dump(
+                        include={
+                            "class_name",
+                            "upper_category",
+                            "domain_path",
+                            "parent_class",
+                            "description",
+                            "synonyms",
+                            "required_properties",
+                            "status",
+                        }
+                    )
+            for rname, rdef in proposal.draft_tbox.relations.items():
+                if rname == request.target_concept or rname.lower() in comment_tokens:
+                    context_defs[f"RELATION:{rname}"] = rdef.model_dump(
+                        include={
+                            "predicate",
+                            "domain_path",
+                            "domain_classes",
+                            "range_classes",
+                            "description",
+                            "synonyms",
+                            "is_functional",
+                            "is_transitive",
+                            "status",
+                        }
+                    )
+            valid_cats = [m.value for m in UpperOntologyCategory]
             prompt = (
                 "Translate the reviewer's ontology feedback comment into a JSON object matching "
-                "OntologyProposalEdits: {upsert_classes:[], upsert_relations:[], deprecate_classes:[], "
-                "deprecate_relations:[], merge_classes:{}, merge_relations:{}}.\n"
+                "OntologyProposalEdits:\n"
+                "{\n"
+                '  "upsert_classes": [{"class_name": "...", "upper_category": "p:SystemOrAsset", '
+                '"domain_path": "", "parent_class": null, "description": "...", "synonyms": [], '
+                '"required_properties": [], "status": "APPROVED"}],\n'
+                '  "upsert_relations": [{"predicate": "...", "domain_path": "", "domain_classes": [], '
+                '"range_classes": [], "description": "...", "synonyms": [], "is_functional": false, '
+                '"is_transitive": false, "status": "APPROVED"}],\n'
+                '  "deprecate_classes": [],\n'
+                '  "deprecate_relations": [],\n'
+                '  "merge_classes": {},\n'
+                '  "merge_relations": {}\n'
+                "}\n"
+                f"Valid upper_category values: {valid_cats}\n"
+                "Valid status values: ['APPROVED', 'QUARANTINED_CANDIDATE', 'DEPRECATED']\n"
+                "Only modify concepts explicitly mentioned in the comment or Target concept; preserve existing fields when updating a concept.\n"
                 f"Target concept: {request.target_concept or 'none'}\n"
+                f"Current definitions of referenced concepts: {json.dumps(context_defs)}\n"
                 f"Existing draft classes: {class_names}\n"
                 f"Existing draft relations: {rel_names}\n"
                 f"Reviewer comment: {request.comment}\n"
                 "Return ONLY valid JSON."
             )
-            raw_out = llm_generate_fn(
-                prompt,
-                "You revise W3C OWL/SHACL draft ontologies from data steward review comments.",
-            )
+            import inspect
+
+            sys_msg = "You revise W3C OWL/SHACL draft ontologies from data steward review comments. Output raw JSON only."
+            if "json_format" in inspect.signature(llm_generate_fn).parameters:
+                raw_out = llm_generate_fn(prompt, sys_msg, json_format="json") or ""  # type: ignore[call-arg]
+            else:
+                raw_out = llm_generate_fn(prompt, sys_msg) or ""
             cleaned = raw_out.strip()
             if cleaned.startswith("```"):
-                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S)
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+            brace_idx = cleaned.find("{")
             draft = proposal.draft_tbox.model_copy(deep=True)
             c_merges = dict(proposal.pending_class_merges)
             r_merges = dict(proposal.pending_relation_merges)
             try:
-                parsed_edits = OntologyProposalEdits.model_validate(json.loads(cleaned))
+                raw_dict, _ = json.JSONDecoder().raw_decode(
+                    cleaned[brace_idx:] if brace_idx >= 0 else cleaned
+                )
+                parsed_edits = OntologyProposalEdits.model_validate(raw_dict)
                 # The comment is untrusted text: the model may only touch concepts the comment names.
                 # Whole identifiers only: "CustomerAccount" in a comment must not authorise "Account".
                 allowed = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", request.comment)}
@@ -677,6 +731,8 @@ def _class_sig(c: OntologyClassDef) -> tuple[Any, ...]:
     return (
         c.description,
         c.upper_category.value,
+        c.domain_path,
+        c.parent_class,
         tuple(sorted(c.synonyms)),
         tuple(sorted(c.required_properties)),
         c.status.value,
@@ -686,6 +742,7 @@ def _class_sig(c: OntologyClassDef) -> tuple[Any, ...]:
 def _relation_sig(r: OntologyRelationDef) -> tuple[Any, ...]:
     return (
         r.description,
+        r.domain_path,
         tuple(sorted(r.domain_classes)),
         tuple(sorted(r.range_classes)),
         tuple(sorted(r.synonyms)),
@@ -727,6 +784,8 @@ def rebase_proposal_onto_live(
             )
             merged.source_kb_ids = list(dict.fromkeys([*l_cls.source_kb_ids, *d_cls.source_kb_ids]))
             merged.description = l_cls.description or d_cls.description
+            merged.domain_path = l_cls.domain_path or d_cls.domain_path
+            merged.parent_class = l_cls.parent_class or d_cls.parent_class
             eff.classes[name] = merged
         else:
             if (
@@ -751,6 +810,7 @@ def rebase_proposal_onto_live(
             merged_r.range_classes = list(dict.fromkeys([*l_rel.range_classes, *d_rel.range_classes]))
             merged_r.source_kb_ids = list(dict.fromkeys([*l_rel.source_kb_ids, *d_rel.source_kb_ids]))
             merged_r.description = l_rel.description or d_rel.description
+            merged_r.domain_path = l_rel.domain_path or d_rel.domain_path
             eff.relations[name] = merged_r
         else:
             if (

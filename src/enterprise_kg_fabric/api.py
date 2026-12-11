@@ -889,23 +889,48 @@ def create_kg_fabric_app(
     @app.get("/v1/ontology/export.okf.json", response_model=OKFBundleExportResponse)
     async def export_okf_json(
         tenant_id: str = "enterprise_default",
+        domain_prefix: str | None = None,
+        kb_ids: str | None = None,
+        include_evidence_passages: bool = False,
+        include_shared: bool = False,
         principal: AuthPrincipal | None = Depends(get_principal),
     ) -> OKFBundleExportResponse:
         p = _unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
         acls = enforcer.enforce_acl_groups(p, None)
-        return await svc.export_ontology_okf_bundle(tenant_id=tenant, caller_acl_groups=acls)
+        parsed_kbs = [k.strip() for k in kb_ids.split(",") if k.strip()] if kb_ids else None
+        return await svc.export_ontology_okf_bundle(
+            tenant_id=tenant,
+            caller_acl_groups=acls,
+            kb_ids=parsed_kbs,
+            domain_prefix=domain_prefix,
+            include_evidence_passages=include_evidence_passages,
+            include_shared=include_shared,
+        )
 
     @app.get("/v1/ontology/export.okf.zip")
     async def export_okf_zip(
         tenant_id: str = "enterprise_default",
+        domain_prefix: str | None = None,
+        kb_ids: str | None = None,
+        include_evidence_passages: bool = False,
+        include_shared: bool = False,
         principal: AuthPrincipal | None = Depends(get_principal),
     ) -> Response:
         p = _unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
         acls = enforcer.enforce_acl_groups(p, None)
-        zip_bytes = await svc.export_ontology_okf_zip(tenant_id=tenant, caller_acl_groups=acls)
-        safe_fn = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in tenant)[:64]
+        parsed_kbs = [k.strip() for k in kb_ids.split(",") if k.strip()] if kb_ids else None
+        zip_bytes = await svc.export_ontology_okf_zip(
+            tenant_id=tenant,
+            caller_acl_groups=acls,
+            kb_ids=parsed_kbs,
+            domain_prefix=domain_prefix,
+            include_evidence_passages=include_evidence_passages,
+            include_shared=include_shared,
+        )
+        fn_raw = f"{tenant}_{domain_prefix}" if domain_prefix else tenant
+        safe_fn = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in fn_raw)[:64]
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -1164,12 +1189,16 @@ def create_kg_fabric_app(
         tenant_id: str = "enterprise_default",
         limit: int = 50,
         offset: int = 0,
+        include_shared: bool = True,
         principal: AuthPrincipal | None = Depends(get_principal),
     ) -> list[VectorKBRegistration]:
         p = _unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
         return await svc.list_registered_kbs_paginated(
-            tenant_id=tenant, limit=max(1, min(limit, 200)), offset=max(0, offset)
+            tenant_id=tenant,
+            limit=max(1, min(limit, 200)),
+            offset=max(0, offset),
+            include_shared=include_shared,
         )
 
     @app.get("/v1/kbs/{kb_id}/documents")

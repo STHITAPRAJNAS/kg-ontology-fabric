@@ -182,8 +182,8 @@
 
     <div class="stats-bar">
       <div class="stat"><div class="k">5-Route + DRIFT</div><div class="l">HippoRAG 2 Bipartite PPR + MMR + Leiden</div></div>
-      <div class="stat"><div class="k">9 RLS Tables</div><div class="l">Fail-Closed <code>NOBYPASSRLS</code> Postgres 16</div></div>
-      <div class="stat"><div class="k">17 MCP Tools</div><div class="l">100% HTTP &amp; <code>stdio</code> (<code>mcp</code> v2/v1) Parity</div></div>
+      <div class="stat"><div class="k">9 RLS Tables</div><div class="l">Fail-Closed <code>NOBYPASSRLS</code> + <code>__shared__</code> KBs</div></div>
+      <div class="stat"><div class="k">27 MCP Tools</div><div class="l">100% HTTP &amp; <code>stdio</code> (<code>mcp</code> v2/v1) Parity</div></div>
       <div class="stat"><div class="k">O(N) Token ER</div><div class="l">Batched Neural Encode &amp; Hub-Fanout Gate</div></div>
       <div class="stat"><div class="k">0 Full Scans</div><div class="l">Indexed Entities, Ego-PPR &amp; Cached Communities</div></div>
     </div>
@@ -192,7 +192,7 @@
       <button class="tab-btn active" onclick="openTab('tab-flow', this)">1. End-to-End Architecture Flow</button>
       <button class="tab-btn" onclick="openTab('tab-router', this)">2. Adaptive 5-Route Query Simulator</button>
       <button class="tab-btn" onclick="openTab('tab-security', this)">3. Multi-Tenant Security &amp; Concurrency</button>
-      <button class="tab-btn" onclick="openTab('tab-catalog', this)">4. Storage Schemas, REST &amp; 17 MCP Tools</button>
+      <button class="tab-btn" onclick="openTab('tab-catalog', this)">4. Storage Schemas, REST &amp; 27 MCP Tools</button>
     </nav>
 
     <!-- TAB 1: END-TO-END ARCHITECTURE FLOW -->
@@ -267,8 +267,8 @@
               <div style="display:flex;align-items:center;gap:12px;">
                 <span class="stage-num">6</span>
                 <div>
-                  <div class="stage-title">Co-Hosted FastAPI REST, 17-Tool MCP, Quality Scorecard &amp; Console</div>
-                  <div class="stage-sub">JWT/JWKS/API-Key/BYOA · Platform vs Tenant Admin · 0–100 Quality Auditor · Writable <code>/ui</code></div>
+                  <div class="stage-title">Co-Hosted FastAPI REST, 27-Tool MCP, Domain OKF &amp; Console</div>
+                  <div class="stage-sub">JWT/JWKS/API-Key/BYOA · Domain/Subdomain OKF · <code>__shared__</code> KBs · 0–100 Quality Auditor · <code>/ui</code></div>
                 </div>
               </div>
               <span class="badge info">REST + MCP</span>
@@ -315,7 +315,7 @@
           <!-- Column 3: Dual Stores -->
           <rect x="548" y="24" width="245" height="86" rx="10" fill="#111827" stroke="#38bdf8" stroke-width="1.5"/>
           <text x="670" y="48" fill="#38bdf8" font-size="13" font-weight="700" text-anchor="middle">PostgreSQL 16 + pgvector</text>
-          <text x="670" y="67" fill="#e5edf8" font-size="11" text-anchor="middle">7 NOBYPASSRLS Tenant Tables</text>
+          <text x="670" y="67" fill="#e5edf8" font-size="11" text-anchor="middle">9 NOBYPASSRLS + __shared__ RLS Tables</text>
           <text x="670" y="84" fill="#93a4bf" font-size="10.5" text-anchor="middle">HNSW + GIN BM25 + Communities</text>
           <text x="670" y="100" fill="#fb7185" font-size="10" text-anchor="middle">Partial Unique Job Lease + Heartbeat</text>
 
@@ -334,7 +334,7 @@
           <text x="975" y="126" fill="#e5edf8" font-size="11" text-anchor="middle">4. Safe JSON-Plan OpenCypher</text>
           <text x="975" y="144" fill="#c084fc" font-size="11" text-anchor="middle">+ Cached Leiden Global Communities</text>
           <line x1="866" y1="158" x2="1084" y2="158" stroke="#283652" />
-          <text x="975" y="178" fill="#38bdf8" font-size="11.5" font-weight="700" text-anchor="middle">FastAPI REST · 17 MCP Tools · /ui</text>
+          <text x="975" y="178" fill="#38bdf8" font-size="11.5" font-weight="700" text-anchor="middle">FastAPI REST · 27 MCP Tools · /ui</text>
           <text x="975" y="196" fill="#93a4bf" font-size="10.5" text-anchor="middle">ADK · LangGraph · Claude · Cursor</text>
 
           <!-- Bottom Bar: Quality & Governance -->
@@ -411,7 +411,8 @@
         <div class="card">
           <h3>2. Kernel RLS, ABAC &amp; Legacy Table Guard</h3>
           <ul class="clean">
-            <li><strong>PostgreSQL 16 <code>NOBYPASSRLS</code></strong>: All 7 multi-tenant tables enforce fail-closed RLS via transaction-local <code>SET LOCAL app.current_tenant_id</code>.</li>
+            <li><strong>PostgreSQL 16 <code>NOBYPASSRLS</code> &amp; Shared KBs (<code>__shared__</code>)</strong>: All 9 multi-tenant tables enforce fail-closed RLS via transaction-local <code>SET LOCAL app.current_tenant_id</code>. Dedicated <code>FOR SELECT</code> policies let tenants read <code>SHARED_TENANT_ID = '__shared__'</code> reference KBs under ABAC while <code>platform_admin</code> + <code>FOR ALL</code> policies block tenant <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>.</li>
+            <li><strong><code>tenant_id</code> vs <code>Domain / Subdomain</code></strong>: <code>tenant_id</code> is hard DB isolation; business divisions use hierarchical <code>domain_path</code> (<code>finance</code> &rarr; <code>finance/billing</code>, <code>finance/treasury</code>) + prefix <code>domain_filter</code> + <code>acl_groups</code>.</li>
             <li><strong>Cross-Tenant Overwrite &amp; PK Isolation</strong>: Tenant-scoped <code>chunk_id</code> + composite <code>PRIMARY KEY (tenant_id, entity_id)</code> on <code>canonical_entity_embeddings</code> block collisions even under DB superuser.</li>
             <li><strong>Fail-Closed Legacy Tables</strong>: <code>validate_legacy_table_access</code> denies <code>pg_catalog</code>, <code>information_schema</code>, and internal tables; requires <code>KG_FABRIC_ALLOWED_LEGACY_TABLES</code> + <code>platform_admin</code>; and blocks re-pointing existing legacy KBs via <code>source_type</code> mutation.</li>
             <li><strong>Dynamic ABAC Narrowing</strong>: Document/KB deletes prune Neo4j/Neptune provenance AND recompute surviving entity/edge <code>acl_groups</code> from remaining chunks.</li>
@@ -445,7 +446,8 @@
             <tr><td><code>enterprise_tbox_registry</code></td><td><code>PK (tenant_id)</code> + RLS</td><td>Compiled TBox classes, relations, synonym maps, and immutable <code>OntologyAuditEntry</code> trail.</td></tr>
             <tr><td><code>kg_sync_jobs</code> &amp; <code>kg_dlq_chunks</code></td><td><code>PK (job_id)</code> + Partial Unique Active Tenant Index + RLS</td><td>Async <code>202</code> build jobs with <code>heartbeat_at</code> leases and per-chunk poison-pill DLQ records.</td></tr>
             <tr><td><code>kg_community_summaries</code></td><td><code>PK (tenant_id, community_id)</code> + RLS</td><td>Build-time Leiden/Louvain community summaries with per-entity ACL metadata for O(C) global search.</td></tr>
-            <tr><td>Neo4j 5 / Neptune Graph</td><td><code>:Entity(tenant_id, entity_id)</code> + <code>TEXT INDEX canonical_name</code></td><td><code>:OntologyClass</code>, <code>:OntologyRelation</code>, <code>:Entity</code>, and bi-temporal <code>:KG_RELATION</code> with N-ary <code>qualifiers</code>.</td></tr>
+            <tr><td><code>kg_ontology_proposals</code> &amp; <code>kg_warehouse_connectors</code></td><td><code>PK (tenant_id, proposal_id / connector_id)</code> + RLS</td><td>Isolated draft ontology proposal branches (3-way rebase) and env-ref warehouse connector configs.</td></tr>
+            <tr><td>Neo4j 5 / Neptune Graph</td><td><code>:Entity(tenant_id, entity_id)</code> + <code>TEXT INDEX canonical_name</code></td><td><code>:OntologyClass</code> (<code>parent_class</code>, <code>domain_path</code>), <code>:Entity</code> (<code>domain_path</code>, <code>properties_json</code>), <code>:ChunkCluster</code>, and bi-temporal <code>:KG_RELATION</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -463,31 +465,23 @@
               <tr><td><code>POST /v1/rag/query</code> · <code>POST /v1/rag/check-answerable</code></td><td>reader</td><td>Adaptive 4-Path Hybrid GraphRAG (opt-in writer <code>synthesize_with_llm</code>) &amp; pre-flight coverage check.</td></tr>
               <tr><td><code>POST /v1/search/ppr</code> · <code>POST /v1/search/global</code> · <code>GET /v1/entities/{id}</code></td><td>reader</td><td>Bounded ego-graph HippoRAG 2 PPR, cached Leiden global search, and ABAC-scoped entity details.</td></tr>
               <tr><td><code>GET /v1/quality/report</code> · <code>POST /v1/eval/run</code></td><td>reader</td><td>4-dimension <code>0–100</code> KG/Ontology Quality Scorecard &amp; Vector-vs-GraphRAG recall lift harness.</td></tr>
+              <tr><td><code>POST /v1/okf/ingest</code> · <code>GET /v1/ontology/export.okf.*</code></td><td>writer / reader</td><td>Bidirectional hierarchical <code>Domain &rarr; Subdomain</code> OKF v0.2/v0.3 bundles (<code>extends:</code>, <code>okf://</code>, scoped <code>domain_prefix</code> + evidence export).</td></tr>
+              <tr><td><code>POST /v1/ontology/proposals</code> · <code>/v1/ontology/blast-radius</code></td><td>writer / admin</td><td>3-way rebased ontology proposals, live LLM steward comment revisions, targeted Cypher blast radius &amp; ODCS/OSI contracts.</td></tr>
               <tr><td><code>DELETE /v1/documents/{kb}/{doc}</code> · <code>/v1/kbs/{kb}</code> · <code>/v1/tenants/{t}</code></td><td>writer / admin</td><td>Complete vector + graph provenance deletion, ACL narrowing, and zero-residue GDPR tenant purge.</td></tr>
             </tbody>
           </table>
         </div>
 
         <div class="card">
-          <h2>17 MCP Tools (HTTP <code>/mcp</code> &amp; <code>kg-fabric mcp</code> stdio Parity)</h2>
+          <h2>27 MCP Tools (HTTP <code>/mcp</code> &amp; <code>kg-fabric mcp</code> stdio Parity)</h2>
           <ul class="clean">
-            <li><code>query_hybrid_graph_rag</code> — One-shot 4-Path Adaptive Hybrid GraphRAG</li>
-            <li><code>check_answerable</code> — Pre-flight ontology &amp; ABAC coverage check</li>
-            <li><code>search_vector_chunks</code> — Multi-KB RRF dense + BM25 lexical search</li>
-            <li><code>search_kg_entities</code> — Indexed Neo4j + <code>pgvector</code> entity lookup</li>
-            <li><code>traverse_entity_subgraph</code> — Bi-temporal K-hop subgraph traversal (<code>as_of_iso</code>)</li>
-            <li><code>search_ppr_subgraph</code> — HippoRAG 2 hub-damped Personalized PageRank</li>
-            <li><code>query_global_communities</code> — Leiden/Louvain global sensemaking over cached communities</li>
-            <li><code>audit_kg_quality</code> — 4-dimension <code>0–100</code> ontology &amp; graph quality scorecard</li>
-            <li><code>register_vector_kbs</code> — Batch KB registration (<code>writer</code> / <code>platform_admin</code>)</li>
-            <li><code>ingest_raw_documents</code> — Hierarchical PII-scrubbed document ingestion (<code>writer</code>)</li>
-            <li><code>induce_and_align_ontology</code> — Sub-linear centroid ontology induction (<code>writer</code>)</li>
-            <li><code>build_or_update_knowledge_graph</code> — Incremental SHA-256 + concurrent LLM KG build (<code>writer</code>)</li>
-            <li><code>promote_quarantined_ontology</code> — Bulk confidence threshold promotion (<code>admin</code>)</li>
-            <li><code>review_ontology_concept</code> — Per-concept <code>approve</code> / <code>reject</code> / <code>merge</code> + audit trail (<code>admin</code>)</li>
-            <li><code>ingest_data_platform_catalog</code> — Databricks Unity Catalog, Snowflake <code>INFORMATION_SCHEMA</code>, &amp; <code>dbt</code> auto-ontology ingestion (<code>writer</code>)</li>
-            <li><code>induce_ontology_from_schema</code> — W3C/BootOX relational schema-to-domain-OWL inducer (<code>Customer</code>, <code>Invoice</code>, semantic FKs, M:N joins, subtypes) (<code>writer</code>)</li>
-            <li><code>execute_readonly_opencypher</code> — Neo4j <code>READ_ACCESS</code> guarded Cypher (<code>platform_admin</code>)</li>
+            <li><code>query_hybrid_graph_rag</code> · <code>check_answerable</code> · <code>discover_knowledge</code> · <code>search_topic_clusters</code></li>
+            <li><code>search_vector_chunks</code> · <code>search_kg_entities</code> · <code>traverse_entity_subgraph</code> · <code>search_ppr_subgraph</code> · <code>query_global_communities</code></li>
+            <li><code>ingest_okf_bundle</code> · <code>export_okf_bundle</code> — Hierarchical <code>Domain &rarr; Subdomain</code> OKF Markdown/ZIP import &amp; scoped export</li>
+            <li><code>propose_ontology_changes</code> · <code>get_ontology_proposals</code> · <code>merge_ontology_proposal</code> · <code>close_ontology_proposal</code> · <code>check_ontology_blast_radius</code></li>
+            <li><code>ingest_data_contract</code> · <code>seed_expert_ontology</code> · <code>promote_quarantined_ontology</code> · <code>review_ontology_concept</code></li>
+            <li><code>register_vector_kbs</code> · <code>ingest_raw_documents</code> · <code>induce_and_align_ontology</code> · <code>build_or_update_knowledge_graph</code></li>
+            <li><code>ingest_data_platform_catalog</code> · <code>induce_ontology_from_schema</code> · <code>audit_kg_quality</code> · <code>execute_readonly_opencypher</code></li>
           </ul>
         </div>
       </div>
@@ -520,7 +514,7 @@
         title: "Stage 3 — Concurrent Delta Extraction, Entity Resolution & Bi-Temporal ABox",
         modules: "llm_extractor.py · entity_resolution.py · service.py",
         bullets: [
-          "<strong>Incremental SHA-256 Watermarks &amp; Concurrent Extraction</strong>: Unchanged chunks are skipped in O(1). Delta chunks run through <code>extract_batch_async</code> (<code>asyncio.Semaphore</code> + <code>asyncio.to_thread</code>) with Gemini, OpenAI, or AWS Bedrock.",
+          "<strong>Incremental SHA-256 Watermarks &amp; Concurrent Extraction</strong>: Unchanged chunks are skipped in O(1). Delta chunks run through <code>extract_batch_async</code> (<code>asyncio.Semaphore</code> + <code>asyncio.to_thread</code>) with native local <strong>Ollama</strong> (<code>qwen3:8b</code> grammar-constrained JSON), Gemini, OpenAI, Claude, or AWS Bedrock.",
           "<strong>Safe Post-Extraction Fact Retraction &amp; DLQ</strong>: Failed chunks go to <code>kg_dlq_chunks</code> without dropping their previously valid graph facts; succeeded modified chunks retract stale provenance via <code>delete_chunks_provenance</code> before upserting new facts.",
           "<strong>SiblingCollisionGuard &amp; Bi-Temporal Edges</strong>: Prevents false merges across numeric/regional/env siblings (<code>payment-router-01</code> vs <code>-02</code>, <code>us-east-1</code> vs <code>us-west-2</code>). Functional predicates (<code>DEPLOYED_IN_PRIMARY</code>) automatically close superseded edges (<code>t_invalid</code>) while preserving time-travel history."
         ],
@@ -530,7 +524,7 @@
         title: "Stage 4 — Dual Storage Kernel (PostgreSQL 16 pgvector + Neo4j 5 / Neptune)",
         modules: "adapters/pgvector_store.py · adapters/graph_stores.py",
         bullets: [
-          "<strong>7 Fail-Closed RLS PostgreSQL Tables</strong>: Provisioned with <code>kg-fabric migrate-db --app-role kg_app_user</code> (<code>NOBYPASSRLS</code>). Unscoped queries return 0 rows.",
+          "<strong>9 Fail-Closed RLS PostgreSQL Tables + <code>__shared__</code> Reference KBs</strong>: Provisioned with <code>kg-fabric migrate-db --app-role kg_app_user</code> (<code>NOBYPASSRLS</code>). Unscoped queries return 0 rows; <code>FOR SELECT</code> shared policies expose <code>__shared__</code> KBs across tenants under ABAC while blocking tenant writes.",
           "<strong>Distributed Job Coordination</strong>: Partial unique index <code>uq_kg_sync_jobs_active_tenant</code> guarantees at most 1 active build per tenant across concurrent requests and pods, paired with <code>heartbeat_at</code> leases and <code>0ms</code> cancellation.",
           "<strong>Live Neo4j 5 &amp; Neptune OpenCypher</strong>: Composite <code>(tenant_id, entity_id)</code> + <code>TEXT INDEX</code> on <code>canonical_name</code>, batched <code>UNWIND</code> edge upserts, N-ary <code>qualifiers_json</code>, and ABAC <code>acl_groups</code> narrowing on document deletion."
         ],
@@ -544,7 +538,7 @@
           "<strong>O(1) Neo4j Hub-Fanout Frontier Gate &amp; Multi-Seed MMR</strong>: <code>COUNT { (b)-[:KG_RELATION]-() } &le; 30</code> records edges into shared taxonomy hubs without bouncing into unrelated sibling stacks; MMR (&lambda;=0.78) + multi-entity seed coverage prevents comparative query starvation.",
           "<strong><code>HYBRID_DRIFT</code> &amp; Injection-Proof OpenCypher</strong>: Bridges macro Leiden community summaries with local entity/passage drilldown; Path 4 compiles TBox-validated JSON plans into hardcoded <code>{tenant_id: $tenant_id}</code> templates (<code>WITH seed LIMIT 4</code>) + fail-closed ABAC verification."
         ],
-        code: "# Env-selectable batched real embeddings in production:\nKG_FABRIC_EMBEDDING_PROVIDER=sentence_transformers  # hash | gemini | openai | bedrock | sentence_transformers"
+        code: "# Env-selectable batched real embeddings in production:\nKG_FABRIC_EMBEDDING_PROVIDER=ollama  # hash | ollama (nomic-embed-text) | gemini | openai | bedrock | sentence_transformers\nKG_FABRIC_LLM_PROVIDER=ollama        # ollama (qwen3:8b) | gemini | openai | anthropic | bedrock"
       },
       {
         title: "Stage 6 — Co-Hosted FastAPI REST, 27-Tool MCP, OKF/ODCS/OSI & Console",
