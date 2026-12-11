@@ -629,7 +629,8 @@ def apply_comment_and_revise_proposal(
             try:
                 parsed_edits = OntologyProposalEdits.model_validate(json.loads(cleaned))
                 # The comment is untrusted text: the model may only touch concepts the comment names.
-                allowed = request.comment.lower()
+                # Whole identifiers only: "CustomerAccount" in a comment must not authorise "Account".
+                allowed = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", request.comment)}
                 stray = sorted(
                     n for n in _edited_names(parsed_edits)
                     if n.lower() not in allowed and n != request.target_concept

@@ -5047,3 +5047,9 @@ async def test_contract_parser_and_comment_revision_guards() -> None:
         tenant_id=t, comment="tweak Supplier", auto_apply_comment=True), "w", llm_generate_fn=lambda *_: "not json")
     assert prop.draft_tbox.model_dump() == before
     assert "not applied" in c1.applied_changes[0] and "not applied" in c2.applied_changes[0]
+    # A concept name that only appears inside a longer word in the comment is not authorised
+    c3 = apply_comment_and_revise_proposal(prop, CommentOntologyProposalRequest(
+        tenant_id=t, comment="SupplierRegion needs work", auto_apply_comment=True),
+        "w", llm_generate_fn=lambda *_: '{"deprecate_classes": ["Supplier"]}')
+    assert prop.draft_tbox.model_dump() == before
+    assert "not applied" in c3.applied_changes[0]
