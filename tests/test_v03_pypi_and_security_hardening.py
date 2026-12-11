@@ -5053,3 +5053,56 @@ async def test_contract_parser_and_comment_revision_guards() -> None:
         "w", llm_generate_fn=lambda *_: '{"deprecate_classes": ["Supplier"]}')
     assert prop.draft_tbox.model_dump() == before
     assert "not applied" in c3.applied_changes[0]
+
+
+async def test_blast_radius_targeted_subgraph_matches_full_graph_report() -> None:
+    """The blast radius reads only the concept's subgraph; every report must equal the full-graph one."""
+    from enterprise_kg_fabric import DataContractIngestionRequest, EnterpriseKGOntologyService
+    from enterprise_kg_fabric.ontology_governance import (
+        OntologyBlastRadiusRequest,
+        compute_blast_radius_from_graph,
+    )
+
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    t = "t_br_eq"
+    for kb, acl, cat in (("kb_fin", ["finance"], "treasury"), ("kb_pub", ["public"], "sales")):
+        await svc.ingest_data_contract(DataContractIngestionRequest(
+            tenant_id=t, kb_id=kb, stage_as_proposal=False, default_acl_groups=acl,
+            payload={
+                "dataContractSpecification": "1.1.0", "id": f"dc_{cat}",
+                "info": {"title": cat, "version": "1.0.0", "owner": f"{cat}-team"},
+                "models": {
+                    "customers": {"physicalName": f"{cat}.gold.customers", "fields": {
+                        "customer_id": {"type": "VARCHAR", "primaryKey": True},
+                        "name": {"type": "VARCHAR", "required": True}}},
+                    "orders": {"physicalName": f"{cat}.gold.orders", "fields": {
+                        "order_id": {"type": "VARCHAR", "primaryKey": True},
+                        "customer_id": {"type": "VARCHAR", "required": True, "references": "customers.customer_id"}}},
+                },
+            },
+        ))
+    tbox = await svc.load_or_get_tbox(t)
+    full_e = await svc.graph_store.get_all_entities(t)
+    full_r = await svc.graph_store.get_all_edges(t, active_only=True)
+    col_names = {e.canonical_name for e in full_e.values() if e.ontology_class == "DataColumn"}
+    assert "sales.gold.customers.customer_id" in col_names
+    assert "treasury.gold.customers.customer_id" in col_names
+    pub_osi = await svc.export_ontology_osi_yaml(t, caller_acl_groups=["public"])
+    assert "treasury" not in pub_osi and "kb_fin" not in pub_osi
+    assert len(full_e) > 10 and len(full_r) > 10
+    checked = 0
+    for kind, names in (("CLASS", list(tbox.classes)), ("RELATION", list(tbox.relations))):
+        for name in names:
+            sub_e, sub_r = await svc._concept_usage(t, tbox, kind, name)
+            for acls in (None, ["public"], ["finance"]):
+                req = OntologyBlastRadiusRequest(
+                    tenant_id=t, concept_kind=kind, concept_name=name, caller_acl_groups=acls
+                )
+                full = compute_blast_radius_from_graph(req, tbox, full_e, full_r)
+                sub = compute_blast_radius_from_graph(req, tbox, sub_e, sub_r)
+                assert sub == full, (kind, name, acls)
+                checked += 1
+            if kind == "CLASS" and name in {"Customer", "Order"}:
+                assert len(sub_e) < len(full_e), f"{name}: subgraph is the whole graph"
+    assert checked > 30
+    await svc.close()

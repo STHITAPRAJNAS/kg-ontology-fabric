@@ -102,6 +102,124 @@ class PropertyGraphStorePort(ABC):
         """Returns the total entity count for a tenant (used to gate inline vs external Leiden)."""
         return len(await self.get_all_entities(tenant_id))
 
+    # --- Concept usage (blast radius) -------------------------------------------------------
+    # Backends with a query engine override `query_entities_by_class_or_name` and
+    # `query_active_edges`; the defaults filter a full scan and are only meant for the
+    # in-process emulator, where a full scan is all there is.
+
+    _TABLE_DEPENDENCY_PREDICATES = (
+        "HAS_COLUMN", "GOVERNED_BY_CONTRACT", "GOVERNED_BY", "MAINTAINED_BY_TEAM", "OWNED_BY_TEAM",
+    )
+    _CONTRACT_OWNER_PREDICATES = ("OWNED_BY_TEAM", "MAINTAINED_BY_TEAM")
+
+    async def query_entities_by_class_or_name(
+        self, tenant_id: str, ontology_class: str, names_lower: Sequence[str]
+    ) -> dict[str, KGEntityNode]:
+        """Entities whose class is `ontology_class` or whose lower-cased name is in `names_lower`."""
+        names = set(names_lower)
+        return {
+            eid: e
+            for eid, e in (await self.get_all_entities(tenant_id)).items()
+            if e.ontology_class == ontology_class or e.canonical_name.lower() in names
+        }
+
+    async def query_active_edges(
+        self,
+        tenant_id: str,
+        *,
+        touching_entity_ids: Sequence[str] | None = None,
+        source_entity_ids: Sequence[str] | None = None,
+        predicates: Sequence[str] | None = None,
+        predicate_or_semantic: str | None = None,
+    ) -> list[KGRelationEdge]:
+        """Active edges matching every given filter (None = no filter on that field)."""
+        return self._filter_active_edges(
+            await self.get_all_edges(tenant_id, active_only=True),
+            touching_entity_ids, source_entity_ids, predicates, predicate_or_semantic,
+        )
+
+    @staticmethod
+    def _filter_active_edges(
+        edges: Sequence[KGRelationEdge],
+        touching_entity_ids: Sequence[str] | None,
+        source_entity_ids: Sequence[str] | None,
+        predicates: Sequence[str] | None,
+        predicate_or_semantic: str | None,
+    ) -> list[KGRelationEdge]:
+        touch = set(touching_entity_ids) if touching_entity_ids is not None else None
+        src = set(source_entity_ids) if source_entity_ids is not None else None
+        preds = set(predicates) if predicates is not None else None
+        out: list[KGRelationEdge] = []
+        for e in edges:
+            if e.t_invalid != "ACTIVE":
+                continue
+            if touch is not None and e.source_entity_id not in touch and e.target_entity_id not in touch:
+                continue
+            if src is not None and e.source_entity_id not in src:
+                continue
+            if preds is not None and e.predicate not in preds:
+                continue
+            if predicate_or_semantic is not None and e.predicate != predicate_or_semantic and (
+                str(e.qualifiers.get("semantic_predicate") or "") != predicate_or_semantic
+            ):
+                continue
+            out.append(e)
+        return out
+
+    async def fetch_concept_usage_subgraph(
+        self,
+        tenant_id: str,
+        concept_kind: str,
+        concept_name: str,
+        synonyms: Sequence[str] = (),
+    ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
+        """
+        The part of the graph a blast-radius report reads, and nothing else: the concept's own
+        entities (or edges, for a relation), every active edge touching them, then one hop from
+        the DataTables found (columns, contracts, owner teams) and from those contracts (owners).
+        `compute_blast_radius_from_graph` gives the same report on this subgraph as on the full graph.
+        """
+        edges_by_id: dict[str, KGRelationEdge] = {}
+        seed_ids: set[str] = set()
+        if concept_kind.upper() == "CLASS":
+            names = sorted({concept_name.lower(), *(s.lower() for s in synonyms if s)})
+            seeds = await self.query_entities_by_class_or_name(tenant_id, concept_name, names)
+            seed_ids = set(seeds)
+            if seed_ids:
+                for e in await self.query_active_edges(tenant_id, touching_entity_ids=sorted(seed_ids)):
+                    edges_by_id[e.edge_id] = e
+        else:
+            for e in await self.query_active_edges(tenant_id, predicate_or_semantic=concept_name):
+                edges_by_id[e.edge_id] = e
+
+        def _endpoints() -> set[str]:
+            ids = set(seed_ids)
+            for e in edges_by_id.values():
+                ids.add(e.source_entity_id)
+                ids.add(e.target_entity_id)
+            return ids
+
+        entities = await self.get_entities_by_ids(tenant_id, sorted(_endpoints()))
+        table_ids = sorted(eid for eid, e in entities.items() if e.ontology_class == "DataTable")
+        if table_ids:
+            for e in await self.query_active_edges(
+                tenant_id, source_entity_ids=table_ids, predicates=self._TABLE_DEPENDENCY_PREDICATES
+            ):
+                edges_by_id[e.edge_id] = e
+            contract_ids = sorted(
+                {e.target_entity_id for e in edges_by_id.values()
+                 if e.source_entity_id in set(table_ids) and e.predicate in {"GOVERNED_BY_CONTRACT", "GOVERNED_BY"}}
+            )
+            if contract_ids:
+                for e in await self.query_active_edges(
+                    tenant_id, source_entity_ids=contract_ids, predicates=self._CONTRACT_OWNER_PREDICATES
+                ):
+                    edges_by_id[e.edge_id] = e
+        missing = sorted(_endpoints() - set(entities))
+        if missing:
+            entities.update(await self.get_entities_by_ids(tenant_id, missing))
+        return entities, list(edges_by_id.values())
+
     async def replace_chunk_clusters(
         self, tenant_id: str, kb_id: str, clusters: Sequence[Any]
     ) -> int:
@@ -865,6 +983,12 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             await session.run(
                 "CREATE INDEX kg_rel_edge_id_idx IF NOT EXISTS FOR ()-[r:KG_RELATION]-() ON (r.edge_id)"
             )
+            await session.run(
+                "CREATE INDEX entity_tenant_class_idx IF NOT EXISTS FOR (n:Entity) ON (n.tenant_id, n.ontology_class)"
+            )
+            await session.run(
+                "CREATE INDEX kg_rel_predicate_idx IF NOT EXISTS FOR ()-[r:KG_RELATION]-() ON (r.predicate)"
+            )
         except Exception:
             pass
         self._indexes_ready = True
@@ -1001,13 +1125,58 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         return superseded_closed
 
     async def get_all_entities(self, tenant_id: str) -> dict[str, KGEntityNode]:
+        return await self._fetch_entities(tenant_id, "", {})
+
+    async def query_entities_by_class_or_name(
+        self, tenant_id: str, ontology_class: str, names_lower: Sequence[str]
+    ) -> dict[str, KGEntityNode]:
+        return await self._fetch_entities(
+            tenant_id,
+            "WHERE n.ontology_class = $cls OR toLower(n.canonical_name) IN $names",
+            {"cls": ontology_class, "names": list(names_lower)},
+        )
+
+    async def query_active_edges(
+        self,
+        tenant_id: str,
+        *,
+        touching_entity_ids: Sequence[str] | None = None,
+        source_entity_ids: Sequence[str] | None = None,
+        predicates: Sequence[str] | None = None,
+        predicate_or_semantic: str | None = None,
+    ) -> list[KGRelationEdge]:
+        conds = ["rel.t_invalid = 'ACTIVE'"]
+        params: dict[str, Any] = {}
+        if touching_entity_ids is not None:
+            conds.append("(s.entity_id IN $touch OR t.entity_id IN $touch)")
+            params["touch"] = list(touching_entity_ids)
+        if source_entity_ids is not None:
+            conds.append("s.entity_id IN $src")
+            params["src"] = list(source_entity_ids)
+        if predicates is not None:
+            conds.append("rel.predicate IN $preds")
+            params["preds"] = list(predicates)
+        if predicate_or_semantic is not None:
+            # semantic_predicate qualifiers are only written on JOINS_WITH edges (schema inducer);
+            # CONTAINS is a pre-filter, the exact qualifier match runs in Python below.
+            conds.append("(rel.predicate = $pq OR (rel.predicate = 'JOINS_WITH' AND rel.qualifiers_json CONTAINS $pq))")
+            params["pq"] = predicate_or_semantic
+        edges = await self._fetch_edges(tenant_id, "WHERE " + " AND ".join(conds), params)
+        return self._filter_active_edges(
+            edges, touching_entity_ids, source_entity_ids, predicates, predicate_or_semantic
+        )
+
+    async def _fetch_entities(
+        self, tenant_id: str, where_clause: str, params: dict[str, Any]
+    ) -> dict[str, KGEntityNode]:
         from ..models import UpperOntologyCategory
 
         driver = self._get_driver()
         async with driver.session() as session:
             result = await session.run(
-                """
-                MATCH (n:Entity {tenant_id: $tenant_id})
+                f"""
+                MATCH (n:Entity {{tenant_id: $tenant_id}})
+                {where_clause}
                 RETURN n.entity_id AS entity_id,
                        n.tenant_id AS tenant_id,
                        n.canonical_name AS canonical_name,
@@ -1023,6 +1192,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
                 tenant_id=tenant_id,
+                **params,
             )
             rows = await result.data()
         out: dict[str, KGEntityNode] = {}
@@ -1045,8 +1215,13 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         return out
 
     async def get_all_edges(self, tenant_id: str, active_only: bool = True) -> list[KGRelationEdge]:
-        driver = self._get_driver()
         where_clause = "WHERE rel.t_invalid = 'ACTIVE'" if active_only else ""
+        return await self._fetch_edges(tenant_id, where_clause, {})
+
+    async def _fetch_edges(
+        self, tenant_id: str, where_clause: str, params: dict[str, Any]
+    ) -> list[KGRelationEdge]:
+        driver = self._get_driver()
         async with driver.session() as session:
             result = await session.run(
                 f"""
@@ -1068,6 +1243,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
                 """,
                 tenant_id=tenant_id,
+                **params,
             )
             rows = await result.data()
         out_edges: list[KGRelationEdge] = []
@@ -2199,11 +2375,54 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         return {}
 
     async def get_all_entities(self, tenant_id: str) -> dict[str, KGEntityNode]:
+        return await self._fetch_entities(tenant_id, "", {})
+
+    async def query_entities_by_class_or_name(
+        self, tenant_id: str, ontology_class: str, names_lower: Sequence[str]
+    ) -> dict[str, KGEntityNode]:
+        return await self._fetch_entities(
+            tenant_id,
+            "WHERE n.ontology_class = $cls OR toLower(n.canonical_name) IN $names",
+            {"cls": ontology_class, "names": list(names_lower)},
+        )
+
+    async def query_active_edges(
+        self,
+        tenant_id: str,
+        *,
+        touching_entity_ids: Sequence[str] | None = None,
+        source_entity_ids: Sequence[str] | None = None,
+        predicates: Sequence[str] | None = None,
+        predicate_or_semantic: str | None = None,
+    ) -> list[KGRelationEdge]:
+        conds = ["rel.t_invalid = 'ACTIVE'"]
+        params: dict[str, Any] = {}
+        if touching_entity_ids is not None:
+            conds.append("(s.entity_id IN $touch OR t.entity_id IN $touch)")
+            params["touch"] = list(touching_entity_ids)
+        if source_entity_ids is not None:
+            conds.append("s.entity_id IN $src")
+            params["src"] = list(source_entity_ids)
+        if predicates is not None:
+            conds.append("rel.predicate IN $preds")
+            params["preds"] = list(predicates)
+        if predicate_or_semantic is not None:
+            conds.append("(rel.predicate = $pq OR (rel.predicate = 'JOINS_WITH' AND rel.qualifiers_json CONTAINS $pq))")
+            params["pq"] = predicate_or_semantic
+        edges = await self._fetch_edges(tenant_id, "WHERE " + " AND ".join(conds), params)
+        return self._filter_active_edges(
+            edges, touching_entity_ids, source_entity_ids, predicates, predicate_or_semantic
+        )
+
+    async def _fetch_entities(
+        self, tenant_id: str, where_clause: str, params: dict[str, Any]
+    ) -> dict[str, KGEntityNode]:
         from ..models import UpperOntologyCategory
 
         rows = await self._run_neptune_cypher(
-            """
-            MATCH (n:Entity {tenant_id: $tenant_id})
+            f"""
+            MATCH (n:Entity {{tenant_id: $tenant_id}})
+            {where_clause}
             RETURN n.entity_id AS entity_id,
                    n.tenant_id AS tenant_id,
                    n.canonical_name AS canonical_name,
@@ -2218,7 +2437,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    coalesce(n.confidence, 0.9) AS confidence,
                    coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
             """,
-            {"tenant_id": tenant_id},
+            {"tenant_id": tenant_id, **params},
         )
         out: dict[str, KGEntityNode] = {}
         for r in rows:
@@ -2241,6 +2460,11 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
 
     async def get_all_edges(self, tenant_id: str, active_only: bool = True) -> list[KGRelationEdge]:
         where_clause = "WHERE rel.t_invalid = 'ACTIVE'" if active_only else ""
+        return await self._fetch_edges(tenant_id, where_clause, {})
+
+    async def _fetch_edges(
+        self, tenant_id: str, where_clause: str, params: dict[str, Any]
+    ) -> list[KGRelationEdge]:
         rows = await self._run_neptune_cypher(
             f"""
             MATCH (s:Entity {{tenant_id: $tenant_id}})-[rel:KG_RELATION]->(t:Entity {{tenant_id: $tenant_id}})
@@ -2260,7 +2484,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    rel.qualifiers_json AS qualifiers_json,
                    coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
             """,
-            {"tenant_id": tenant_id},
+            {"tenant_id": tenant_id, **params},
         )
         return [
             KGRelationEdge(

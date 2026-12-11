@@ -2415,8 +2415,7 @@ class EnterpriseKGOntologyService:
             update={"tenant_id": safe_tenant, "caller_acl_groups": safe_acls}
         )
         tbox = await self.load_or_get_tbox(safe_tenant)
-        entities = await self.graph_store.get_all_entities(safe_tenant)
-        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        entities, active_edges = await self._concept_usage(safe_tenant, tbox, request.concept_kind, request.concept_name)
         shown = compute_blast_radius_from_graph(
             request=scoped_req, tbox=tbox, entities=entities, active_edges=active_edges
         )
@@ -2436,16 +2435,27 @@ class EnterpriseKGOntologyService:
             "warning": f"'{shown.concept_name}' is used by assets outside your access; removing it needs a relink.",
         })
 
+    async def _concept_usage(
+        self, tenant_id: str, tbox: EnterpriseCompiledTBox, concept_kind: str, concept_name: str
+    ) -> tuple[dict[str, Any], list[Any]]:
+        """Only the entities and edges a blast-radius report for this concept reads (no full-graph load)."""
+        cls_def = tbox.classes.get(concept_name) if concept_kind.upper() == "CLASS" else None
+        return await self.graph_store.fetch_concept_usage_subgraph(
+            tenant_id, concept_kind, concept_name, list(cls_def.synonyms) if cls_def else []
+        )
+
     async def _in_use(self, tenant_id: str, concept_kind: str, concept_name: str) -> bool:
         """Unfiltered usage check for governance decisions (never returned to the caller)."""
+        tbox = await self.load_or_get_tbox(tenant_id)
+        entities, active_edges = await self._concept_usage(tenant_id, tbox, concept_kind, concept_name)
         report = compute_blast_radius_from_graph(
             request=OntologyBlastRadiusRequest(
                 tenant_id=tenant_id, concept_kind=concept_kind, concept_name=concept_name,
                 caller_acl_groups=None,
             ),
-            tbox=await self.load_or_get_tbox(tenant_id),
-            entities=await self.graph_store.get_all_entities(tenant_id),
-            active_edges=await self.graph_store.get_all_edges(tenant_id, active_only=True),
+            tbox=tbox,
+            entities=entities,
+            active_edges=active_edges,
         )
         return not report.safe_to_remove_without_relink
 
@@ -2739,12 +2749,11 @@ class EnterpriseKGOntologyService:
                     f"Relink target relation '{tgt_r}' for '{old_r}' must exist and not be DEPRECATED."
                 )
 
-        entities = await self.graph_store.get_all_entities(safe_tenant)
-        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
         blast_reports: list[dict[str, Any]] = []
 
         for dep_cls in diff.deprecated_classes:
             tgt = class_relinks.get(dep_cls)
+            entities, active_edges = await self._concept_usage(safe_tenant, base_tbox, "CLASS", dep_cls)
             br_req = OntologyBlastRadiusRequest(
                     tenant_id=safe_tenant,
                     concept_kind="CLASS",
@@ -2771,6 +2780,7 @@ class EnterpriseKGOntologyService:
 
         for dep_rel in diff.deprecated_relations:
             tgt_r = rel_relinks.get(dep_rel)
+            entities, active_edges = await self._concept_usage(safe_tenant, base_tbox, "RELATION", dep_rel)
             br_req = OntologyBlastRadiusRequest(
                     tenant_id=safe_tenant,
                     concept_kind="RELATION",

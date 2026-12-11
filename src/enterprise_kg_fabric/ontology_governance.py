@@ -1975,6 +1975,14 @@ def parse_osi_semantic_model(
     )
 
 
+def _clean_osi_summary(summary: str | None) -> str:
+    if not summary:
+        return ""
+    if " mentioned in KB " in summary:
+        return ""
+    return summary
+
+
 def export_osi_semantic_model_yaml(
     tenant_id: str,
     tbox: EnterpriseCompiledTBox,
@@ -2029,7 +2037,7 @@ def export_osi_semantic_model_yaml(
                     "name": col_short,
                     "data_type": str(edge.qualifiers.get("data_type", "STRING")),
                     "is_nullable": bool(edge.qualifiers.get("nullable", not is_pk)),
-                    "description": t_ent.summary or "",
+                    "description": _clean_osi_summary(t_ent.summary),
                 }
             )
         elif edge.predicate == "IMPLEMENTS_DOMAIN_CLASS" and s_ent.canonical_name in table_entities:
@@ -2044,7 +2052,7 @@ def export_osi_semantic_model_yaml(
                     "metric_id": f"met_{re.sub(r'[^a-z0-9_]+', '_', m_name.lower())}",
                     "display_name": m_name,
                     "synonyms": list(t_ent.aliases),
-                    "description": t_ent.summary or f"Metric measured on {s_ent.canonical_name}",
+                    "description": _clean_osi_summary(t_ent.summary) or f"Metric measured on {s_ent.canonical_name}",
                     "sql_expr": str(edge.qualifiers.get("sql_expr") or edge.qualifiers.get("measure_column") or ""),
                     "source_assets": [],
                     "required_filters": [],
@@ -2076,7 +2084,7 @@ def export_osi_semantic_model_yaml(
             "asset_fqn": fqn,
             "provider_id": str(t_ent.properties.get("platform") or "warehouse"),
             "tier": "GOLD",
-            "description": t_ent.summary or "",
+            "description": _clean_osi_summary(t_ent.summary),
             "primary_keys": sorted(pks_by_table.get(fqn, [])),
             "mandatory_filters": [],
             "columns": sorted(cols_by_table.get(fqn, []), key=lambda c: c["name"]),
@@ -2085,11 +2093,22 @@ def export_osi_semantic_model_yaml(
     ]
 
     meta_classes = CORE_META_CLASSES
+    hidden_table_fqns = {
+        ent.canonical_name
+        for ent in entities.values()
+        if ent.ontology_class == "DataTable"
+        and ent.canonical_name not in table_entities
+    }
     terms_out: list[dict[str, Any]] = []
     for cname, cdef in sorted(tbox.classes.items()):
         if cname in meta_classes or cdef.status == OntologyStatus.DEPRECATED:
             continue
         mapped = sorted(set(class_to_tables.get(cname, [])))
+        desc = cdef.description
+        for h_fqn in hidden_table_fqns:
+            if h_fqn in desc:
+                replacement = f"`{mapped[0]}`" if mapped else "restricted dataset"
+                desc = desc.replace(f"`{h_fqn}`", replacement).replace(h_fqn, replacement.strip("`"))
         # When caller_acl_groups is restricted and a class was exclusively backed by tables
         # in the graph, only expose `mapped_assets` visible to the caller.
         terms_out.append(
@@ -2098,7 +2117,7 @@ def export_osi_semantic_model_yaml(
                 "name": cname,
                 "upper_category": cdef.upper_category.value,
                 "synonyms": list(cdef.synonyms),
-                "description": cdef.description,
+                "description": desc,
                 "mapped_assets": mapped,
                 "mapped_columns": list(cdef.required_properties),
                 "cert_status": "CERTIFIED" if cdef.status == OntologyStatus.APPROVED else "CANDIDATE",
