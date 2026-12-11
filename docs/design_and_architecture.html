@@ -244,7 +244,7 @@
                 <span class="stage-num">4</span>
                 <div>
                   <div class="stage-title">Dual Storage Kernel (PostgreSQL 16 <code>pgvector</code> + Neo4j 5 / Neptune)</div>
-                  <div class="stage-sub">7 <code>NOBYPASSRLS</code> Tables · Composite Entity PK · Partial Unique Job Lease · Bolt / SigV4</div>
+                  <div class="stage-sub">9 <code>NOBYPASSRLS</code> Tables · Composite Entity PK · Partial Unique Job Lease · Bolt / SigV4</div>
                 </div>
               </div>
               <span class="badge sec">Kernel RLS</span>
@@ -547,14 +547,14 @@
         code: "# Env-selectable batched real embeddings in production:\nKG_FABRIC_EMBEDDING_PROVIDER=sentence_transformers  # hash | gemini | openai | bedrock | sentence_transformers"
       },
       {
-        title: "Stage 6 — Co-Hosted FastAPI REST, 17-Tool MCP, Quality Scorecard & Console",
-        modules: "api.py · mcp_server.py · quality_auditor.py · eval_harness.py · cli.py",
+        title: "Stage 6 — Co-Hosted FastAPI REST, 27-Tool MCP, OKF/ODCS/OSI & Console",
+        modules: "api.py · mcp_server.py · ontology_governance.py · okf_bundles.py · quality_auditor.py · cli.py",
         bullets: [
           "<strong>One Process or Embedded SDK</strong>: Installable via <code>pip install -e .</code> (<code>kg-fabric serve</code> / <code>kg-fabric mcp</code>) or self-hosted via Docker Compose &amp; Amazon EKS manifests.",
           "<strong>4-Dimension KG Quality Auditor (0–100 Grade)</strong>: Evaluates TBox SHACL &amp; utilization (25 pts), extraction provenance &amp; faithfulness (25 pts), entity resolution duplicate/sibling health (20 pts), and topology modularity &amp; cross-KB bridge coverage (30 pts).",
           "<strong>Interactive Governance Console (<code>GET /ui</code>)</strong>: Inspect health, quality scorecards, tenant-scoped telemetry, jobs, DLQ, audit logs, and execute per-concept Approve / Reject / Merge actions."
         ],
-        code: "kg-fabric serve --host 127.0.0.1 --port 8080\nkg-fabric mcp --transport stdio   # 25 MCP tools (proposal merge is admin-gated)"
+        code: "kg-fabric serve --host 127.0.0.1 --port 8080\nkg-fabric mcp --transport stdio   # 27 MCP tools (proposals, blast radius, ODCS/OSI & OKF bundles)"
       }
     ];
 

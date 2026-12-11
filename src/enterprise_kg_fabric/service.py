@@ -78,6 +78,16 @@ from .ontology_governance import (
     rebase_proposal_onto_live,
     snapshot_base_tbox,
 )
+from .okf_bundles import (
+    OKFBundleExportResponse,
+    OKFBundleIngestionReport,
+    OKFBundleIngestionRequest,
+    compile_okf_bundle,
+    export_okf_bundle_files,
+    list_builtin_okf_bundles,
+    load_okf_bundle_files,
+    pack_okf_bundle_zip_bytes,
+)
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .entity_resolution import CrossKBEntityResolver
 from .eval_harness import GraphRAGEvaluationHarness
@@ -3112,6 +3122,181 @@ class EnterpriseKGOntologyService:
             active_edges=active_edges,
             caller_acl_groups=safe_acls,
         )
+
+    @staticmethod
+    def list_builtin_okf_bundles() -> list[dict[str, Any]]:
+        return list_builtin_okf_bundles()
+
+    async def ingest_okf_bundle(
+        self, request: OKFBundleIngestionRequest
+    ) -> OKFBundleIngestionReport:
+        """
+        Ingests an Open Knowledge Format (OKF v0.2 / v0.3) Markdown bundle (`files`, `zip_base64`,
+        or `builtin_bundle`). Stages domain classes, predicates, and entity documents on an
+        `OntologyProposalRecord` branch by default (`stage_as_proposal=True`); writing straight
+        into the live TBox (`stage_as_proposal=False`) requires both `admin` and `writer`.
+        """
+        safe_tenant, _ = self._enforce_service_principal(
+            request.tenant_id, required_role="writer" if request.stage_as_proposal else "admin"
+        )
+        p_cur = get_current_principal()
+        actor = p_cur.subject if p_cur is not None else "local_writer"
+
+        files = load_okf_bundle_files(request)
+        base_tbox = await self.load_or_get_tbox(safe_tenant)
+        draft_tbox, docs, stats = compile_okf_bundle(
+            files=files,
+            base_tbox=base_tbox,
+            tenant_id=safe_tenant,
+            kb_id=request.kb_id,
+            bundle_id_override=request.bundle_id,
+            default_acl_groups=request.default_acl_groups,
+            quarantine_unverified_generated=request.quarantine_unverified_generated,
+        )
+
+        if request.stage_as_proposal:
+            prop_title = (
+                request.proposal_title.strip()
+                or f"OKF Bundle Proposal: {stats['bundle_title']} ({stats['bundle_id']})"
+            )
+            proposal = OntologyProposalRecord(
+                tenant_id=safe_tenant,
+                title=prop_title,
+                description=(
+                    f"Staged from OKF v{stats['okf_version']} bundle '{stats['bundle_id']}' "
+                    f"({stats['concept_files_parsed']} concepts, {stats['relationships_resolved']} relationships)."
+                ),
+                source="okf_bundle",
+                status=OntologyProposalStatus.OPEN,
+                base_tbox_version=base_tbox.version,
+                base_tbox=snapshot_base_tbox(base_tbox),
+                draft_tbox=draft_tbox,
+                staged_documents=docs,
+                acl_groups=list(request.default_acl_groups or ["public"]),
+                created_by=actor,
+            )
+            await self.vector_store.save_ontology_proposal(proposal)
+            return OKFBundleIngestionReport(
+                tenant_id=safe_tenant,
+                kb_id=request.kb_id,
+                bundle_id=stats["bundle_id"],
+                bundle_title=stats["bundle_title"],
+                okf_version=stats["okf_version"],
+                staged_as_proposal=True,
+                proposal_id=proposal.proposal_id,
+                concept_files_parsed=stats["concept_files_parsed"],
+                ignored_non_okf_files=stats["ignored_non_okf_files"],
+                log_entries_parsed=stats["log_entries_parsed"],
+                domain_classes_induced=stats["domain_classes_induced"],
+                domain_relations_induced=stats["domain_relations_induced"],
+                entities_staged=stats["entities_staged"],
+                relationships_resolved=stats["relationships_resolved"],
+                cross_plane_resource_bridges=stats["cross_plane_resource_bridges"],
+                unresolved_links=stats["unresolved_links"],
+                documents_ingested=0,
+                chunks_created=0,
+            )
+
+        if docs:
+            self._principal_enforcer.require_role(p_cur, "writer")
+
+        parts = draft_tbox.version.split(".")
+        if len(parts) == 3 and parts[1].isdigit():
+            draft_tbox.version = f"{parts[0]}.{int(parts[1]) + 1}.0"
+        for cname in sorted(set(draft_tbox.classes) - set(base_tbox.classes)):
+            draft_tbox.audit_trail.append(
+                OntologyAuditEntry(
+                    entry_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    tenant_id=safe_tenant,
+                    action="SEED",
+                    concept_kind="CLASS",
+                    concept_name=cname,
+                    actor=actor,
+                    reason=f"OKF bundle {stats['bundle_id']}",
+                    tbox_version=draft_tbox.version,
+                )
+            )
+        for rname in sorted(set(draft_tbox.relations) - set(base_tbox.relations)):
+            draft_tbox.audit_trail.append(
+                OntologyAuditEntry(
+                    entry_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    tenant_id=safe_tenant,
+                    action="SEED",
+                    concept_kind="RELATION",
+                    concept_name=rname,
+                    actor=actor,
+                    reason=f"OKF bundle {stats['bundle_id']}",
+                    tbox_version=draft_tbox.version,
+                )
+            )
+        self._tboxes[safe_tenant] = draft_tbox
+        await self.vector_store.save_tbox(draft_tbox)
+        await self.graph_store.persist_ontology_tbox(draft_tbox)
+
+        created_chunks = await self.ingest_raw_documents(docs) if docs else []
+        if request.auto_build_graph and created_chunks:
+            await self.build_or_update_knowledge_graph(tenant_id=safe_tenant, incremental=True)
+
+        return OKFBundleIngestionReport(
+            tenant_id=safe_tenant,
+            kb_id=request.kb_id,
+            bundle_id=stats["bundle_id"],
+            bundle_title=stats["bundle_title"],
+            okf_version=stats["okf_version"],
+            staged_as_proposal=False,
+            proposal_id=None,
+            concept_files_parsed=stats["concept_files_parsed"],
+            ignored_non_okf_files=stats["ignored_non_okf_files"],
+            log_entries_parsed=stats["log_entries_parsed"],
+            domain_classes_induced=stats["domain_classes_induced"],
+            domain_relations_induced=stats["domain_relations_induced"],
+            entities_staged=stats["entities_staged"],
+            relationships_resolved=stats["relationships_resolved"],
+            cross_plane_resource_bridges=stats["cross_plane_resource_bridges"],
+            unresolved_links=stats["unresolved_links"],
+            documents_ingested=len(docs),
+            chunks_created=len(created_chunks),
+        )
+
+    async def export_ontology_okf_bundle(
+        self,
+        tenant_id: str = "enterprise_default",
+        caller_acl_groups: list[str] | None = None,
+    ) -> OKFBundleExportResponse:
+        """
+        Exports the tenant's ABAC-visible ontology, entities, active edges, and governance log
+        as an Open Knowledge Format (OKF v0.2) Markdown bundle (`index.md`, `log.md`, `concepts/...`).
+        """
+        safe_tenant, safe_acls = self._enforce_service_principal(
+            tenant_id, caller_acl_groups, required_role="reader"
+        )
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        entities = await self.graph_store.get_all_entities(safe_tenant)
+        active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        files = export_okf_bundle_files(
+            tenant_id=safe_tenant,
+            tbox=tbox,
+            entities=entities,
+            active_edges=active_edges,
+            caller_acl_groups=safe_acls,
+        )
+        return OKFBundleExportResponse(
+            okf_version="0.2",
+            tenant_id=safe_tenant,
+            tbox_version=tbox.version,
+            file_count=len(files),
+            files=files,
+        )
+
+    async def export_ontology_okf_zip(
+        self,
+        tenant_id: str = "enterprise_default",
+        caller_acl_groups: list[str] | None = None,
+    ) -> bytes:
+        bundle = await self.export_ontology_okf_bundle(
+            tenant_id=tenant_id, caller_acl_groups=caller_acl_groups
+        )
+        return pack_okf_bundle_zip_bytes(bundle.files)
 
     async def query_graph_rag(self, request: GraphRAGQueryRequest) -> GraphRAGQueryResponse:
         with _otel_span("kg_fabric.query_graph_rag"):

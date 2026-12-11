@@ -1816,9 +1816,9 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
         assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
         assert "aurora-secret-merger" not in str(ent_detail)
 
-        # 6. stdio FastMCP server 22-tool parity with HTTP KGFabricMcpServer
+        # 6. stdio FastMCP server 27-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 25
+        assert len(http_tool_names) == 27
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
@@ -2484,7 +2484,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 25
+        assert len(tools) == 27
         await svc.close()
 
     asyncio.run(_run())
@@ -5105,4 +5105,304 @@ async def test_blast_radius_targeted_subgraph_matches_full_graph_report() -> Non
             if kind == "CLASS" and name in {"Customer", "Order"}:
                 assert len(sub_e) < len(full_e), f"{name}: subgraph is the whole graph"
     assert checked > 30
+    await svc.close()
+
+
+async def test_okf_bundles_ingest_proposals_trust_signals_zip_security_and_roundtrip() -> None:
+    """
+    End-to-end & adversarial verification of Open Knowledge Format (OKF v0.2/v0.3) bundles:
+      1. Built-in starter domain packs (`payments_sre`, `healthcare_clinical`, `financial_risk`),
+         staged as proposals, merged into live TBox + KG, and linked via cross-plane `resource:` bridges.
+      2. OKF v0.2 conformance: non-OKF Markdown (`README.md`) ignored, `index.md` / `log.md` reserved,
+         prose relative links resolved by section heading, fenced code-block links ignored, broken
+         cross-links tolerated in `unresolved_links`, and unverified `generated:` quarantined.
+      3. Zip-slip (`..`), symlink entries, YAML `*alias` bombs, core meta-class redefinition,
+         per-file ACL widening, and non-admin `stage_as_proposal=False` all rejected.
+      4. ABAC-filtered `/v1/ontology/export.okf.json` & `/v1/ontology/export.okf.zip` zero-leakage
+         and `.zip` round-trip re-import into a fresh tenant via REST & MCP.
+    """
+    import base64
+    import io
+    import time as _time
+    import zipfile
+
+    import httpx
+
+    from enterprise_kg_fabric import (
+        AuthConfig,
+        AuthMode,
+        DataContractIngestionRequest,
+        EnterpriseKGOntologyService,
+        KGFabricMcpServer,
+        MergeOntologyProposalRequest,
+        OntologyStatus,
+        create_hs256_jwt,
+        create_kg_fabric_app,
+    )
+
+    secret = "k" * 40
+    exp = int(_time.time()) + 3600
+    svc = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    mcp = KGFabricMcpServer(svc)
+    app = create_kg_fabric_app(
+        service=svc,
+        auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=secret),
+    )
+
+    pub_reader = create_hs256_jwt(
+        {"sub": "pub_r", "tenant_id": "t_okf", "roles": ["reader"], "acl_groups": ["public"], "exp": exp},
+        secret,
+    )
+    fin_reader = create_hs256_jwt(
+        {"sub": "fin_r", "tenant_id": "t_okf", "roles": ["reader"], "acl_groups": ["public", "finance"], "exp": exp},
+        secret,
+    )
+    writer_jwt = create_hs256_jwt(
+        {"sub": "w1", "tenant_id": "t_okf", "roles": ["writer"], "acl_groups": ["public", "finance"], "exp": exp},
+        secret,
+    )
+    admin_jwt = create_hs256_jwt(
+        {"sub": "a1", "tenant_id": "t_okf", "roles": ["admin", "writer", "reader"], "acl_groups": ["public", "finance"], "exp": exp},
+        secret,
+    )
+    dest_admin_jwt = create_hs256_jwt(
+        {"sub": "a2", "tenant_id": "t_okf_roundtrip", "roles": ["admin", "writer", "reader"], "acl_groups": ["public"], "exp": exp},
+        secret,
+    )
+
+    # Seed physical sales.gold.orders (`public`) and treasury.gold.orders (`finance`) tables first
+    for kb, acl, cat in (("kb_fin", ["finance"], "treasury"), ("kb_pub", ["public"], "sales")):
+        await svc.ingest_data_contract(
+            DataContractIngestionRequest(
+                tenant_id="t_okf",
+                kb_id=kb,
+                stage_as_proposal=False,
+                default_acl_groups=acl,
+                payload={
+                    "dataContractSpecification": "1.1.0",
+                    "id": f"dc_{cat}",
+                    "info": {"title": cat, "version": "1.0.0", "owner": f"{cat}-team"},
+                    "models": {
+                        "orders": {
+                            "physicalName": f"{cat}.gold.orders",
+                            "fields": {"order_id": {"type": "VARCHAR", "primaryKey": True}},
+                        }
+                    },
+                },
+            )
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Built-in starter bundles listed via REST and MCP
+        r_builtin = await client.get(
+            "/v1/okf/builtin",
+            headers={"Authorization": f"Bearer {pub_reader}"},
+        )
+        assert r_builtin.status_code == 200
+        b_ids = {b["bundle_id"] for b in r_builtin.json()["bundles"]}
+        assert {"payments_sre", "healthcare_clinical", "financial_risk"} <= b_ids
+        mcp_builtins = await mcp.call_tool("export_okf_bundle", {"list_builtin_only": True})
+        assert len(mcp_builtins["builtin_bundles"]) >= 3
+
+        # Writer cannot bypass proposal staging (`stage_as_proposal=False` requires admin)
+        r_forbid = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={"tenant_id": "t_okf", "builtin_bundle": "payments_sre", "stage_as_proposal": False},
+        )
+        assert r_forbid.status_code == 403
+
+        # Writer stages `payments_sre` starter OKF bundle as a proposal; live TBox stays untouched
+        r_stage = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={"tenant_id": "t_okf", "kb_id": "kb_okf_pay", "builtin_bundle": "payments_sre"},
+        )
+        assert r_stage.status_code == 200, r_stage.text
+        st_rep = r_stage.json()
+        assert st_rep["staged_as_proposal"] is True
+        assert st_rep["concept_files_parsed"] == 3
+        assert st_rep["log_entries_parsed"] == 1
+        assert st_rep["cross_plane_resource_bridges"] == 1
+        assert "PaymentService" not in (await svc.load_or_get_tbox("t_okf")).classes
+
+        await svc.merge_ontology_proposal(
+            st_rep["proposal_id"], MergeOntologyProposalRequest(tenant_id="t_okf")
+        )
+        tbox_live = await svc.load_or_get_tbox("t_okf")
+        assert "PaymentService" in tbox_live.classes
+        assert tbox_live.resolve_class("PaymentWorkload") == "PaymentService"
+        assert "SETTLES_INTO" in tbox_live.relations
+        assert "DESCRIBES_ASSET" in tbox_live.relations
+
+        # 2. Custom OKF v0.2 bundle testing conformance: README.md ignored, fenced-code links ignored,
+        #    broken link tolerated, heading-scoped link (`# Dependencies`), unverified `generated:` quarantined,
+        #    and per-file ACL narrowing (`finance` subset of `['public', 'finance']`).
+        custom_bundle = {
+            "index.md": '---\nokf_version: "0.2"\nid: okf_custom\ntitle: Custom Bundle\n---\n# Index\n',
+            "log.md": "# Log\n\n## 2026-12-10\n- Added custom concepts.\n",
+            "README.md": "# Developer Readme\nNo YAML frontmatter here — OKF parsers must ignore this file.\n",
+            "agents/auto-draft-bot.md": (
+                "---\n"
+                "type: DraftBot\n"
+                "title: auto-draft-bot\n"
+                "description: Machine-generated bot without verification.\n"
+                "generated:\n"
+                "  by: nightly-crawler\n"
+                "---\n"
+                "# auto-draft-bot\n\n"
+                "```markdown\n"
+                "Code example [do-not-follow](../nonexistent/code-link.md)\n"
+                "```\n\n"
+                "## Dependencies\n\n"
+                "Calls [vault-treasury-gw](../gateways/vault-treasury-gw.md) and [missing](../missing/ghost.md).\n"
+            ),
+            "gateways/vault-treasury-gw.md": (
+                "---\n"
+                "type: TreasuryGateway\n"
+                "title: vault-treasury-gw\n"
+                "description: Confidential treasury settlement gateway.\n"
+                "acl_groups: [finance]\n"
+                "verified:\n"
+                "  by: secops\n"
+                "resource: postgres://treasury.gold.orders\n"
+                "---\n"
+                "# vault-treasury-gw\n"
+            ),
+        }
+        r_cust = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {admin_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "kb_id": "kb_okf_cust",
+                "files": custom_bundle,
+                "stage_as_proposal": False,
+                "default_acl_groups": ["public", "finance"],
+            },
+        )
+        assert r_cust.status_code == 200, r_cust.text
+        c_rep = r_cust.json()
+        assert c_rep["ignored_non_okf_files"] == 1
+        assert c_rep["concept_files_parsed"] == 2
+        # Only `../missing/ghost.md` is unresolved; the fenced code-block link was ignored!
+        assert c_rep["unresolved_links"] == ["agents/auto-draft-bot.md -> ../missing/ghost.md"]
+        tbox_after = await svc.load_or_get_tbox("t_okf")
+        assert tbox_after.classes["DraftBot"].status == OntologyStatus.QUARANTINED_CANDIDATE
+        assert tbox_after.classes["TreasuryGateway"].status == OntologyStatus.APPROVED
+
+        # 3. Security hardening checks: zip-slip, symlink zip, YAML alias bomb, core meta-class, ACL widening
+        evil_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(evil_zip_buf, "w") as zf:
+            zf.writestr("../../etc/passwd.md", "---\ntype: Secret\n---\nhack")
+        r_zip_slip = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "zip_base64": base64.b64encode(evil_zip_buf.getvalue()).decode("ascii"),
+            },
+        )
+        assert r_zip_slip.status_code == 400 and "traversal" in r_zip_slip.text.lower()
+
+        sym_buf = io.BytesIO()
+        with zipfile.ZipFile(sym_buf, "w") as zf:
+            zi = zipfile.ZipInfo("concepts/link.md")
+            zi.external_attr = (0o120777 << 16)
+            zf.writestr(zi, "/etc/shadow")
+        r_sym = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "zip_base64": base64.b64encode(sym_buf.getvalue()).decode("ascii"),
+            },
+        )
+        assert r_sym.status_code == 400 and "symbolic link" in r_sym.text.lower()
+
+        r_alias = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "files": {"a.md": "---\ntype: &a Foo\ntitle: *a\n---\nbody"},
+            },
+        )
+        assert r_alias.status_code == 400 and "alias" in r_alias.text.lower()
+
+        r_core = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "files": {"index.md": "---\ntypes:\n  DataTable:\n    description: hijack\n---\n"},
+            },
+        )
+        assert r_core.status_code == 400 and "core catalog class" in r_core.text.lower()
+
+        r_widen = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {writer_jwt}"},
+            json={
+                "tenant_id": "t_okf",
+                "default_acl_groups": ["finance"],
+                "files": {"s.md": "---\ntype: Svc\nacl_groups: [public]\n---\nbody"},
+            },
+        )
+        assert r_widen.status_code == 400 and "share no group" in r_widen.text.lower()
+
+        # 4. ABAC-filtered OKF JSON + ZIP export & `.zip` round-trip re-import
+        r_exp_pub = await client.get(
+            "/v1/ontology/export.okf.json?tenant_id=t_okf",
+            headers={"Authorization": f"Bearer {pub_reader}"},
+        )
+        assert r_exp_pub.status_code == 200
+        pub_bundle = r_exp_pub.json()
+        assert "index.md" in pub_bundle["files"] and "log.md" in pub_bundle["files"]
+        joined_pub_text = "\n".join(pub_bundle["files"].values())
+        assert "payment-router-01" in joined_pub_text
+        assert "vault-treasury-gw" not in joined_pub_text
+        assert "treasury.gold.orders" not in joined_pub_text
+
+        r_exp_fin = await client.get(
+            "/v1/ontology/export.okf.json?tenant_id=t_okf",
+            headers={"Authorization": f"Bearer {fin_reader}"},
+        )
+        assert r_exp_fin.status_code == 200
+        joined_fin_text = "\n".join(r_exp_fin.json()["files"].values())
+        assert "vault-treasury-gw" in joined_fin_text
+        assert "treasury.gold.orders" in joined_fin_text
+
+        r_zip = await client.get(
+            "/v1/ontology/export.okf.zip?tenant_id=t_okf",
+            headers={"Authorization": f"Bearer {pub_reader}"},
+        )
+        assert r_zip.status_code == 200
+        assert r_zip.headers["content-type"] == "application/zip"
+
+        # Round-trip re-ingest the exported `.zip` archive into a clean tenant `t_okf_roundtrip`
+        r_rt = await client.post(
+            "/v1/okf/ingest",
+            headers={"Authorization": f"Bearer {dest_admin_jwt}"},
+            json={
+                "tenant_id": "t_okf_roundtrip",
+                "kb_id": "kb_okf_rt",
+                "zip_base64": base64.b64encode(r_zip.content).decode("ascii"),
+                "stage_as_proposal": False,
+            },
+        )
+        assert r_rt.status_code == 200, r_rt.text
+        rt_rep = r_rt.json()
+        assert rt_rep["concept_files_parsed"] >= 3
+        assert rt_rep["relationships_resolved"] >= 2
+        rt_tbox = await svc.load_or_get_tbox("t_okf_roundtrip")
+        assert "PaymentService" in rt_tbox.classes
+        assert "SETTLES_INTO" in rt_tbox.relations
+        rt_ents = await svc.graph_store.get_all_entities("t_okf_roundtrip")
+        rt_names = {e.canonical_name for e in rt_ents.values()}
+        assert "payment-router-01" in rt_names
+        assert "aurora-ledger-primary" in rt_names
+        assert "vault-treasury-gw" not in rt_names
+
     await svc.close()
