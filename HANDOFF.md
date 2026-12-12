@@ -1,6 +1,6 @@
 # Session Handoff — `enterprise-kg-ontology-fabric`
 
-1. **Last Updated**: 2026-12-11 17:30 EST (`Windows`)
+1. **Last Updated**: 2026-12-12 10:57 EST (`Windows`)
 2. **Current Goal & Status**:
    - **Merged PRs #20–#21 on `main` — Hierarchical `Domain -> Subdomain` OKF Bundles, Cross-Tenant Shared Reference KBs (`__shared__`), Native Ollama (`qwen3:8b` + `nomic-embed-text`), and `2,986`-Chunk / `54`-Wikipedia-Article / `18`-Subdomain Large-Corpus Live Usability & Paired Retrieval Verification** (unreleased `0.3.0` — **no PyPI tag pushed**):
      - **`54 / 54` offline `pytest` tests passing**, **`ruff check` 0 errors**, **`18 / 18` functional E2E Ollama checks passing** (`examples/live_docker_ollama_qwen_full_usability_e2e.py`), **full 288-sentence public `DFKI-SLT/conll04` evaluation scored** (`examples/score_llm_extraction_on_labelled_data.py`), and **`2,986`-chunk / `24`-KB / `6`-domain / `18`-subdomain large-corpus live benchmark verified** (`examples/live_docker_ollama_large_corpus_usability.py`, frozen SHA-256 `f64920fcb8b173250f3dea69134bf1807e67d4bb34506d8987bf54dd815f3a52`).
@@ -15,7 +15,7 @@
    - `enterprise-kg-ontology-fabric/src/enterprise_kg_fabric/service.py` & `api.py`: Added `kb_ids` and `max_chunks_per_kb` to `build_or_update_knowledge_graph` (`POST /v1/graph/build`), scoped all 7 `auto_build_graph` ingestion paths to their newly written `kb_ids`, and fixed `llm_summary_calls` accounting.
    - `enterprise-kg-ontology-fabric/src/enterprise_kg_fabric/llm_extractor.py`, `llama_index_bridge.py`, `vector_clustering.py`, `ontology_inducer.py`: Upgraded `_call_ollama_structured` (`0.229 -> 0.431` CoNLL04 F1), added `repeat_penalty=1.05`, MediaWiki/oversized-paragraph chunk splitting, `/api/embed` `truncate: True`, and bounded induction JSON schema.
    - `enterprise-kg-ontology-fabric/examples/live_docker_ollama_large_corpus_usability.py`: Added 54-article, 6-domain, 18-subdomain (`2,986`-chunk, `24`-KB) live Docker + Ollama usability & 36-query paired retrieval benchmark.
-   - `enterprise-kg-ontology-fabric/docs/ollama_large_corpus_test_setup_and_results.md`, `README.md` & `CHANGELOG.md`: Added comprehensive test setup, topology, and empirical benchmark report (CoNLL04 + 2,986-chunk multi-domain results, CIs, McNemar $p$-value, wins/losses, scorecard findings, and sizing recommendations).
+   - `enterprise-kg-ontology-fabric/docs/how_the_app_works.md`, `docs/architecture_and_explainer_guide.md`, `docs/ollama_large_corpus_test_setup_and_results.md`, `README.md` & `CHANGELOG.md`: Added plain-spoken end-to-end explainer (`docs/how_the_app_works.md`), synced `architecture_and_explainer_guide.md` (`9` RLS tables, `27` MCP tools, `okf_bundles.py`, `ontology_governance.py`, `chunk_clusters.py`, calibrated RRF), and published the detailed Ollama large-corpus test setup & empirical benchmark report.
 4. **Next Steps / Blockers**:
    - Known limits: local 8B open-domain extraction runs at `~0.30–0.68 chunks/s` with `~0.43` CoNLL04 relaxed F1 (`66.7%` LLM-judge faithfulness on dense Wikipedia prose), so large corpora should use `rebuild_chunk_clusters` for fast corpus-wide sensemaking + selective `max_chunks_per_kb` / quarantined TBox review (or stronger hosted/vLLM models) for high-precision ABox facts.
    - Do **not** tag or publish `v0.3.0` to PyPI until explicitly requested.

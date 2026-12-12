@@ -1,0 +1,197 @@
+# How `enterprise-kg-ontology-fabric` Works — Plain-Spoken End-to-End Explainer
+
+This guide explains what `enterprise-kg-ontology-fabric` does, how every piece fits together, and what happens under the hood from the moment you connect a data source to the moment an AI agent or analyst asks a multi-hop question.
+
+---
+
+## 1. What Problem Does This App Solve?
+
+In most companies, knowledge is split across disconnected systems that do not speak a common language:
+1. **Dozens or hundreds of existing `pgvector` RAG tables** built by different teams using different embedding models (`384d` MiniLM/BGE, `768d` Nomic/Gemini, `1024d` Cohere/BGE-Large, `1536d` OpenAI).
+2. **Raw documents and runbooks** (Markdown, PDFs, DOCX, CSVs, incident postmortems, regulatory bulletins).
+3. **Structured data warehouses** (Databricks Unity Catalog, Snowflake, PostgreSQL, SQLite, `dbt` manifests, and SQL query logs).
+4. **Curated domain definitions and data contracts** (Git-native **Open Knowledge Format / OKF** Markdown bundles, **ODCS v3** data contracts, and **OSI v1.0** semantic models).
+
+Standard vector search retrieves single passages that match a query's wording, which breaks whenever an answer spans multiple systems—for example:
+> *"Which commercial invoices for `acme-emea-corp` settle through `euroclear-main-account`, what physical warehouse table stores them, and what `PCI-DSS-4.0` rotation rule applies?"*
+
+`enterprise-kg-ontology-fabric` sits **on top of** those sources (without forcing teams to re-embed or copy their existing vector tables) and maintains two tightly linked layers:
+- **An Ontology (TBox — the schema of concepts & relationships)**: Formal classes (`Customer`, `SovereignCounterparty` `SUBCLASS_OF` `Customer`, `CommercialInvoice`, `SettlementAccount`, `DataTable`), relationship types (`BILLED_TO_CUSTOMER`, `SETTLES_TO_ACCOUNT`, `DESCRIBES_ASSET`, `GOVERNED_BY`), synonyms, and validation rules (W3C OWL 2 / SHACL).
+- **A Bi-Temporal, Security-Trimmed Knowledge Graph + Vector Index (ABox — the actual entities, facts, topics & passages)**: Deduplicated entities, time-stamped facts (`t_valid` / `t_invalid`), spherical k-means topic clusters, and vector/BM25 chunk pointers enforced by PostgreSQL Row-Level Security (`NOBYPASSRLS`) and Attribute-Based Access Control (`acl_groups`).
+
+---
+
+## 2. How Isolation & Organization Work: `tenant_id` vs. `__shared__` vs. `Domain / Subdomain` vs. `acl_groups`
+
+Before ingesting data, it helps to distinguish the four boundaries the app enforces:
+
+```text
+Database Cluster (PostgreSQL 16 NOBYPASSRLS + Neo4j 5 / Neptune)
+│
+├── 1. tenant_id  --> Hard DB isolation wall (e.g., separate SaaS customers or dev vs prod).
+│      One company normally uses ONE tenant_id ("enterprise_default").
+│
+├── 2. SHARED_TENANT_ID ("__shared__")  --> Cross-tenant reference KBs (shared_across_tenants=True).
+│      Published only by platform_admin. Readable by all tenants (Postgres FOR SELECT RLS),
+│      write-blocked against tenant INSERT/UPDATE/DELETE at the Postgres kernel.
+│
+└── Inside a Tenant (or __shared__):
+    ├── 3. domain_path / domain_tag  --> Business Domain & Subdomain hierarchy:
+    │      "finance" -> "finance/billing"
+    │                -> "finance/treasury" -> "finance/treasury/derivatives"
+    │      Supports prefix filtering: domain_filter=["finance"] searches all of Finance;
+    │      domain_filter=["finance/treasury"] searches only Treasury and its child subdomains.
+    │
+    └── 4. acl_groups  --> Fine-grained ABAC visibility on every chunk, cluster, entity & edge:
+           e.g. ["public"], ["treasury"], ["secops"], ["clinical"].
+           A caller only ever sees facts, passages, clusters, and exports permitted by their groups.
+```
+
+---
+
+## 3. End-to-End Lifecycle Across the Five Planes
+
+```mermaid
+flowchart LR
+    subgraph P1["1. Connect & Ingest"]
+        LEG["Existing pgvector KBs\n(Reference-only pointers)"]
+        DOC["Raw / PDF / MD Docs\n(Presidio PII scrub)"]
+        WH["Warehouses & dbt\n(Databricks/Snowflake/SQL)"]
+        OKF["OKF Bundles & Contracts\n(okf.md / ODCS / OSI)"]
+    end
+
+    subgraph P2["2. Instant Topic Layer"]
+        CL["Spherical K-Means Clusters\n(:ChunkCluster + Centroid Routing)"]
+    end
+
+    subgraph P3["3. Ontology Governance (TBox)"]
+        PROP["Draft Proposals & 3-Way Merge\n+ Blast Radius + OWL/SHACL"]
+    end
+
+    subgraph P4["4. Incremental KG Build (ABox)"]
+        KG["SHA-256 CDC -> LLM / Rule Extract\n-> Entity Resolution -> Bi-Temporal Edges"]
+    end
+
+    subgraph P5["5. Retrieval, Agents & Export"]
+        RAG["Adaptive 5-Route GraphRAG\n27 MCP Tools · REST · OKF/OSI Export"]
+    end
+
+    P1 --> P2
+    P1 --> P3
+    P3 --> P4
+    P2 --> P5
+    P4 --> P5
+    P5 -->|"Scoped KB -> OKF .zip"| OKF
+```
+
+### Plane 1 — Connect & Ingest (Zero Rip-and-Replace)
+*Modules*: [`../src/enterprise_kg_fabric/adapters/pgvector_store.py`](../src/enterprise_kg_fabric/adapters/pgvector_store.py), [`../src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py), [`../src/enterprise_kg_fabric/pii_redaction.py`](../src/enterprise_kg_fabric/pii_redaction.py), [`../src/enterprise_kg_fabric/catalog_ingestor.py`](../src/enterprise_kg_fabric/catalog_ingestor.py), [`../src/enterprise_kg_fabric/okf_bundles.py`](../src/enterprise_kg_fabric/okf_bundles.py)
+
+1. **Existing `pgvector` KBs (Reference-Only Storage)**:
+   - Register allowlisted tables via `POST /v1/kbs/register`. By default (`KG_FABRIC_EXISTING_KB_STORAGE=reference`), the fabric **does not copy** source text or vectors: it keeps lightweight pointer rows (`chunk_id`, SHA-256 hash, `acl_groups`) and queries each table in its own native embedding space (`384d`–`1536d`), reading and PII-scrubbing passage text by primary key only when needed.
+   - If rows are deleted in the source table, the next sync retracts their pointers, cluster memberships, and orphaned graph facts (refusing accidental mass wipes above `KG_FABRIC_MAX_SOURCE_DELETE_FRACTION`, default `50%`).
+2. **Raw & Multimodal Documents**:
+   - `POST /v1/documents/ingest` parses Markdown/MediaWiki sections, PDFs/DOCX (IBM Docling), and embedded Markdown/CSV tables.
+   - [`PresidioPIIRedactor`](../src/enterprise_kg_fabric/pii_redaction.py) scrubs emails, SSNs, phones, JWTs, AWS keys, and PEM headers (`REPLACE_TAG` or deterministic `HMAC_PSEUDONYMIZE`) while protecting technical identifiers (`CVE-*`, `PCI-DSS-*`, `CC-*`, cloud regions) from false-positive redaction.
+   - Chunks receive a `[Domain: ... | KB: ... | Section: ...]` contextual header and batched embeddings (`ollama` `nomic-embed-text`, `sentence_transformers`, `gemini`, `openai`, `bedrock`, or offline `hash`).
+3. **Data Warehouses, Contracts & OKF Bundles**:
+   - **Warehouse Connectors** (`POST /v1/catalog/connectors`, `POST /v1/catalog/connectors/{id}/sync`) crawl Databricks Unity Catalog, Snowflake, PostgreSQL, SQLite, and `dbt` manifests, inducing both physical `DataTable`/`DataColumn` lineage and business domain classes (`customers` → `Customer`, FKs → semantic `BILLED_TO_CUSTOMER` relations, shared PKs → `SUBCLASS_OF`) while retracting dropped tables automatically.
+   - **Data Contracts** (`POST /v1/contracts/ingest`) import ODCS v3 and OSI v1.0 YAML/JSON contracts.
+   - **OKF Bundles** (`POST /v1/okf/ingest`) import Git-native Markdown folders or `.zip` archives with nested `domains/<domain>/<subdomain>/index.md` maps, `extends:` class specialization, cross-bundle `okf://<bundle_id>/<path>` links, and `resource: postgres://schema.table` warehouse bridges.
+
+---
+
+### Plane 2 — Organize Immediately Without Per-Chunk LLM Calls (Topic Clusters & Discovery)
+*Modules*: [`../src/enterprise_kg_fabric/chunk_clusters.py`](../src/enterprise_kg_fabric/chunk_clusters.py), [`../src/enterprise_kg_fabric/service.py`](../src/enterprise_kg_fabric/service.py)
+
+Running an LLM on every chunk of a 1,000,000-passage estate takes hours and money. To make large estates useful **immediately**:
+- **`POST /v1/clusters/rebuild`** streams existing KB vectors in two bounded-memory passes on CPU, groups similar chunks with identical `acl_groups` via spherical k-means into `(:ChunkCluster)` nodes in Neo4j, links neighboring topics (`[:NEAR]`) and extracted entities (`[:MENTIONS]`), and optionally summarizes each cluster with **one** LLM call per cluster (`summarize_with_llm=true` — e.g., `47` `qwen3:8b` summaries for `2,986` chunks in `46 s`).
+- **200-KB Centroid Routing & Cross-Model Ranking**: When a tenant has more than `KG_FABRIC_FANOUT_MAX_KBS` (default `16`) legacy KBs across different embedding models, queries automatically route to the best-matching KBs via cluster centroids (`~47 ms` median across `1,000,000` passages in `200` KBs) and re-score shortlisted hits in the canonical embedding space so no model dominates result lists.
+- **One-Call Agent Discovery (`POST /v1/discover`, MCP `discover_knowledge`)**: Returns matching topic clusters, graph entities, passages, and contributing KBs in one ABAC-filtered call.
+
+---
+
+### Plane 3 — Induce, Propose & Govern the Domain Ontology (TBox)
+*Modules*: [`../src/enterprise_kg_fabric/ontology_inducer.py`](../src/enterprise_kg_fabric/ontology_inducer.py), [`../src/enterprise_kg_fabric/ontology_governance.py`](../src/enterprise_kg_fabric/ontology_governance.py), [`../src/enterprise_kg_fabric/okf_bundles.py`](../src/enterprise_kg_fabric/okf_bundles.py)
+
+Instead of letting unconstrained LLM extraction invent conflicting schemas across teams, ontology changes follow a **Git-like branch-review-merge workflow**:
+1. **Sub-Linear Bottom-Up Induction**: `SubLinearVectorCentroidSampler` picks K-Means++ medoids and boundary outliers from each KB's vectors (compressing corpus scan volume by 85–98%) so `AutomatedOntologyInducer` + live LLM (`qwen3:8b` / Claude / Gemini / OpenAI) proposes aligned classes and predicates anchored to Layer-0 `UpperOntologyCategory`.
+2. **Isolated Draft Proposals (`POST /v1/ontology/proposals`)**: Writers, contracts, or OKF imports stage changes on an `OntologyProposalRecord` branch in PostgreSQL (`kg_ontology_proposals`) without touching the live production TBox.
+3. **Visual Diffs & Natural-Language Steward Revisions**: Stewards inspect class/relation diffs (`GET /v1/ontology/proposals/{id}` or `GET /ui`) and post review comments (`POST /v1/ontology/proposals/{id}/comments`) that can revise referenced concepts via grammar-constrained LLM JSON patches while whole-identifier guards prevent prompt-injected edits to unmentioned classes.
+4. **Targeted Blast Radius & Atomic Relinking (`POST /v1/ontology/blast-radius`, `POST /v1/ontology/proposals/{id}/merge`)**:
+   - Before retiring or merging a class/relation in use, targeted Neo4j/Neptune Cypher subgraphs (`33 ms` median on `20,000+` nodes) report affected entities, warehouse tables, columns, contracts, and owner teams under the caller's ACLs.
+   - Merging performs a **3-way rebase** onto the live TBox under a cross-replica PostgreSQL advisory lock, atomically relinks Neo4j/Neptune nodes and PostgreSQL `canonical_entity_embeddings`, records an immutable `OntologyAuditEntry`, and validates W3C OWL 2 / SHACL (`GET /v1/ontology/export.ttl`).
+5. **Bidirectional `KB <-> OKF` Export**: At any point, `GET /v1/ontology/export.okf.zip` (scoped by `domain_prefix` or `kb_ids`, optionally with `include_evidence_passages=true`) exports the live domain/subdomain ontology, entities, custom properties, topic clusters, and source passages back into a Git-committable OKF Markdown bundle that round-trips cleanly into `/v1/okf/ingest`.
+
+---
+
+### Plane 4 — Build & Incrementally Maintain the Knowledge Graph (ABox)
+*Modules*: [`../src/enterprise_kg_fabric/llm_extractor.py`](../src/enterprise_kg_fabric/llm_extractor.py), [`../src/enterprise_kg_fabric/entity_resolution.py`](../src/enterprise_kg_fabric/entity_resolution.py), [`../src/enterprise_kg_fabric/adapters/graph_stores.py`](../src/enterprise_kg_fabric/adapters/graph_stores.py)
+
+1. **Incremental SHA-256 CDC & Scoped/Batched Hydration**:
+   - `POST /v1/graph/build` (or async background `POST /v1/jobs/build` with distributed `heartbeat_at` leases and `KG_FABRIC_BUILD_BATCH_CHUNKS=2000` checkpoints) checks `kb_ingestion_watermarks` and skips unchanged chunks in `O(1)`.
+   - Supports `kb_ids` and `max_chunks_per_kb` so operators can hydrate balanced slices across dozens of KBs; connector, contract, and OKF `auto_build_graph` syncs automatically scope builds to their newly ingested `kb_ids`.
+2. **Grounded Structured Extraction + Dead-Letter Queue (DLQ)**:
+   - Concurrent `extract_batch_async` sends delta chunks + the ontology's class/relation descriptions to the configured LLM (`ollama`, `anthropic`, `gemini`, `openai`, `bedrock`) or deterministic rule pack.
+   - Hallucinated or placeholder endpoints not grounded in the chunk text are discarded; N-ary qualifiers (`condition`, `approved_by`, `negated_or_prohibited`) are attached; failed chunks are isolated in `kg_dlq_chunks` without retracting previously valid graph facts.
+3. **`O(N)` Token-Blocked Entity Resolution & Collision Guards**:
+   - `CrossKBEntityResolver` merges surface variations across KBs (`"Payment Router 01"` ↔ `payment-router-01`) in linear time while `SiblingCollisionGuard` prevents catastrophic merges across numeric IDs, versions, regions, and environments (`payment-router-01` vs `-02`, `PCI-DSS-3.2` vs `4.0`), and exact-identity guards keep physical warehouse FQNs (`sales.gold.customers.id` vs `treasury.gold.customers.id`) and restricted attributes isolated across ACLs.
+4. **Bi-Temporal Functional Edges & Zero-Re-Extraction ACL Sync**:
+   - Functional relations (`is_functional=True`, e.g., `DEPLOYED_IN_PRIMARY`) automatically close superseded edges (`t_invalid = new_edge.t_valid`) instead of overwriting history, enabling forensic point-in-time queries (`as_of_iso`).
+   - When enterprise group permissions change in Okta/Entra/Unity Catalog, `POST /v1/acls/sync` updates chunk, cluster, entity, and edge `acl_groups` in place with **zero LLM re-extraction**.
+
+---
+
+### Plane 5 — Answer Questions, Power Agents & Audit Quality
+*Modules*: [`../src/enterprise_kg_fabric/adaptive_router.py`](../src/enterprise_kg_fabric/adaptive_router.py), [`../src/enterprise_kg_fabric/rag_engine.py`](../src/enterprise_kg_fabric/rag_engine.py), [`../src/enterprise_kg_fabric/graph_analytics.py`](../src/enterprise_kg_fabric/graph_analytics.py), [`../src/enterprise_kg_fabric/quality_auditor.py`](../src/enterprise_kg_fabric/quality_auditor.py), [`../src/enterprise_kg_fabric/mcp_server.py`](../src/enterprise_kg_fabric/mcp_server.py)
+
+When a user or agent calls `POST /v1/rag/query` (or MCP `query_hybrid_graph_rag`), `AdaptiveQueryRouter` picks the most effective of **5 zero-full-scan routes**:
+
+| Route | Trigger | What Executes |
+| :--- | :--- | :--- |
+| **`FACTUAL_VECTOR`** | Simple factual lookup | Concurrent multi-model `pgvector` HNSW + PostgreSQL `GIN(tsv)` BM25 Reciprocal Rank Fusion (RRF) + Maximal Marginal Relevance (MMR) |
+| **`LOCAL_MULTIHOP_PPR`** | Multi-hop, comparative, or `as_of_iso` query | Indexed entity seed lookup + Neo4j `O(1)` Hub-Fanout Gate (`degree <= 30`) + **HippoRAG 2 Bipartite Passage–Entity Personalized PageRank** fused onto the `1 / (60 + rank)` RRF scale + Multi-Seed Coverage MMR |
+| **`STRUCTURED_AGGREGATION`** | Count / list / relational aggregation | LLM or deterministic `{predicate, entity_hint}` intent compiled strictly into **hardcoded `{tenant_id: $tenant_id}` OpenCypher templates** + fail-closed `(source, predicate, target)` ABAC verification (raw model-written Cypher is never executed) |
+| **`GLOBAL_SENSEMAKING`** | Macro `"across all / enterprise-wide"` query | Build-time persisted Leiden/Louvain `kg_community_summaries` (with unauthorized member entities stripped per caller ACL) + supporting vector RRF passages |
+| **`HYBRID_DRIFT`** | Macro theme + specific asset | Primes with top ABAC-filtered Leiden community summaries AND drills down into local HippoRAG 2 subgraph facts and passages |
+
+- **Agent & Developer Surfaces**: Every capability is exposed simultaneously via **Python SDK** (`EnterpriseKGOntologyService`), **FastAPI REST** (`kg-fabric serve`), **27 MCP Tools** (`POST /mcp` HTTP + `kg-fabric mcp --transport stdio` parity), and the **`GET /ui` Governance Console**.
+- **Continuous Quality Scorecard (`GET /v1/quality/report`, MCP `audit_kg_quality`)**: Scores the ontology and graph from `0–100` across 4 dimensions—TBox SHACL & utilization (`25 pts`), extraction provenance & deterministic or LLM-as-a-Judge faithfulness (`25 pts`), entity resolution duplicate/sibling health (`20 pts`), and graph modularity & cross-KB bridge coverage (`30 pts`).
+
+---
+
+## 4. Minimal End-to-End Quickstart (Local Docker + Ollama)
+
+```bash
+# 1. Start PostgreSQL 16 (pgvector) + Neo4j 5 and pull local Ollama models
+docker compose up -d --wait
+ollama pull qwen3:8b
+ollama pull nomic-embed-text
+
+# 2. Configure local Ollama + least-privilege NOBYPASSRLS database role
+export OLLAMA_BASE_URL=http://127.0.0.1:11434
+export KG_FABRIC_USE_LIVE_LLM=true
+export KG_FABRIC_LLM_PROVIDER=ollama
+export KG_FABRIC_LLM_MODEL=qwen3:8b
+export KG_FABRIC_EMBEDDING_PROVIDER=ollama
+export KG_FABRIC_EMBEDDING_MODEL=nomic-embed-text
+
+kg-fabric migrate-db --app-role kg_app_user
+kg-fabric serve --host 127.0.0.1 --port 8080
+```
+
+Once running:
+1. **Seed a hierarchical domain/subdomain bundle**: `POST /v1/okf/ingest` with `{"builtin_bundle": "enterprise_finance", "stage_as_proposal": true}`, review/merge at `GET /ui` or `POST /v1/ontology/proposals/{id}/merge`.
+2. **Ingest documents or register existing `pgvector` tables**: `POST /v1/documents/ingest` or `POST /v1/kbs/register`.
+3. **Build topic clusters & knowledge graph**: `POST /v1/clusters/rebuild` (fast corpus-wide topics) and `POST /v1/graph/build` (or async `POST /v1/jobs/build`).
+4. **Query & export**: `POST /v1/discover`, `POST /v1/rag/query`, `GET /v1/quality/report`, and `GET /v1/ontology/export.okf.zip?domain_prefix=finance&include_evidence_passages=true`.
+
+---
+
+## 5. Known Operational Trade-Offs & Practical Limits
+
+- **Per-Chunk Local 8B Extraction vs. Topic Clusters**: Local `nomic-embed-text` embeds at `~80 chunks/s` and `rebuild_chunk_clusters` clusters + summarizes `3,000` chunks in `~46 s`, whereas per-chunk triple extraction on a single local `qwen3:8b` GPU runs at `~0.30–0.68 chunks/s` with `~0.43` CoNLL04 F1 (vs `0.60–0.63` on Claude Haiku). Use topic clusters + OKF/contract/warehouse schemas for instant estate-wide structure, and use `max_chunks_per_kb` or background job batches (or higher-throughput vLLM/hosted models) for prose triple extraction.
+- **Full-Tenant Exports & Scorecards**: Targeted retrieval, discovery, and blast-radius checks (`fetch_concept_usage_subgraph`) run in bounded `O(k)` queries, whereas full-tenant semantic exports (`export.osi.yaml`, unscoped `export.okf.*`) and `audit_kg_quality` load the tenant's active entities/edges (scope OKF exports with `domain_prefix` or `kb_ids` on large graphs).
+- **Storage Backend Parity**: PostgreSQL 16 (`pgvector` + `NOBYPASSRLS`) and Neo4j 5 are continuously verified against live Docker containers; Amazon Neptune (`openCypher` SigV4) implements full entity/edge/governance parity and unit tests, except `ChunkCluster` persistence which currently targets Neo4j and the in-memory emulator.
+
+For deeper algorithm internals see [`./architecture_and_explainer_guide.md`](./architecture_and_explainer_guide.md); for full live Ollama benchmark data see [`./ollama_large_corpus_test_setup_and_results.md`](./ollama_large_corpus_test_setup_and_results.md); and for interactive visual exploration open [`./design_and_architecture.html`](./design_and_architecture.html) in a browser.
