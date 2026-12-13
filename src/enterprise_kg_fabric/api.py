@@ -93,6 +93,11 @@ class BatchKBRegistrationRequest(BaseModel):
     registrations: list[VectorKBRegistration]
 
 
+class SyncLegacyKBsRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_ids: list[str] | None = None
+
+
 class HydrateKBChunksRequest(BaseModel):
     chunks: list[VectorChunkRecord]
 
@@ -676,6 +681,20 @@ def create_kg_fabric_app(
             reg.tenant_id = enforcer.enforce_tenant(p, reg.tenant_id)
         count = await svc.register_vector_kbs_batch(req.registrations)
         return {"registered_count": count}
+
+    @app.post("/v1/kbs/sync-legacy")
+    async def sync_legacy_kbs(
+        req: SyncLegacyKBsRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        """Incrementally syncs Reference-Mode pointers (or Copy-Mode delta rows) for registered legacy pgvector KBs."""
+        p = _unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        synced = await svc.hydrate_from_registered_legacy_kbs(
+            tenant_id=tenant, kb_ids=req.kb_ids
+        )
+        return {"tenant_id": tenant, "chunks_synced": synced}
 
     @app.post("/v1/kbs/{kb_id}/hydrate")
     async def hydrate_kb(

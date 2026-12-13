@@ -323,8 +323,26 @@ class EnterpriseKGOntologyService:
         """
         canonical_dim = int(os.getenv("KG_FABRIC_CANONICAL_DIM", "256"))
         embedding_provider = create_embedding_provider_from_env(default_dim=canonical_dim)
-        model_router = FederatedEmbeddingModelRouter(embedding_provider)
+        auto_resolve_models = os.getenv("KG_FABRIC_AUTO_RESOLVE_MODELS", "true").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        model_router = FederatedEmbeddingModelRouter(
+            embedding_provider,
+            auto_resolve_known_models=auto_resolve_models,
+        )
+        primary_model_name = getattr(embedding_provider, "model_name", None)
+        if isinstance(primary_model_name, str) and primary_model_name.strip():
+            model_router.register_model_provider(
+                primary_model_name.strip(), embedding_provider, canonical_dim
+            )
+        extra_models_spec = os.getenv("KG_FABRIC_EXTRA_EMBEDDING_MODELS", "").strip()
+        if extra_models_spec:
+            model_router.configure_from_env_spec(extra_models_spec)
         llm_concurrency = int(os.getenv("KG_FABRIC_LLM_CONCURRENCY", "8"))
+        min_kb_support = int(os.getenv("KG_FABRIC_MIN_KB_SUPPORT", "2"))
+        min_chunk_support = int(os.getenv("KG_FABRIC_MIN_CHUNK_SUPPORT", "2"))
 
         pii_mode_raw = os.getenv("PII_REDACTION_MODE", "replace_tag").strip().lower()
         try:
@@ -351,12 +369,21 @@ class EnterpriseKGOntologyService:
             creds = f"{pg_user}:{pg_pass}@" if pg_pass else f"{pg_user}@"
             pg_dsn = f"postgresql://{creds}{pg_host}:{pg_port}/{pg_db}"
         if pg_dsn:
+            auto_init_schema = os.getenv("KG_FABRIC_AUTO_INIT_SCHEMA", "true").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+            }
             vector_store: PgVectorStorePort = PostgresPgVectorStoreAdapter(
                 dsn=pg_dsn,
                 embedding_provider=embedding_provider,
                 canonical_dim=canonical_dim,
+                auto_init_schema=auto_init_schema,
                 model_router=model_router,
             )
+            fanout_conc = os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "").strip()
+            if fanout_conc.isdigit():
+                vector_store.fanout_concurrency = max(1, int(fanout_conc))
         else:
             vector_store = InMemoryPgVectorStoreEmulator(
                 embedding_provider=embedding_provider,
@@ -413,6 +440,8 @@ class EnterpriseKGOntologyService:
             pii_redactor=pii_redactor,
             llm_extractor=llm_extractor,
             canonical_embedding_dim=canonical_dim,
+            min_kb_support_for_approval=min_kb_support,
+            min_chunk_support_for_approval=min_chunk_support,
             use_live_llm=use_live_llm,
             domain_pack=domain_pack_name,
             llm_concurrency=llm_concurrency,
@@ -599,16 +628,27 @@ class EnterpriseKGOntologyService:
             self._principal_enforcer.require_platform_admin(get_current_principal())
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="admin")
         deleted_chunk_ids = await self.vector_store.unregister_kb_chunks(safe_tenant, kb_id)
-        remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant)
-        deleted_ent_ids, deleted_edges = await self.graph_store.delete_chunks_provenance(
-            tenant_id=safe_tenant,
-            chunk_ids=deleted_chunk_ids,
-            kb_id=kb_id,
-            remaining_chunk_acls=remaining_acls,
+        touched, co_refs = await self.graph_store.get_co_referenced_chunk_ids(
+            safe_tenant, deleted_chunk_ids, kb_id=kb_id
         )
-        await self.vector_store.delete_canonical_entity_embeddings(safe_tenant, deleted_ent_ids)
+        if touched:
+            remaining_acls = (
+                await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant, chunk_ids=co_refs)
+                if co_refs
+                else {}
+            )
+            deleted_ent_ids, deleted_edges = await self.graph_store.delete_chunks_provenance(
+                tenant_id=safe_tenant,
+                chunk_ids=deleted_chunk_ids,
+                kb_id=kb_id,
+                remaining_chunk_acls=remaining_acls,
+            )
+            if deleted_ent_ids:
+                await self.vector_store.delete_canonical_entity_embeddings(safe_tenant, deleted_ent_ids)
+        else:
+            deleted_ent_ids, deleted_edges = [], 0
         await self.vector_store.save_community_summaries(safe_tenant, [])
-        if await self.graph_store.list_chunk_clusters(safe_tenant):
+        if await self.graph_store.list_chunk_clusters(safe_tenant, kb_ids=[kb_id]):
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, [])
         if safe_tenant == SHARED_TENANT_ID:
             self._cluster_cache.clear()
@@ -645,13 +685,21 @@ class EnterpriseKGOntologyService:
         """Removes what the graph knew only from `chunk_ids` (already gone from the vector store)."""
         if not chunk_ids:
             return [], 0
-        remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(tenant_id)
+        touched, co_refs = await self.graph_store.get_co_referenced_chunk_ids(tenant_id, chunk_ids)
+        if not touched:
+            return [], 0
+        remaining_acls = (
+            await self.vector_store.fetch_tenant_chunk_acl_map(tenant_id, chunk_ids=co_refs)
+            if co_refs
+            else {}
+        )
         deleted_ent_ids, deleted_edges = await self.graph_store.delete_chunks_provenance(
             tenant_id=tenant_id,
             chunk_ids=list(chunk_ids),
             remaining_chunk_acls=remaining_acls,
         )
-        await self.vector_store.delete_canonical_entity_embeddings(tenant_id, deleted_ent_ids)
+        if deleted_ent_ids:
+            await self.vector_store.delete_canonical_entity_embeddings(tenant_id, deleted_ent_ids)
         await self.vector_store.save_community_summaries(tenant_id, [])
         return deleted_ent_ids, deleted_edges
 
@@ -757,6 +805,7 @@ class EnterpriseKGOntologyService:
                     enforce_allowlist=True,
                     since_updated_at=cursor,
                     compute_canonical=not reference_mode,
+                    include_native_embedding=not reference_mode,
                 )
             except (PermissionError, Exception):
                 continue
@@ -765,8 +814,9 @@ class EnterpriseKGOntologyService:
                 if changed:
                     await self._update_clusters_if_built(tenant_id, kb.kb_id)
                 continue
-            existing = await self.vector_store.fetch_kb_chunks(kb.kb_id, tenant_id=tenant_id)
-            existing_hashes = {c.chunk_id: c.content_sha256 for c in existing}
+            existing_hashes = await self.vector_store.fetch_kb_chunk_hashes(
+                kb.kb_id, tenant_id=tenant_id
+            )
             delta_legacy = [
                 chk
                 for chk in legacy_chunks
@@ -798,7 +848,7 @@ class EnterpriseKGOntologyService:
     async def _update_clusters_if_built(self, tenant_id: str, kb_id: str) -> None:
         """Keeps an existing cluster layer in step with a sync; never builds one unasked."""
         try:
-            if any(c.kb_id == kb_id for c in await self.graph_store.list_chunk_clusters(tenant_id)):
+            if await self.graph_store.list_chunk_clusters(tenant_id, kb_ids=[kb_id]):
                 await self.update_chunk_clusters(tenant_id, kb_ids=[kb_id])
         except Exception:
             logger.exception("Cluster update after sync failed for KB %s", kb_id)
@@ -1603,18 +1653,26 @@ class EnterpriseKGOntologyService:
                 chk.chunk_id for chk in succeeded_chunks if chk.chunk_id in set(modified_chunk_ids)
             ]
             if succeeded_retract_ids:
-                remaining_acls = await self.vector_store.fetch_tenant_chunk_acl_map(safe_tenant)
-                for mid in succeeded_retract_ids:
-                    remaining_acls.pop(mid, None)
-                retracted_ent_ids, _ = await self.graph_store.delete_chunks_provenance(
-                    tenant_id=safe_tenant,
-                    chunk_ids=succeeded_retract_ids,
-                    remaining_chunk_acls=remaining_acls,
+                touched, co_refs = await self.graph_store.get_co_referenced_chunk_ids(
+                    safe_tenant, succeeded_retract_ids
                 )
-                if retracted_ent_ids:
-                    await self.vector_store.delete_canonical_entity_embeddings(
-                        safe_tenant, retracted_ent_ids
+                if touched:
+                    remaining_acls = (
+                        await self.vector_store.fetch_tenant_chunk_acl_map(
+                            safe_tenant, chunk_ids=co_refs
+                        )
+                        if co_refs
+                        else {}
                     )
+                    retracted_ent_ids, _ = await self.graph_store.delete_chunks_provenance(
+                        tenant_id=safe_tenant,
+                        chunk_ids=succeeded_retract_ids,
+                        remaining_chunk_acls=remaining_acls,
+                    )
+                    if retracted_ent_ids:
+                        await self.vector_store.delete_canonical_entity_embeddings(
+                            safe_tenant, retracted_ent_ids
+                        )
 
             if not extractions:
                 existing_entities = {}
@@ -3384,16 +3442,34 @@ class EnterpriseKGOntologyService:
             tenant_id=safe_tenant, include_shared=include_shared
         )
         kb_domain_by_id = {kb.kb_id: kb.domain_tag for kb in kbs}
+        norm_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
+        kb_allow = {str(k).strip() for k in kb_ids if str(k).strip()} if kb_ids else None
 
         evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None
         topic_clusters: list[Any] | None = None
         if include_evidence_passages:
+            def _eff_dom(ent: Any) -> str:
+                if ent.domain_path and ent.domain_path not in {"general", "okf_bundle"}:
+                    return ent.domain_path
+                cdef = tbox.classes.get(ent.ontology_class)
+                if cdef and cdef.domain_path and cdef.domain_path not in {"general", "okf_bundle"}:
+                    return cdef.domain_path
+                for kid in ent.source_kb_ids:
+                    k_dom = normalize_domain_path(kb_domain_by_id.get(kid, ""))
+                    if k_dom and k_dom not in {"general", "okf_bundle"}:
+                        return k_dom
+                return ""
+
             wanted_cids: list[str] = []
             seen_cids: set[str] = set()
             for ent in entities.values():
                 if ent.governance_bucket == OntologyStatus.DEPRECATED:
                     continue
                 if not _is_acl_allowed(ent.acl_groups, safe_acls):
+                    continue
+                if kb_allow is not None and not (set(ent.source_kb_ids) & kb_allow):
+                    continue
+                if norm_prefix and not domain_matches_filter(_eff_dom(ent), [norm_prefix]):
                     continue
                 for cid in ent.source_chunk_ids[:4]:
                     if cid not in seen_cids:
@@ -3408,11 +3484,20 @@ class EnterpriseKGOntologyService:
                     include_shared=include_shared,
                 )
                 evidence_chunks_by_id = {c.chunk_id: c for c in fetched_chunks}
+            scoped_cluster_kbs: list[str] | None = None
+            if kb_allow is not None or norm_prefix:
+                scoped_cluster_kbs = [
+                    kb.kb_id
+                    for kb in kbs
+                    if (kb_allow is None or kb.kb_id in kb_allow)
+                    and (not norm_prefix or domain_matches_filter(kb.domain_tag, [norm_prefix]))
+                ]
             topic_clusters = await self.graph_store.list_chunk_clusters(
-                safe_tenant, include_shared=include_shared
+                safe_tenant,
+                include_shared=include_shared,
+                kb_ids=scoped_cluster_kbs,
             )
 
-        norm_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
         files = export_okf_bundle_files(
             tenant_id=safe_tenant,
             tbox=tbox,
@@ -3612,6 +3697,7 @@ class EnterpriseKGOntologyService:
         """
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
         t_all = time.perf_counter()
+        await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant, kb_ids=kb_ids)
         report = ChunkClusterBuildReport(tenant_id=safe_tenant)
         kbs = [
             kb
@@ -3746,9 +3832,10 @@ class EnterpriseKGOntologyService:
         """
         safe_tenant, _ = self._enforce_service_principal(tenant_id, required_role="writer")
         t_all = time.perf_counter()
+        await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant, kb_ids=kb_ids)
         report = ChunkClusterBuildReport(tenant_id=safe_tenant)
         by_kb: dict[str, list[ChunkClusterRecord]] = {}
-        for rec in await self.graph_store.list_chunk_clusters(safe_tenant):
+        for rec in await self.graph_store.list_chunk_clusters(safe_tenant, kb_ids=kb_ids):
             by_kb.setdefault(rec.kb_id, []).append(rec)
         np = _np()
         for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant):

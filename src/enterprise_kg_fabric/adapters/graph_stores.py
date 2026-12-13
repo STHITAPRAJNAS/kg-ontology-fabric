@@ -93,6 +93,31 @@ class PropertyGraphStorePort(ABC):
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    async def get_co_referenced_chunk_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_id: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        """
+        Returns `(has_matching_provenance, co_referenced_remaining_chunk_ids)` for entities/edges
+        touching `chunk_ids` or `kb_id`, avoiding full-tenant chunk ACL scans on 1M+ row tenants.
+        """
+        chunk_set = set(chunk_ids)
+        if not chunk_set and not kb_id:
+            return False, []
+        touched = False
+        co_refs: set[str] = set()
+        for ent in (await self.get_all_entities(tenant_id)).values():
+            if chunk_set.intersection(ent.source_chunk_ids) or (kb_id and kb_id in ent.source_kb_ids):
+                touched = True
+                co_refs.update(c for c in ent.source_chunk_ids if c not in chunk_set)
+        for edge in await self.get_all_edges(tenant_id, active_only=False):
+            if chunk_set.intersection(edge.source_chunk_ids) or (kb_id and kb_id in edge.source_kb_ids):
+                touched = True
+                co_refs.update(c for c in edge.source_chunk_ids if c not in chunk_set)
+        return touched, sorted(co_refs)
+
     async def delete_chunks_provenance(
         self,
         tenant_id: str,
@@ -256,7 +281,10 @@ class PropertyGraphStorePort(ABC):
         raise NotImplementedError("Chunk clusters are not supported on this graph backend yet.")
 
     async def list_chunk_clusters(
-        self, tenant_id: str, include_shared: bool = False
+        self,
+        tenant_id: str,
+        include_shared: bool = False,
+        kb_ids: Sequence[str] | None = None,
     ) -> list[Any]:
         return []
 
@@ -453,13 +481,45 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         return len(clusters)
 
     async def list_chunk_clusters(
-        self, tenant_id: str, include_shared: bool = False
+        self,
+        tenant_id: str,
+        include_shared: bool = False,
+        kb_ids: Sequence[str] | None = None,
     ) -> list[Any]:
+        if kb_ids is not None and len(kb_ids) == 0:
+            return []
         allowed = set(_graph_read_tenants(tenant_id, include_shared))
-        return [c for (tid, _), cs in self._chunk_clusters.items() if tid in allowed for c in cs]
+        kb_allow = set(kb_ids) if kb_ids is not None else None
+        return [
+            c
+            for (tid, kid), cs in self._chunk_clusters.items()
+            if tid in allowed and (kb_allow is None or kid in kb_allow)
+            for c in cs
+        ]
 
     async def persist_ontology_tbox(self, tbox: EnterpriseCompiledTBox) -> None:
         self._tboxes[tbox.tenant_id] = tbox
+
+    async def get_co_referenced_chunk_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_id: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        chunk_set = set(chunk_ids)
+        if not chunk_set and not kb_id:
+            return False, []
+        touched = False
+        co_refs: set[str] = set()
+        for ent in self._entities.get(tenant_id, {}).values():
+            if chunk_set.intersection(ent.source_chunk_ids) or (kb_id and kb_id in ent.source_kb_ids):
+                touched = True
+                co_refs.update(c for c in ent.source_chunk_ids if c not in chunk_set)
+        for edge in self._edges.get(tenant_id, {}).values():
+            if chunk_set.intersection(edge.source_chunk_ids) or (kb_id and kb_id in edge.source_kb_ids):
+                touched = True
+                co_refs.update(c for c in edge.source_chunk_ids if c not in chunk_set)
+        return touched, sorted(co_refs)
 
     async def delete_chunks_provenance(
         self,
@@ -1501,6 +1561,50 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             records = await result.data()
             return records
 
+    async def get_co_referenced_chunk_ids(
+        self,
+        tenant_id: str,
+        chunk_ids: Sequence[str],
+        kb_id: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        chunk_list = list(chunk_ids)
+        if not chunk_list and not kb_id:
+            return False, []
+        chunk_set = set(chunk_list)
+        driver = self._get_driver()
+        touched = False
+        co_refs: set[str] = set()
+        async with driver.session() as session:
+            res_n = await session.run(
+                """
+                MATCH (n:Entity {tenant_id: $tenant_id})
+                WHERE ANY(c IN coalesce(n.source_chunk_ids, []) WHERE c IN $chunk_ids)
+                   OR ($kb_id IS NOT NULL AND $kb_id IN coalesce(n.source_kb_ids, []))
+                RETURN coalesce(n.source_chunk_ids, []) AS cids
+                """,
+                tenant_id=tenant_id,
+                chunk_ids=chunk_list,
+                kb_id=kb_id,
+            )
+            async for r in res_n:
+                touched = True
+                co_refs.update(str(c) for c in (r["cids"] or []) if str(c) not in chunk_set)
+            res_e = await session.run(
+                """
+                MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity {tenant_id: $tenant_id})
+                WHERE ANY(c IN coalesce(rel.source_chunk_ids, []) WHERE c IN $chunk_ids)
+                   OR ($kb_id IS NOT NULL AND $kb_id IN coalesce(rel.source_kb_ids, []))
+                RETURN coalesce(rel.source_chunk_ids, []) AS cids
+                """,
+                tenant_id=tenant_id,
+                chunk_ids=chunk_list,
+                kb_id=kb_id,
+            )
+            async for r in res_e:
+                touched = True
+                co_refs.update(str(c) for c in (r["cids"] or []) if str(c) not in chunk_set)
+        return touched, sorted(co_refs)
+
     async def delete_chunks_provenance(
         self,
         tenant_id: str,
@@ -1757,6 +1861,9 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 "CREATE INDEX idx_chunk_cluster IF NOT EXISTS FOR (c:ChunkCluster) ON (c.tenant_id, c.cluster_id)"
             )
             await session.run(
+                "CREATE INDEX idx_chunk_cluster_kb IF NOT EXISTS FOR (c:ChunkCluster) ON (c.tenant_id, c.kb_id)"
+            )
+            await session.run(
                 "MATCH (c:ChunkCluster {tenant_id: $tenant_id, kb_id: $kb_id}) DETACH DELETE c",
                 tenant_id=tenant_id,
                 kb_id=kb_id,
@@ -1800,16 +1907,28 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         return len(rows)
 
     async def list_chunk_clusters(
-        self, tenant_id: str, include_shared: bool = False
+        self,
+        tenant_id: str,
+        include_shared: bool = False,
+        kb_ids: Sequence[str] | None = None,
     ) -> list[Any]:
         from ..chunk_clusters import ChunkClusterRecord
 
+        if kb_ids is not None and len(kb_ids) == 0:
+            return []
         driver = self._get_driver()
         tenant_ids = _graph_read_tenants(tenant_id, include_shared)
+        kb_list = list(kb_ids) if kb_ids is not None else None
         async with driver.session() as session:
             res = await session.run(
-                "MATCH (c:ChunkCluster) WHERE c.tenant_id IN $tenant_ids RETURN properties(c) AS p",
+                """
+                MATCH (c:ChunkCluster)
+                WHERE c.tenant_id IN $tenant_ids
+                  AND ($kb_ids IS NULL OR c.kb_id IN $kb_ids)
+                RETURN properties(c) AS p
+                """,
                 tenant_ids=tenant_ids,
+                kb_ids=kb_list,
             )
             return [ChunkClusterRecord.model_validate(dict(r["p"])) async for r in res]
 

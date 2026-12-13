@@ -586,7 +586,9 @@ class PgVectorStorePort(ABC):
     ) -> int:
         return 0
 
-    async def fetch_tenant_chunk_acl_map(self, tenant_id: str) -> dict[str, list[str]]:
+    async def fetch_tenant_chunk_acl_map(
+        self, tenant_id: str, chunk_ids: Sequence[str] | None = None
+    ) -> dict[str, list[str]]:
         return {}
 
     async def update_chunks_acls(
@@ -631,6 +633,14 @@ class PgVectorStorePort(ABC):
         limit: int | None = None,
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
+
+    async def fetch_kb_chunk_hashes(
+        self, kb_id: str, tenant_id: str | None = None
+    ) -> dict[str, str]:
+        return {
+            c.chunk_id: c.content_sha256
+            for c in await self.fetch_kb_chunks(kb_id=kb_id, tenant_id=tenant_id)
+        }
 
     async def resolve_reference_text(
         self, chunks: Sequence[VectorChunkRecord], tenant_id: str | None = None
@@ -946,11 +956,16 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 removed += 1
         return removed
 
-    async def fetch_tenant_chunk_acl_map(self, tenant_id: str) -> dict[str, list[str]]:
+    async def fetch_tenant_chunk_acl_map(
+        self, tenant_id: str, chunk_ids: Sequence[str] | None = None
+    ) -> dict[str, list[str]]:
+        if chunk_ids is not None and len(chunk_ids) == 0:
+            return {}
+        allow = set(chunk_ids) if chunk_ids is not None else None
         acl_map: dict[str, list[str]] = {}
         for kb_chunks in self._kb_tables.values():
             for cid, chk in kb_chunks.items():
-                if chk.tenant_id == tenant_id:
+                if chk.tenant_id == tenant_id and (allow is None or cid in allow):
                     acl_map[cid] = list(chk.acl_groups or ["public"])
         return acl_map
 
@@ -1064,6 +1079,16 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             table[chk.chunk_id] = chk
             count += 1
         return count
+
+    async def fetch_kb_chunk_hashes(
+        self, kb_id: str, tenant_id: str | None = None
+    ) -> dict[str, str]:
+        table = self._kb_tables.get(kb_id, {})
+        return {
+            cid: chk.content_sha256
+            for cid, chk in table.items()
+            if tenant_id is None or chk.tenant_id == tenant_id
+        }
 
     async def count_kb_chunks(
         self,
@@ -1765,12 +1790,24 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             return int(removed or 0)
 
-    async def fetch_tenant_chunk_acl_map(self, tenant_id: str) -> dict[str, list[str]]:
+    async def fetch_tenant_chunk_acl_map(
+        self, tenant_id: str, chunk_ids: Sequence[str] | None = None
+    ) -> dict[str, list[str]]:
+        if chunk_ids is not None and len(chunk_ids) == 0:
+            return {}
         async with self._scoped_conn(tenant_id) as conn:
-            rows = await conn.fetch(
-                "SELECT chunk_id, acl_groups FROM unified_rag_chunks WHERE tenant_id = $1",
-                tenant_id,
-            )
+            if chunk_ids is not None:
+                rows = await conn.fetch(
+                    "SELECT chunk_id, acl_groups FROM unified_rag_chunks "
+                    "WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
+                    tenant_id,
+                    list(chunk_ids),
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT chunk_id, acl_groups FROM unified_rag_chunks WHERE tenant_id = $1",
+                    tenant_id,
+                )
             acl_map: dict[str, list[str]] = {}
             for r in rows:
                 raw_acls = r["acl_groups"]
@@ -2211,6 +2248,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         enforce_allowlist: bool = True,
         since_updated_at: str | None = None,
         compute_canonical: bool = True,
+        include_native_embedding: bool = True,
     ) -> list[VectorChunkRecord]:
         """
         Directly reads an explicitly allowlisted legacy PostgreSQL `pgvector` table
@@ -2236,9 +2274,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         )
         schema_q = f'"{registration.schema_name}"'
         table_q = f'"{registration.table_name}"'
+        emb_select = f'"{cm.embedding_column}"::text AS emb, ' if include_native_embedding else ""
         core_sql = (
             f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
-            f'"{cm.text_column}" AS txt, "{cm.embedding_column}"::text AS emb, '
+            f'"{cm.text_column}" AS txt, {emb_select}'
             f'"{cm.metadata_column}" AS meta'
         )
         has_upd_col = False
@@ -2275,7 +2314,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             else [[] for _ in raw_texts]
         )
         for r, canon_vec in zip(rows, canon_vecs):
-            native_vec = self._parse_json_safe(r["emb"]) if r["emb"] else []
+            native_vec = (
+                self._parse_json_safe(r["emb"])
+                if include_native_embedding and r["emb"]
+                else []
+            )
             meta = self._parse_json_safe(r["meta"]) if r["meta"] else {}
             # Row-level ACLs declared in the source metadata govern the chunk in the fabric too
             src_acls = meta.get("acl_groups") if isinstance(meta, dict) else None
@@ -2604,6 +2647,22 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         if resolve_reference_text:
             await self._resolve_reference_text(out, tenant_id=tenant_id, with_vectors=True)
         return out
+
+    async def fetch_kb_chunk_hashes(
+        self, kb_id: str, tenant_id: str | None = None
+    ) -> dict[str, str]:
+        async with self._scoped_conn(tenant_id or "*") as conn:
+            rows = await conn.fetch(
+                """
+                SELECT chunk_id, content_sha256
+                FROM unified_rag_chunks
+                WHERE kb_id = $1
+                  AND ($2::text IS NULL OR tenant_id = $2)
+                """,
+                kb_id,
+                tenant_id,
+            )
+        return {str(r["chunk_id"]): str(r["content_sha256"]) for r in rows}
 
     async def count_kb_chunks(
         self,

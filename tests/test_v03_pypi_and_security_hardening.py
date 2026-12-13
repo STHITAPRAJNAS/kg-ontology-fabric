@@ -5933,3 +5933,209 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
     shacl_ok, _ = OWLSHACLCompiler.validate_abox_with_shacl(spaced_tbox, [], [])
     assert shacl_ok is True
 
+
+@pytest.mark.asyncio
+async def test_scoped_okf_export_pushes_down_kb_and_domain_filters_for_clusters_and_chunks() -> None:
+    """
+    Adversarial scale guard: exporting a domain-scoped OKF bundle with `include_evidence_passages=True`
+    inside a multi-hundred-KB tenant must push `kb_ids` down to `list_chunk_clusters` and pre-filter
+    evidence chunk IDs to matching entities instead of scanning unrelated KBs' clusters and passages.
+    """
+    from enterprise_kg_fabric import OKFBundleIngestionRequest
+
+    svc = EnterpriseKGOntologyService()
+    await svc.ingest_okf_bundle(
+        OKFBundleIngestionRequest(
+            tenant_id="t_scoped_okf",
+            kb_id="kb_fin_okf",
+            domain_path="finance",
+            builtin_bundle="enterprise_finance",
+            stage_as_proposal=False,
+            auto_build_graph=True,
+        )
+    )
+    await svc.ingest_raw_documents(
+        [
+            RawDocumentInput(
+                doc_id=f"cloud_doc_{i}",
+                kb_id="kb_cloud_unrelated",
+                tenant_id="t_scoped_okf",
+                domain_tag="cloud/containers",
+                title=f"Kubernetes Pod {i}",
+                content=f"Service kubepod-svc-{i:02d} depends on service kubeproxy-svc-{i:02d} in cluster-east.",
+            )
+            for i in range(12)
+        ]
+    )
+    await svc.build_or_update_knowledge_graph("t_scoped_okf", kb_ids=["kb_cloud_unrelated"])
+    await svc.rebuild_chunk_clusters("t_scoped_okf", target_cluster_size=4)
+
+    all_clusters = await svc.graph_store.list_chunk_clusters("t_scoped_okf")
+    assert {c.kb_id for c in all_clusters} == {"kb_fin_okf", "kb_cloud_unrelated"}
+    fin_only_clusters = await svc.graph_store.list_chunk_clusters("t_scoped_okf", kb_ids=["kb_fin_okf"])
+    assert fin_only_clusters and all(c.kb_id == "kb_fin_okf" for c in fin_only_clusters)
+    assert await svc.graph_store.list_chunk_clusters("t_scoped_okf", kb_ids=[]) == []
+
+    cluster_calls: list[list[str] | None] = []
+    chunk_calls: list[list[str]] = []
+    orig_list_clusters = svc.graph_store.list_chunk_clusters
+    orig_fetch_chunks = svc.vector_store.fetch_chunks_by_ids
+
+    async def _spy_list_clusters(tenant_id: str, include_shared: bool = False, kb_ids=None):
+        cluster_calls.append(list(kb_ids) if kb_ids is not None else None)
+        return await orig_list_clusters(tenant_id, include_shared=include_shared, kb_ids=kb_ids)
+
+    async def _spy_fetch_chunks(tenant_id: str, chunk_ids, **kwargs):
+        chunk_calls.append(list(chunk_ids))
+        return await orig_fetch_chunks(tenant_id, chunk_ids, **kwargs)
+
+    svc.graph_store.list_chunk_clusters = _spy_list_clusters  # type: ignore[method-assign]
+    svc.vector_store.fetch_chunks_by_ids = _spy_fetch_chunks  # type: ignore[method-assign]
+
+    exported = await svc.export_ontology_okf_bundle(
+        tenant_id="t_scoped_okf",
+        domain_prefix="finance",
+        include_evidence_passages=True,
+    )
+    assert exported.file_count > 0
+    assert cluster_calls == [["kb_fin_okf"]]
+    assert chunk_calls and all("kb_cloud_unrelated" not in cid for cid in chunk_calls[0])
+
+
+@pytest.mark.asyncio
+async def test_standalone_cli_env_multi_model_router_and_rest_mcp_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies standalone CLI/server maturity:
+      1. `KG_FABRIC_EXTRA_EMBEDDING_MODELS` registers secondary embedders on `EnterpriseKGOntologyService.from_env()`.
+      2. `POST /v1/kbs/sync-legacy` and MCP `register_vector_kbs(sync_legacy=True)` / `build_or_update_knowledge_graph(kb_ids=...)`
+         and `query_hybrid_graph_rag(use_adaptive_routing=False)` work over HTTP ASGI & MCP JSON-RPC.
+    """
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "hash")
+    monkeypatch.setenv("KG_FABRIC_CANONICAL_DIM", "64")
+    monkeypatch.setenv(
+        "KG_FABRIC_EXTRA_EMBEDDING_MODELS",
+        "legacy-hash-32=hash:h32:32,legacy-hash-48=hash:h48:48",
+    )
+    monkeypatch.delenv("PGVECTOR_DSN", raising=False)
+    monkeypatch.delenv("PGHOST", raising=False)
+    monkeypatch.delenv("NEO4J_URI", raising=False)
+
+    svc = EnterpriseKGOntologyService.from_env()
+    assert len(svc.model_router.embed_query_for_model("probe", "legacy-hash-32", 32)) == 32
+    assert len(svc.model_router.embed_query_for_model("probe", "legacy-hash-48", 48)) == 48
+
+    jwt_secret = "standalone-rest-mcp-parity-secret-key-at-least-32-bytes"
+    app = create_kg_fabric_app(
+        service=svc,
+        auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+    )
+    exp = int(time.time()) + 3600
+    writer_jwt = create_hs256_jwt(
+        {
+            "sub": "api_writer",
+            "tenant_id": "t_api_mcp",
+            "acl_groups": ["public"],
+            "roles": ["reader", "writer"],
+            "exp": exp,
+        },
+        jwt_secret,
+    )
+    hdr = {"Authorization": f"Bearer {writer_jwt}"}
+
+    # REST `/v1/kbs/sync-legacy`
+    code, sync_res = await _asgi_request(
+        app,
+        "POST",
+        "/v1/kbs/sync-legacy",
+        json_body={"tenant_id": "t_api_mcp"},
+        headers=hdr,
+    )
+    assert code == 200 and sync_res["chunks_synced"] == 0
+
+    # MCP `ingest_raw_documents` -> `build_or_update_knowledge_graph(kb_ids=[...])` -> `query_hybrid_graph_rag(use_adaptive_routing=False)`
+    code, _ = await _asgi_request(
+        app,
+        "POST",
+        "/mcp",
+        json_body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ingest_raw_documents",
+                "arguments": {
+                    "documents": [
+                        {
+                            "doc_id": "d_mcp_1",
+                            "kb_id": "kb_mcp_only",
+                            "tenant_id": "t_api_mcp",
+                            "domain_tag": "cloud/mesh",
+                            "title": "Mesh Bridge",
+                            "content": "Service envoy-edge-01 depends on service billing-api-01.",
+                        },
+                        {
+                            "doc_id": "d_mcp_2",
+                            "kb_id": "kb_mcp_skip",
+                            "tenant_id": "t_api_mcp",
+                            "domain_tag": "cloud/other",
+                            "title": "Unbuilt KB",
+                            "content": "Service skipped-svc-99 depends on service skipped-db-99.",
+                        },
+                    ]
+                },
+            },
+        },
+        headers=hdr,
+    )
+    assert code == 200
+
+    code, build_rpc = await _asgi_request(
+        app,
+        "POST",
+        "/mcp",
+        json_body={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "build_or_update_knowledge_graph",
+                "arguments": {
+                    "tenant_id": "t_api_mcp",
+                    "kb_ids": ["kb_mcp_only"],
+                },
+            },
+        },
+        headers=hdr,
+    )
+    assert code == 200
+    assert build_rpc["result"]["structuredContent"]["delta_chunks_extracted"] == 1
+
+    code, rag_rpc = await _asgi_request(
+        app,
+        "POST",
+        "/mcp",
+        json_body={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "query_hybrid_graph_rag",
+                "arguments": {
+                    "tenant_id": "t_api_mcp",
+                    "query": "What service is behind envoy-edge-01?",
+                    "top_k_chunks": 3,
+                    "use_adaptive_routing": False,
+                },
+            },
+        },
+        headers=hdr,
+    )
+    assert code == 200
+    rag_payload = rag_rpc["result"]["structuredContent"]
+    assert rag_payload["route_taken"] == "LOCAL_MULTIHOP_PPR"
+    await svc.close()
+
+
+

@@ -483,7 +483,7 @@ def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvi
         return SemanticFeatureHashEmbeddingProvider(default_dim=default_dim)
     raise ValueError(
         f"Invalid KG_FABRIC_EMBEDDING_PROVIDER='{provider}'. "
-        "Must be one of: hash, gemini, openai, bedrock, sentence_transformers."
+        "Must be one of: hash, gemini, openai, bedrock, ollama, sentence_transformers."
     )
 
 
@@ -599,9 +599,31 @@ class FederatedEmbeddingModelRouter:
         cosine similarity distributions.
     """
 
-    def __init__(self, default_provider: EmbeddingProvider):
+    _KNOWN_ST_ALIASES: dict[str, str] = {
+        "all-minilm-l6-v2": "all-MiniLM-L6-v2",
+        "all-mpnet-base-v2": "all-mpnet-base-v2",
+        "multi-qa-minilm-l6-cos-v1": "multi-qa-MiniLM-L6-cos-v1",
+        "bge-small-en-v1.5": "BAAI/bge-small-en-v1.5",
+        "bge-base-en-v1.5": "BAAI/bge-base-en-v1.5",
+        "bge-large-en-v1.5": "BAAI/bge-large-en-v1.5",
+        "e5-small-v2": "intfloat/e5-small-v2",
+        "e5-base-v2": "intfloat/e5-base-v2",
+        "e5-large-v2": "intfloat/e5-large-v2",
+    }
+    _KNOWN_OLLAMA_MODELS: frozenset[str] = frozenset(
+        {"nomic-embed-text", "mxbai-embed-large", "bge-m3", "snowflake-arctic-embed", "all-minilm"}
+    )
+
+    def __init__(
+        self,
+        default_provider: EmbeddingProvider,
+        *,
+        auto_resolve_known_models: bool = False,
+    ):
         self.default_provider = default_provider
+        self.auto_resolve_known_models = auto_resolve_known_models
         self._providers_by_model: dict[str, tuple[EmbeddingProvider, int]] = {}
+        self._resolve_lock = threading.Lock()
 
     def register_model_provider(
         self,
@@ -610,6 +632,124 @@ class FederatedEmbeddingModelRouter:
         embedding_dim: int,
     ) -> None:
         self._providers_by_model[embedding_model_id] = (provider, embedding_dim)
+
+    @staticmethod
+    def _build_provider_strict(provider_kind: str, model_name: str, dim: int) -> EmbeddingProvider:
+        kind = provider_kind.strip().lower()
+        if kind in {"sentence_transformers", "sentence-transformers", "st", "huggingface", "hf", "local"}:
+            return SentenceTransformerEmbeddingProvider(
+                default_dim=dim, model_name=model_name, fallback_on_error=False
+            )
+        if kind == "ollama":
+            return OllamaEmbeddingProvider(
+                default_dim=dim, model_name=model_name, fallback_on_error=False
+            )
+        if kind == "openai":
+            return OpenAIEmbeddingProvider(
+                default_dim=dim, model_name=model_name, fallback_on_error=False
+            )
+        if kind == "bedrock":
+            return BedrockEmbeddingProvider(
+                default_dim=dim, model_name=model_name, fallback_on_error=False
+            )
+        if kind == "gemini":
+            return GeminiOrFallbackEmbeddingProvider(
+                default_dim=dim, use_live_gemini=True, model_name=model_name
+            )
+        if kind == "hash":
+            return SemanticFeatureHashEmbeddingProvider(default_dim=dim)
+        raise ValueError(
+            f"Unsupported extra embedding provider '{provider_kind}' for model '{model_name}'."
+        )
+
+    def configure_from_env_spec(self, raw_spec: str) -> int:
+        """
+        Registers secondary embedding models from `KG_FABRIC_EXTRA_EMBEDDING_MODELS`.
+        Accepts either JSON (`{"bge-small-en-v1.5": {"provider": "sentence_transformers", "model": "BAAI/bge-small-en-v1.5", "dim": 384}}`)
+        or comma-separated specs (`all-MiniLM-L6-v2=sentence_transformers:all-MiniLM-L6-v2:384,bge-small-en-v1.5=sentence_transformers:BAAI/bge-small-en-v1.5:384`).
+        """
+        spec = raw_spec.strip()
+        if not spec:
+            return 0
+        import json
+
+        registered = 0
+        if spec.startswith("{"):
+            parsed = json.loads(spec)
+            if not isinstance(parsed, dict):
+                raise ValueError("KG_FABRIC_EXTRA_EMBEDDING_MODELS JSON must be an object.")
+            for alias, cfg in parsed.items():
+                if not isinstance(cfg, dict):
+                    raise ValueError(f"Model entry '{alias}' must be an object.")
+                prov_kind = str(cfg["provider"])
+                m_name = str(cfg.get("model") or alias)
+                dim = int(cfg.get("dim", 384))
+                self.register_model_provider(
+                    str(alias), self._build_provider_strict(prov_kind, m_name, dim), dim
+                )
+                registered += 1
+            return registered
+
+        for entry in spec.split(","):
+            part = entry.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(
+                    f"Invalid KG_FABRIC_EXTRA_EMBEDDING_MODELS entry '{part}'. "
+                    "Expected '<model_id>=<provider>:<model_name>[:<dim>]'."
+                )
+            alias, rhs = part.split("=", 1)
+            tokens = rhs.strip().split(":")
+            if len(tokens) < 2:
+                raise ValueError(
+                    f"Invalid provider spec '{rhs}' for '{alias}'. Expected '<provider>:<model_name>[:<dim>]'."
+                )
+            prov_kind = tokens[0].strip()
+            if len(tokens) >= 3 and tokens[-1].strip().isdigit():
+                dim = int(tokens[-1].strip())
+                m_name = ":".join(tokens[1:-1]).strip()
+            else:
+                dim = 384
+                m_name = ":".join(tokens[1:]).strip()
+            self.register_model_provider(
+                alias.strip(), self._build_provider_strict(prov_kind, m_name, dim), dim
+            )
+            registered += 1
+        return registered
+
+    def _try_auto_resolve_provider(
+        self, embedding_model_id: str, embedding_dim: int
+    ) -> tuple[EmbeddingProvider, int] | None:
+        m_clean = embedding_model_id.strip()
+        if not m_clean:
+            return None
+        m_low = m_clean.lower()
+        base_low = m_low.split(":", 1)[0]
+        if m_low.startswith("ollama:"):
+            prov = self._build_provider_strict("ollama", m_clean.split(":", 1)[1], embedding_dim)
+            return (prov, embedding_dim)
+        if base_low in self._KNOWN_OLLAMA_MODELS:
+            prov = self._build_provider_strict("ollama", m_clean, embedding_dim)
+            return (prov, embedding_dim)
+        if m_low in self._KNOWN_ST_ALIASES:
+            prov = self._build_provider_strict(
+                "sentence_transformers", self._KNOWN_ST_ALIASES[m_low], embedding_dim
+            )
+            return (prov, embedding_dim)
+        if any(m_low.startswith(pfx) for pfx in ("baai/", "sentence-transformers/", "intfloat/")):
+            prov = self._build_provider_strict("sentence_transformers", m_clean, embedding_dim)
+            return (prov, embedding_dim)
+        if m_low.startswith("text-embedding-3-") or m_low == "text-embedding-ada-002":
+            prov = self._build_provider_strict("openai", m_clean, embedding_dim)
+            return (prov, embedding_dim)
+        if m_low.startswith("amazon.titan-embed-") or m_low.startswith("cohere.embed-"):
+            prov = self._build_provider_strict("bedrock", m_clean, embedding_dim)
+            return (prov, embedding_dim)
+        if m_low in {"text-embedding-004", "gemini-embedding-001"}:
+            prov = self._build_provider_strict("gemini", m_clean, embedding_dim)
+            return (prov, embedding_dim)
+        return None
 
     def embed_query_for_model(
         self,
@@ -620,6 +760,20 @@ class FederatedEmbeddingModelRouter:
         if embedding_model_id in self._providers_by_model:
             prov, dim = self._providers_by_model[embedding_model_id]
             return prov.embed_text(query_text, dim=dim)
+        if self.auto_resolve_known_models and embedding_model_id:
+            with self._resolve_lock:
+                if embedding_model_id in self._providers_by_model:
+                    prov, dim = self._providers_by_model[embedding_model_id]
+                else:
+                    resolved = self._try_auto_resolve_provider(embedding_model_id, embedding_dim)
+                    if resolved is not None:
+                        self._providers_by_model[embedding_model_id] = resolved
+                        prov, dim = resolved
+                    else:
+                        prov = None  # type: ignore[assignment]
+                        dim = embedding_dim
+            if prov is not None:
+                return prov.embed_text(query_text, dim=dim)
         return self.default_provider.embed_text(query_text, dim=embedding_dim)
 
     def embed_query_for_kb(self, query_text: str, kb: Any) -> list[float]:

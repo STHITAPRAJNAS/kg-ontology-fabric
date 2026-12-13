@@ -95,6 +95,10 @@ class KGFabricMcpServer:
                         "query": {"type": "string", "description": "Natural language question"},
                         "max_graph_hops": {"type": "integer", "default": 2},
                         "top_k_chunks": {"type": "integer", "default": 6},
+                        "use_adaptive_routing": {"type": "boolean", "default": True},
+                        "synthesize_with_llm": {"type": "boolean", "default": False},
+                        "kb_filter": {"type": "array", "items": {"type": "string"}},
+                        "domain_filter": {"type": "array", "items": {"type": "string"}},
                         "as_of_iso": {"type": "string", "description": "Optional ISO timestamp for bi-temporal time-travel"},
                     },
                     "required": ["query"],
@@ -263,6 +267,11 @@ class KGFabricMcpServer:
                     "type": "object",
                     "properties": {
                         "registrations": {"type": "array", "items": {"type": "object"}},
+                        "sync_legacy": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "When True, immediately syncs Reference-Mode pointers (or Copy-Mode rows) for the registered existing pgvector KBs.",
+                        },
                     },
                     "required": ["registrations"],
                 },
@@ -305,6 +314,10 @@ class KGFabricMcpServer:
                         "tenant_id": {"type": "string", "default": "enterprise_default"},
                         "incremental": {"type": "boolean", "default": True},
                         "validate_shacl": {"type": "boolean", "default": True},
+                        "allow_dynamic_emergent": {"type": "boolean", "default": True},
+                        "kb_ids": {"type": "array", "items": {"type": "string"}},
+                        "max_chunks": {"type": "integer"},
+                        "max_chunks_per_kb": {"type": "integer"},
                     },
                 },
             },
@@ -784,7 +797,10 @@ class KGFabricMcpServer:
                 )
 
         if tool_name in {"query_hybrid_graph_rag", "query_graph_rag"}:
-            res = await self.service.query_graph_rag(GraphRAGQueryRequest(**args))
+            if args.get("synthesize_with_llm") and principal is not None:
+                self._enforcer.require_role(principal, "writer")
+            clean_args = {k: v for k, v in args.items() if v is not None}
+            res = await self.service.query_graph_rag(GraphRAGQueryRequest(**clean_args))
             return res.model_dump()
 
         if tool_name == "check_answerable":
@@ -845,7 +861,18 @@ class KGFabricMcpServer:
         if tool_name == "register_vector_kbs":
             regs = [VectorKBRegistration.model_validate(r) for r in args.get("registrations", [])]
             cnt = await self.service.register_vector_kbs_batch(regs)
-            return {"registered_count": cnt}
+            out_reg: dict[str, Any] = {"registered_count": cnt}
+            if args.get("sync_legacy") and regs:
+                synced_total = 0
+                by_t: dict[str, list[str]] = {}
+                for r in regs:
+                    by_t.setdefault(r.tenant_id, []).append(r.kb_id)
+                for tid_k, kids in by_t.items():
+                    synced_total += await self.service.hydrate_from_registered_legacy_kbs(
+                        tenant_id=tid_k, kb_ids=kids
+                    )
+                out_reg["chunks_synced"] = synced_total
+            return out_reg
 
         if tool_name == "ingest_raw_documents":
             docs = [RawDocumentInput.model_validate(d) for d in args.get("documents", [])]
@@ -866,6 +893,12 @@ class KGFabricMcpServer:
                 tenant_id=args.get("tenant_id", "enterprise_default"),
                 incremental=bool(args.get("incremental", True)),
                 validate_shacl=bool(args.get("validate_shacl", True)),
+                allow_dynamic_emergent=bool(args.get("allow_dynamic_emergent", True)),
+                max_chunks=int(args["max_chunks"]) if args.get("max_chunks") is not None else None,
+                kb_ids=list(args["kb_ids"]) if isinstance(args.get("kb_ids"), list) else None,
+                max_chunks_per_kb=(
+                    int(args["max_chunks_per_kb"]) if args.get("max_chunks_per_kb") is not None else None
+                ),
             )
             return report.model_dump()
 
@@ -1183,6 +1216,10 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         tenant_id: str = "enterprise_default",
         max_graph_hops: int = 2,
         top_k_chunks: int = 6,
+        use_adaptive_routing: bool = True,
+        synthesize_with_llm: bool = False,
+        kb_filter: list[str] | None = None,
+        domain_filter: list[str] | None = None,
         as_of_iso: str | None = None,
     ) -> dict[str, Any]:
         """Executes the 4-Path Hybrid GraphRAG pipeline across all pgvector KBs and Neo4j/Neptune."""
@@ -1193,6 +1230,10 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "query": query,
                 "max_graph_hops": max_graph_hops,
                 "top_k_chunks": top_k_chunks,
+                "use_adaptive_routing": use_adaptive_routing,
+                "synthesize_with_llm": synthesize_with_llm,
+                "kb_filter": kb_filter,
+                "domain_filter": domain_filter,
                 "as_of_iso": as_of_iso,
             },
         )
@@ -1342,10 +1383,14 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         )
 
     @fastmcp.tool()
-    async def register_vector_kbs(registrations: list[dict[str, Any]]) -> dict[str, Any]:
-        """Registers one or more vector KBs in the tenant federation registry."""
+    async def register_vector_kbs(
+        registrations: list[dict[str, Any]],
+        sync_legacy: bool = False,
+    ) -> dict[str, Any]:
+        """Registers one or more vector KBs in the tenant federation registry (optionally syncing legacy KB pointers)."""
         return await mcp_engine.call_tool(
-            "register_vector_kbs", {"registrations": registrations}
+            "register_vector_kbs",
+            {"registrations": registrations, "sync_legacy": sync_legacy},
         )
 
     @fastmcp.tool()
@@ -1375,6 +1420,10 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
+        allow_dynamic_emergent: bool = True,
+        kb_ids: list[str] | None = None,
+        max_chunks: int | None = None,
+        max_chunks_per_kb: int | None = None,
     ) -> dict[str, Any]:
         """Builds or incrementally updates the tenant's Knowledge Graph and community cache."""
         return await mcp_engine.call_tool(
@@ -1383,6 +1432,10 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "tenant_id": tenant_id,
                 "incremental": incremental,
                 "validate_shacl": validate_shacl,
+                "allow_dynamic_emergent": allow_dynamic_emergent,
+                "kb_ids": kb_ids,
+                "max_chunks": max_chunks,
+                "max_chunks_per_kb": max_chunks_per_kb,
             },
         )
 
@@ -1620,12 +1673,23 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
     @fastmcp.tool()
     async def export_okf_bundle(
         tenant_id: str = "enterprise_default",
+        domain_prefix: str | None = None,
+        kb_ids: list[str] | None = None,
+        include_evidence_passages: bool = False,
+        include_shared: bool = False,
         list_builtin_only: bool = False,
     ) -> dict[str, Any]:
         """Exports the tenant's ABAC-visible ontology & knowledge graph as an OKF v0.2 Markdown bundle."""
         return await mcp_engine.call_tool(
             "export_okf_bundle",
-            {"tenant_id": tenant_id, "list_builtin_only": list_builtin_only},
+            {
+                "tenant_id": tenant_id,
+                "domain_prefix": domain_prefix,
+                "kb_ids": kb_ids,
+                "include_evidence_passages": include_evidence_passages,
+                "include_shared": include_shared,
+                "list_builtin_only": list_builtin_only,
+            },
         )
 
     return fastmcp
