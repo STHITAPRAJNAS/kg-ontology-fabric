@@ -88,7 +88,8 @@ flowchart LR
 *Modules*: [`../src/enterprise_kg_fabric/adapters/pgvector_store.py`](../src/enterprise_kg_fabric/adapters/pgvector_store.py), [`../src/enterprise_kg_fabric/llama_index_bridge.py`](../src/enterprise_kg_fabric/llama_index_bridge.py), [`../src/enterprise_kg_fabric/pii_redaction.py`](../src/enterprise_kg_fabric/pii_redaction.py), [`../src/enterprise_kg_fabric/catalog_ingestor.py`](../src/enterprise_kg_fabric/catalog_ingestor.py), [`../src/enterprise_kg_fabric/okf_bundles.py`](../src/enterprise_kg_fabric/okf_bundles.py)
 
 1. **Existing `pgvector` KBs (Reference-Only Storage)**:
-   - Register allowlisted tables via `POST /v1/kbs/register`. By default (`KG_FABRIC_EXISTING_KB_STORAGE=reference`), the fabric **does not copy** source text or vectors: it keeps lightweight pointer rows (`chunk_id`, SHA-256 hash, `acl_groups`) and queries each table in its own native embedding space (`384d`–`1536d`), reading and PII-scrubbing passage text by primary key only when needed.
+   - Register allowlisted tables via `POST /v1/kbs/register` (or batch `POST /v1/kbs/register-batch` / MCP `register_vector_kbs(sync_legacy=true)`), and sync incremental delta pointers at any time via `POST /v1/kbs/sync-legacy`. By default (`KG_FABRIC_EXISTING_KB_STORAGE=reference`), the fabric **does not copy** source text or vectors: it keeps lightweight pointer rows (`chunk_id`, SHA-256 hash, `acl_groups` — `611.5 MB` for `2,112,552` pointers vs `8,440.8 MB` physical source tables, a **`92.8%` storage reduction**) and queries each table in its own native embedding space (`384d`–`1536d`), reading and PII-scrubbing passage text by primary key only when needed.
+   - Standalone `kg-fabric serve` deployments automatically encode queries in each legacy KB's native vector space via `KG_FABRIC_EXTRA_EMBEDDING_MODELS` (e.g. `all-MiniLM-L6-v2=sentence_transformers:all-MiniLM-L6-v2:384,bge-small-en-v1.5=sentence_transformers:BAAI/bge-small-en-v1.5:384`) or automatic known-model resolution (`KG_FABRIC_AUTO_RESOLVE_MODELS=true`).
    - If rows are deleted in the source table, the next sync retracts their pointers, cluster memberships, and orphaned graph facts (refusing accidental mass wipes above `KG_FABRIC_MAX_SOURCE_DELETE_FRACTION`, default `50%`).
 2. **Raw & Multimodal Documents**:
    - `POST /v1/documents/ingest` parses Markdown/MediaWiki sections, PDFs/DOCX (IBM Docling), and embedded Markdown/CSV tables.
@@ -168,13 +169,14 @@ docker compose up -d --wait
 ollama pull qwen3:8b
 ollama pull nomic-embed-text
 
-# 2. Configure local Ollama + least-privilege NOBYPASSRLS database role
+# 2. Configure local Ollama + optional secondary legacy KB encoders + NOBYPASSRLS database role
 export OLLAMA_BASE_URL=http://127.0.0.1:11434
 export KG_FABRIC_USE_LIVE_LLM=true
 export KG_FABRIC_LLM_PROVIDER=ollama
 export KG_FABRIC_LLM_MODEL=qwen3:8b
 export KG_FABRIC_EMBEDDING_PROVIDER=ollama
 export KG_FABRIC_EMBEDDING_MODEL=nomic-embed-text
+export KG_FABRIC_EXTRA_EMBEDDING_MODELS="all-MiniLM-L6-v2=sentence_transformers:all-MiniLM-L6-v2:384,bge-small-en-v1.5=sentence_transformers:BAAI/bge-small-en-v1.5:384"
 
 kg-fabric migrate-db --app-role kg_app_user
 kg-fabric serve --host 127.0.0.1 --port 8080
@@ -188,10 +190,23 @@ Once running:
 
 ---
 
-## 5. Known Operational Trade-Offs & Practical Limits
+## 5. Measured Multi-GB Enterprise Proof (`10.24 GB` / `2.12M` Passages / `251` KBs / `3` Models)
 
-- **Per-Chunk Local 8B Extraction vs. Topic Clusters**: Local `nomic-embed-text` embeds at `~80 chunks/s` and `rebuild_chunk_clusters` clusters + summarizes `3,000` chunks in `~46 s`, whereas per-chunk triple extraction on a single local `qwen3:8b` GPU runs at `~0.30–0.68 chunks/s` with `~0.43` CoNLL04 F1 (vs `0.60–0.63` on Claude Haiku). Use topic clusters + OKF/contract/warehouse schemas for instant estate-wide structure, and use `max_chunks_per_kb` or background job batches (or higher-throughput vLLM/hosted models) for prose triple extraction.
-- **Full-Tenant Exports & Scorecards**: Targeted retrieval, discovery, and blast-radius checks (`fetch_concept_usage_subgraph`) run in bounded `O(k)` queries, whereas full-tenant semantic exports (`export.osi.yaml`, unscoped `export.okf.*`) and `audit_kg_quality` load the tenant's active entities/edges (scope OKF exports with `domain_prefix` or `kb_ids` on large graphs).
+To verify how the full system behaves when driven **100% externally through its CLI, REST API, and MCP surfaces** (zero internal Python SDK calls), [`../examples/live_docker_multigb_hotpotqa_federated_benchmark.py`](../examples/live_docker_multigb_hotpotqa_federated_benchmark.py) boots a standalone JWT-authenticated `kg-fabric serve` subprocess under `kg_app_user` (`NOBYPASSRLS`) over:
+- **`2,119,445` real public passages (`10.238 GB` indexed in PostgreSQL 16)** across **`251` KBs** and **`3` incompatible neural embedding models** (`nomic-embed-text` Managed KBs + `all-MiniLM-L6-v2` 384d HNSW Reference KBs + `bge-small-en-v1.5` 384d HNSW Reference KBs), `4` hierarchical OKF domain/subdomain bundles (`T_MGB` + `__shared__`), and a `6`-table SQLite warehouse.
+- **`21,201` Neo4j `:ChunkCluster` centroids** built in `476.4 s` via `POST /v1/clusters/rebuild` after zero-copy MCP pointer federation at **`9,018 rows/s`**.
+- **`n = 60` unmodified public `HotpotQA` validation questions (`30 bridge + 30 comparison`)** where all `591` candidate Wikipedia articles (both gold and 8-per-question hard BM25 distractors) underwent uniform live `qwen3:8b` KG extraction (`3,586` entities, `4,108` edges):
+  - **Supporting-Article Recall@5**: `24.2%` (MCP `search_vector_chunks`) → **`59.2%`** (MCP `query_hybrid_graph_rag`, **`+35` wins / `0` losses**, $p = 5.82 \times 10^{-11}$).
+  - **Both Gold Articles Retrieved (`SupEM@5`)**: `6.7%` (`4/60`) → **`31.7%` (`19/60`, `4.75x`, McNemar $p = 0.000061$)**; when the two hops lived in **different neural embedding models (`n = 40`)**, pure Vector+BM25 scored **`0 / 40` (`0.0%`)** while Hybrid GraphRAG + HippoRAG-2 PPR bridged **`14 / 40` (`35.0%`, $p = 0.000122$)**.
+  - **Live `qwen3:8b` End-to-End Answer Quality**: Exact Match **`26.7%` → `43.3%`** (`+13W / 3L`, McNemar $p = 0.0213$) and Token `F1` **`33.1%` → `56.4%`** (`+21W / 5L`, sign $p = 0.0025$) at identical warm `p50` latency (`1.80 s` vs `1.86 s`), while domain-scoped `GET /v1/ontology/export.okf.zip?domain_prefix=finance` exported and round-tripped in **`1.54 s` with `0` broken links**.
+
+---
+
+## 6. Known Operational Trade-Offs & Practical Limits
+
+- **Per-Chunk Local 8B Extraction vs. Reference Mode + Topic Clusters**: Local `nomic-embed-text` embeds at `63–80 chunks/s`, zero-copy Reference Mode federates existing `pgvector` tables at `9,018 rows/s` (`92.8%` storage reduction), and `POST /v1/clusters/rebuild` clusters `2.12M` vectors in `476 s` (`4,449 vectors/s`). By contrast, per-chunk triple extraction on a single local `qwen3:8b` GPU runs at `~6.4 s` per dense Wikipedia paragraph (`~0.43` CoNLL04 F1 vs `0.60–0.63` on Claude Haiku). In multi-GB estates, keep million-row archival KBs in Reference Mode with `:ChunkCluster` routing, and run KG extraction selectively on active domain KBs (`kb_ids`, `max_chunks_per_kb`) or higher-throughput vLLM/hosted endpoints.
+- **Cold First-Query Cache Warmup on `20k+`-Cluster Tenants**: After rebuilding `21,201` clusters, the very first query loads all cluster centroids from Neo4j and initializes secondary `SentenceTransformer` weights (`~40 s` cold vs `1.80 s` warm `p50`). Call `/v1/discover` once in your container readiness/warmup hook after cluster rebuilds.
+- **Scoped vs. Full-Tenant Exports**: Domain- or KB-scoped OKF exports (`domain_prefix` / `kb_ids`) push filters down to `list_chunk_clusters` and chunk fetches (`1.54 s` inside a `2.12M`-chunk tenant), whereas unscoped full-tenant exports (`export.osi.yaml`, unscoped `export.okf.*`) and `audit_kg_quality` load all active entities and edges of the tenant.
 - **Storage Backend Parity**: PostgreSQL 16 (`pgvector` + `NOBYPASSRLS`) and Neo4j 5 are continuously verified against live Docker containers; Amazon Neptune (`openCypher` SigV4) implements full entity/edge/governance parity and unit tests, except `ChunkCluster` persistence which currently targets Neo4j and the in-memory emulator.
 
-For deeper algorithm internals see [`./architecture_and_explainer_guide.md`](./architecture_and_explainer_guide.md); for full live Ollama benchmark data see [`./ollama_large_corpus_test_setup_and_results.md`](./ollama_large_corpus_test_setup_and_results.md); and for interactive visual exploration open [`./design_and_architecture.html`](./design_and_architecture.html) in a browser.
+For deeper algorithm internals see [`./architecture_and_explainer_guide.md`](./architecture_and_explainer_guide.md); for the `10.24 GB` / `2.12M`-passage `HotpotQA` report see [`./multigb_hotpotqa_benchmark_results.md`](./multigb_hotpotqa_benchmark_results.md); for the 54-article 18-subdomain Ollama report see [`./ollama_large_corpus_test_setup_and_results.md`](./ollama_large_corpus_test_setup_and_results.md); and for interactive visual exploration open [`./design_and_architecture.html`](./design_and_architecture.html) in a browser.

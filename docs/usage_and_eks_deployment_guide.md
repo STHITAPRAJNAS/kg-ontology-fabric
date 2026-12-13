@@ -112,7 +112,7 @@ cd enterprise-kg-ontology-fabric
 # 1. Start local PostgreSQL 16 (pgvector) + Neo4j 5 via Docker Compose
 docker compose up -d --wait
 
-# 2. Initialize/migrate all 7 RLS tables + provision least-privilege NOBYPASSRLS role
+# 2. Initialize/migrate all 9 RLS tables + provision least-privilege NOBYPASSRLS role
 export PGVECTOR_DSN="postgresql://kg_admin:local_dev_only@127.0.0.1:5434/enterprise_kg_fabric"
 export KG_FABRIC_APP_ROLE_PASSWORD="change_me_rls_password"
 kg-fabric migrate-db --app-role kg_app_user
@@ -121,20 +121,25 @@ kg-fabric migrate-db --app-role kg_app_user
 export PGVECTOR_DSN="postgresql://kg_app_user:change_me_rls_password@127.0.0.1:5434/enterprise_kg_fabric"
 export NEO4J_URI="bolt://127.0.0.1:7688"
 export NEO4J_PASSWORD="local_dev_only"
-export KG_FABRIC_EMBEDDING_PROVIDER="sentence_transformers"  # hash | sentence_transformers | gemini | openai | bedrock
+export KG_FABRIC_EMBEDDING_PROVIDER="ollama"                # hash | ollama | sentence_transformers | gemini | openai | bedrock
+export KG_FABRIC_EMBEDDING_MODEL="nomic-embed-text"
+export KG_FABRIC_EXTRA_EMBEDDING_MODELS="all-MiniLM-L6-v2=sentence_transformers:all-MiniLM-L6-v2:384,bge-small-en-v1.5=sentence_transformers:BAAI/bge-small-en-v1.5:384"
 export KG_FABRIC_AUTH_MODE="api_key"                        # none (loopback only) | api_key | jwt | custom
 export KG_FABRIC_API_KEYS="local_dev_api_key_change_me"
 kg-fabric serve --host 127.0.0.1 --port 8080 --enable-sync-worker
 
-# 4. Or launch standalone stdio MCP (19 tools, mcp v2 MCPServer & v1 FastMCP compatible)
+# 4. Or launch standalone stdio MCP (27 tools, HTTP & FastMCP parity)
 kg-fabric mcp --transport stdio
 ```
 
 ### B. Key Production Environment Variables
 | Variable | Values / Format | Purpose |
 | :--- | :--- | :--- |
-| `KG_FABRIC_EMBEDDING_PROVIDER` | `hash` (default) · `sentence_transformers` · `gemini` · `openai` · `bedrock` | Selects chunk & canonical entity embedding provider (`KG_FABRIC_EMBEDDING_MODEL` overrides model name) |
-| `KG_FABRIC_USE_LIVE_LLM` | `false` (default) · `true` | Enables concurrent structured LLM extraction (`KG_FABRIC_LLM_PROVIDER=gemini\|openai\|bedrock`, `KG_FABRIC_LLM_CONCURRENCY=8`), LLM ontology induction, and writer-gated `synthesize_with_llm` |
+| `KG_FABRIC_EMBEDDING_PROVIDER` | `hash` (default) · `ollama` · `sentence_transformers` · `gemini` · `openai` · `bedrock` | Selects primary chunk & canonical entity embedding provider (`KG_FABRIC_EMBEDDING_MODEL` overrides model name) |
+| `KG_FABRIC_EXTRA_EMBEDDING_MODELS` | JSON map or `alias=provider:model[:dim],...` | Registers secondary native query encoders on standalone `kg-fabric serve` (`KG_FABRIC_AUTO_RESOLVE_MODELS=true` also auto-resolves known HuggingFace/Ollama/OpenAI/Bedrock/Gemini model IDs) |
+| `KG_FABRIC_EXISTING_KB_STORAGE` | `reference` (default) · `copy` | `reference` stores lightweight pointer rows (`92.8%` payload reduction at 2.1M rows) and queries legacy `pgvector` tables in place; sync deltas via `POST /v1/kbs/sync-legacy` or MCP `register_vector_kbs(sync_legacy=true)` |
+| `KG_FABRIC_FANOUT_MAX_KBS` | Integer (`16` default, `0` = all) | Routes queries via Neo4j `:ChunkCluster` centroids to the best-matching KBs per model family |
+| `KG_FABRIC_USE_LIVE_LLM` | `false` (default) · `true` | Enables concurrent structured LLM extraction (`KG_FABRIC_LLM_PROVIDER=ollama\|anthropic\|gemini\|openai\|bedrock`, `KG_FABRIC_LLM_CONCURRENCY=8`), LLM ontology induction, and writer-gated `synthesize_with_llm` |
 | `KG_FABRIC_AUTH_MODE` | `none` (loopback only) · `api_key` · `jwt` · `custom` | Pure-ASGI authentication mode (unknown values fail closed) |
 | `KG_FABRIC_JWT_SECRET` / `KG_FABRIC_JWKS_URL` | `>=32B` HS256 secret **or** OIDC JWKS URL + `KG_FABRIC_JWT_ISSUER` + `KG_FABRIC_JWT_AUDIENCE` | Verifies tenant-scoped & platform-admin JWTs (non-blocking `to_thread` JWKS fetch) |
 | `KG_FABRIC_ALLOWED_LEGACY_TABLES` | Comma-separated `schema.table` globs (e.g. `public.legacy_*`) | Fail-closed allowlist required before reading physical `EXISTING_PGVECTOR_KB` tables |
