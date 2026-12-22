@@ -12,7 +12,13 @@ from .models import (
     EnterpriseCompiledTBox,
     ExtractedEntityMention,
     ExtractedRelationTriple,
+    HeldFactRecord,
     VectorChunkRecord,
+)
+from .provenance_verifier import (
+    QuoteProvenanceVerifier,
+    build_source_locator_from_chunk_span,
+    strip_contextual_prefix,
 )
 
 # Reuse AsyncCircuitBreaker from the user's published `agentic-composite-memory` SDK when installed
@@ -69,6 +75,7 @@ class _LLMStructuredTriple(BaseModel):
     predicate: str
     object: str
     object_class: str
+    evidence_quote: str = ""
     confidence: float = 0.90
     qualifiers: dict[str, Any] = Field(default_factory=dict)
 
@@ -104,8 +111,12 @@ class StructuredLLMExtractorAdapter:
         fallback_extractor: LlamaIndexSchemaAndDynamicExtractor | None = None,
         ollama_base_url: str | None = None,
         ollama_timeout_sec: float = 120.0,
+        default_verifier_mode: str | None = None,
     ):
         self.provider = provider
+        self.default_verifier_mode = (
+            default_verifier_mode or os.environ.get("KG_FABRIC_VERIFIER_MODE", "exact")
+        ).strip().lower() or "exact"
         if provider == "anthropic":
             default_model = "claude-haiku-5-5"
         elif provider == "ollama":
@@ -193,8 +204,11 @@ class StructuredLLMExtractorAdapter:
         return (
             "Extract factual knowledge graph triples with optional N-ary qualifiers "
             "(condition, approved_by) strictly using these ontology classes and predicates.\n"
+            "For every triple, set `evidence_quote` to the exact verbatim sentence or clause copied "
+            "character-for-character from the text that proves the relation.\n"
             'Return ONLY valid JSON matching: {"triples": [{"subject": str, "subject_class": str, '
-            '"predicate": str, "object": str, "object_class": str, "confidence": float, "qualifiers": {}}]}.\n'
+            '"predicate": str, "object": str, "object_class": str, "evidence_quote": str, '
+            '"confidence": float, "qualifiers": {}}]}.\n'
             f"{self._ontology_brief(tbox)}\n\n"
             f"Text:\n{chunk.text}"
         )
@@ -249,9 +263,17 @@ class StructuredLLMExtractorAdapter:
                         "predicate": {"type": "string"},
                         "object": {"type": "string"},
                         "object_class": {"type": "string"},
+                        "evidence_quote": {"type": "string"},
                         "confidence": {"type": "number"},
                     },
-                    "required": ["subject", "subject_class", "predicate", "object", "object_class"],
+                    "required": [
+                        "subject",
+                        "subject_class",
+                        "predicate",
+                        "object",
+                        "object_class",
+                        "evidence_quote",
+                    ],
                     "additionalProperties": False,
                 },
             }
@@ -273,7 +295,7 @@ class StructuredLLMExtractorAdapter:
                 "stream": False,
                 "think": False,
                 "format": self._OLLAMA_EXTRACTION_SCHEMA,
-                "options": {"temperature": 0.0, "num_predict": 1024, "repeat_penalty": 1.05},
+                "options": {"temperature": 0.0, "num_predict": 2048, "repeat_penalty": 1.05},
                 "messages": [
                     {"role": "system", "content": "You are a strict Knowledge Graph triple extractor."},
                     {"role": "user", "content": self._build_extraction_prompt(chunk, tbox)},
@@ -356,9 +378,21 @@ class StructuredLLMExtractorAdapter:
         chunk: VectorChunkRecord,
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
+        verifier_mode: str | None = None,
     ) -> ChunkExtractionResult:
+        eff_verifier = (verifier_mode or self.default_verifier_mode or "exact").strip().lower()
+        verifier = QuoteProvenanceVerifier(mode=eff_verifier)
         nary_qualifiers = self.extract_nary_qualifiers(chunk.text)
         base_result: ChunkExtractionResult | None = None
+
+        # Zero-model fast path: files parsed deterministically (Code AST, CSV tables, structured specs)
+        # require zero AI model calls!
+        if chunk.metadata.get("zero_model_parsed") is True:
+            det_only = self.fallback.extract_from_chunk(
+                chunk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
+            )
+            det_only.acl_groups = list(chunk.acl_groups)
+            return det_only
 
         live_caller = None
         if self.use_live_llm and self.circuit_breaker.state != "OPEN":
@@ -379,22 +413,46 @@ class StructuredLLMExtractorAdapter:
                 self.circuit_breaker.record_success()
                 entities: list[ExtractedEntityMention] = []
                 triples: list[ExtractedRelationTriple] = []
-                text_low = chunk.text.lower()
+                held_triples: list[HeldFactRecord] = []
                 for t in payload.triples:
-                    if t.subject.strip().lower() == t.object.strip().lower() or not (
-                        _is_grounded_entity_name(t.subject, text_low)
-                        and _is_grounded_entity_name(t.object, text_low)
-                    ):
-                        continue  # placeholder or invented endpoint: not a fact about this passage
                     s_cls = tbox.resolve_class(t.subject_class)
                     o_cls = tbox.resolve_class(t.object_class)
                     pred = tbox.resolve_predicate(t.predicate)
+                    v_out = verifier.verify_triple(
+                        chunk=chunk,
+                        subject_name=t.subject,
+                        subject_class=s_cls,
+                        predicate=pred,
+                        object_name=t.object,
+                        object_class=o_cls,
+                        evidence_quote=t.evidence_quote,
+                        tbox=tbox,
+                        allow_dynamic_emergent=allow_dynamic_emergent,
+                        is_deterministic=False,
+                    )
+                    if not v_out.verified:
+                        held_triples.append(
+                            verifier.build_held_record(
+                                chunk=chunk,
+                                subject_name=t.subject,
+                                subject_class=s_cls,
+                                predicate=pred,
+                                object_name=t.object,
+                                object_class=o_cls,
+                                evidence_quote=t.evidence_quote,
+                                confidence=t.confidence,
+                                verifier_mode=eff_verifier,
+                                outcome=v_out,
+                            )
+                        )
+                        continue
                     entities.append(
                         ExtractedEntityMention(
                             surface_name=t.subject,
                             proposed_class=s_cls,
                             confidence=t.confidence,
                             is_novel_class=(s_cls not in tbox.classes),
+                            source_locator=v_out.locator,
                         )
                     )
                     entities.append(
@@ -403,9 +461,12 @@ class StructuredLLMExtractorAdapter:
                             proposed_class=o_cls,
                             confidence=t.confidence,
                             is_novel_class=(o_cls not in tbox.classes),
+                            source_locator=v_out.locator,
                         )
                     )
                     merged_q = {**nary_qualifiers, **t.qualifiers}
+                    if v_out.locator is not None:
+                        merged_q["source_locator"] = v_out.locator.model_dump(exclude_none=True)
                     triples.append(
                         ExtractedRelationTriple(
                             subject_name=t.subject,
@@ -413,10 +474,11 @@ class StructuredLLMExtractorAdapter:
                             predicate=pred,
                             object_name=t.object,
                             object_class=o_cls,
-                            evidence_snippet=chunk.text[:220],
+                            evidence_snippet=(v_out.matched_quote or chunk.text)[:300],
                             confidence=t.confidence,
                             qualifiers=merged_q,
                             is_novel_predicate=(pred not in tbox.relations),
+                            source_locator=v_out.locator,
                         )
                     )
                 base_result = ChunkExtractionResult(
@@ -425,6 +487,7 @@ class StructuredLLMExtractorAdapter:
                     acl_groups=list(chunk.acl_groups),
                     entities=entities,
                     triples=triples,
+                    held_triples=held_triples,
                 )
                 if chunk.metadata.get("structured_entities") or chunk.metadata.get("structured_triples"):
                     det = self.fallback.extract_from_chunk(
@@ -442,8 +505,20 @@ class StructuredLLMExtractorAdapter:
                 chunk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
             )
             base_result.acl_groups = list(chunk.acl_groups)
-            if nary_qualifiers:
-                for tr in base_result.triples:
+            body_text, _ = strip_contextual_prefix(chunk.text)
+            for tr in base_result.triples:
+                if tr.source_locator is None and body_text:
+                    idx = body_text.find(tr.evidence_snippet[:80]) if tr.evidence_snippet else -1
+                    s0 = max(0, idx)
+                    s1 = min(len(body_text), s0 + max(len(tr.evidence_snippet), 1))
+                    tr.source_locator = build_source_locator_from_chunk_span(chunk, body_text, s0, s1)
+                if tr.source_locator is not None:
+                    tr.qualifiers = {
+                        **nary_qualifiers,
+                        "source_locator": tr.source_locator.model_dump(exclude_none=True),
+                        **tr.qualifiers,
+                    }
+                elif nary_qualifiers:
                     tr.qualifiers = {**nary_qualifiers, **tr.qualifiers}
 
         return base_result
@@ -585,20 +660,51 @@ class StructuredLLMExtractorAdapter:
             )
         return await asyncio.to_thread(self.generate_text_sync, prompt, system_prompt)
 
+    def _call_extract_sync(
+        self,
+        chunk: VectorChunkRecord,
+        tbox: EnterpriseCompiledTBox,
+        allow_dynamic_emergent: bool = True,
+        verifier_mode: str | None = None,
+    ) -> ChunkExtractionResult:
+        import inspect
+
+        params = inspect.signature(self.extract_from_chunk).parameters
+        if "verifier_mode" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return self.extract_from_chunk(
+                chunk,
+                tbox=tbox,
+                allow_dynamic_emergent=allow_dynamic_emergent,
+                verifier_mode=verifier_mode,
+            )
+        return self.extract_from_chunk(
+            chunk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
+        )
+
     async def extract_from_chunk_async(
         self,
         chunk: VectorChunkRecord,
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
+        verifier_mode: str | None = None,
     ) -> ChunkExtractionResult:
         import asyncio
 
-        if self.use_live_llm:
+        if self.use_live_llm and chunk.metadata.get("zero_model_parsed") is not True:
             return await asyncio.to_thread(
-                self.extract_from_chunk, chunk, tbox, allow_dynamic_emergent
+                self._call_extract_sync,
+                chunk,
+                tbox,
+                allow_dynamic_emergent,
+                verifier_mode,
             )
-        return self.extract_from_chunk(
-            chunk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
+        return self._call_extract_sync(
+            chunk,
+            tbox=tbox,
+            allow_dynamic_emergent=allow_dynamic_emergent,
+            verifier_mode=verifier_mode,
         )
 
     async def extract_batch_async(
@@ -607,6 +713,7 @@ class StructuredLLMExtractorAdapter:
         tbox: EnterpriseCompiledTBox,
         max_concurrency: int = 8,
         allow_dynamic_emergent: bool = True,
+        verifier_mode: str | None = None,
     ) -> list[tuple[VectorChunkRecord, ChunkExtractionResult | Exception]]:
         """
         Bounded-concurrency non-blocking chunk extraction (`asyncio.Semaphore` + `asyncio.to_thread`).
@@ -621,8 +728,11 @@ class StructuredLLMExtractorAdapter:
             results: list[tuple[VectorChunkRecord, ChunkExtractionResult | Exception]] = []
             for chk in chunks:
                 try:
-                    res = self.extract_from_chunk(
-                        chk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
+                    res = self._call_extract_sync(
+                        chk,
+                        tbox=tbox,
+                        allow_dynamic_emergent=allow_dynamic_emergent,
+                        verifier_mode=verifier_mode,
                     )
                     results.append((chk, res))
                 except Exception as exc:
@@ -637,7 +747,10 @@ class StructuredLLMExtractorAdapter:
             async with sem:
                 try:
                     res = await self.extract_from_chunk_async(
-                        chk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
+                        chk,
+                        tbox=tbox,
+                        allow_dynamic_emergent=allow_dynamic_emergent,
+                        verifier_mode=verifier_mode,
                     )
                     return chk, res
                 except Exception as exc:

@@ -318,6 +318,10 @@ class EnterpriseCompiledTBox(BaseModel):
 
     tenant_id: str = "enterprise_default"
     version: str = "1.0.0"
+    extraction_schema_epoch: str = Field(
+        default="1.0.0",
+        description="Monotonic schema compatibility epoch for chunk watermarks; only increments on breaking ontology changes, decoupling routine metadata/additive TBox edits from global re-extraction.",
+    )
     induced_from_kb_count: int = 0
     sampled_centroid_chunks: int = 0
     total_corpus_chunks: int = 0
@@ -337,6 +341,68 @@ class EnterpriseCompiledTBox(BaseModel):
         return self.relation_alias_to_canonical.get(norm, norm)
 
 
+class VerifierMode(str, Enum):
+    """Proof-before-output fact verification modes (`exact`, `fuzzy`, `off`)."""
+
+    EXACT = "exact"
+    FUZZY = "fuzzy"
+    OFF = "off"
+
+
+class SourceLocator(BaseModel):
+    """Fine-grained sub-chunk source provenance coordinates across text, tables, code, and media."""
+
+    doc_id: str = ""
+    chunk_id: str = ""
+    char_start: int | None = None
+    char_end: int | None = None
+    line_start: int | None = None
+    line_end: int | None = None
+    page_number: int | None = None
+    slide_number: int | None = None
+    sheet_name: str = ""
+    row_index: int | None = None
+    cell_ref: str = ""
+    symbol_path: str = ""
+    media_t_start_ms: int | None = None
+    media_t_end_ms: int | None = None
+
+
+class HeldFactStatus(str, Enum):
+    """Lifecycle state of an unverified or out-of-schema triple in the `held` quarantine."""
+
+    HELD = "HELD"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class HeldFactRecord(BaseModel):
+    """Quarantined (`held`) triple that failed proof-before-output quote or schema verification."""
+
+    held_id: str
+    tenant_id: str = "enterprise_default"
+    kb_id: str
+    doc_id: str = ""
+    chunk_id: str
+    subject_name: str
+    subject_class: str
+    predicate: str
+    object_name: str
+    object_class: str
+    evidence_quote: str = ""
+    confidence: float = 0.0
+    verifier_mode: str = "exact"
+    hold_reason: str
+    match_similarity: float = 0.0
+    source_locator: SourceLocator | None = None
+    acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    status: HeldFactStatus = HeldFactStatus.HELD
+    reviewed_by: str | None = None
+    review_note: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class ExtractedEntityMention(BaseModel):
     """Raw entity extracted from a chunk by LlamaIndex Schema/Dynamic Path Extractor."""
 
@@ -347,6 +413,7 @@ class ExtractedEntityMention(BaseModel):
     attributes: dict[str, Any] = Field(default_factory=dict)
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
     is_novel_class: bool = False
+    source_locator: SourceLocator | None = None
 
 
 class ExtractedRelationTriple(BaseModel):
@@ -361,6 +428,7 @@ class ExtractedRelationTriple(BaseModel):
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
     t_valid: str = Field(default_factory=utc_now_iso)
     is_novel_predicate: bool = False
+    source_locator: SourceLocator | None = None
     qualifiers: dict[str, Any] = Field(
         default_factory=dict,
         description="N-ary reified claim qualifiers e.g. {'condition': 'latency > 200ms', 'approved_by': 'vp_sre'}",
@@ -373,6 +441,7 @@ class ChunkExtractionResult(BaseModel):
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     entities: list[ExtractedEntityMention] = Field(default_factory=list)
     triples: list[ExtractedRelationTriple] = Field(default_factory=list)
+    held_triples: list[HeldFactRecord] = Field(default_factory=list)
 
 
 class KGEntityNode(BaseModel):
@@ -439,6 +508,7 @@ class KBWatermarkState(BaseModel):
     chunk_id: str
     content_sha256: str
     tbox_version: str
+    extraction_version: str = "ext-v1"
     last_indexed_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -473,6 +543,79 @@ class KGGraphBuildReport(BaseModel):
     active_edges_upserted: int
     superseded_bitemporal_edges_closed: int
     shacl_conformance_passed: bool
+    saga_id: str = ""
+    idempotency_hit: bool = False
+    extraction_version: str = "ext-v1"
+    verifier_mode: str = "exact"
+    verified_facts_accepted: int = 0
+    held_facts_quarantined: int = 0
+
+
+class GraphBuildSagaStage(str, Enum):
+    """Durable cross-store checkpoint stages for graph build sagas (PostgreSQL + OpenCypher graph)."""
+
+    PLANNED = "PLANNED"
+    PROVENANCE_RETRACTED = "PROVENANCE_RETRACTED"
+    GRAPH_UPSERTED = "GRAPH_UPSERTED"
+    ENTITY_EMBEDDINGS_SYNCED = "ENTITY_EMBEDDINGS_SYNCED"
+    WATERMARKS_COMMITTED = "WATERMARKS_COMMITTED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    COMPENSATED = "COMPENSATED"
+    RECONCILED_FORWARD = "RECONCILED_FORWARD"
+
+
+class GraphBuildSagaRecord(BaseModel):
+    """Durable saga state enabling idempotent retries and crash reconciliation across Postgres + Neo4j/Neptune."""
+
+    saga_id: str
+    tenant_id: str
+    idempotency_key: str
+    stage: GraphBuildSagaStage = GraphBuildSagaStage.PLANNED
+    tbox_version: str = "1.0.0"
+    extraction_schema_epoch: str = "1.0.0"
+    extraction_version: str = "ext-v1"
+    affected_chunks: list[dict[str, str]] = Field(default_factory=list)
+    succeeded_chunks: list[dict[str, str]] = Field(default_factory=list)
+    retracted_chunk_ids: list[str] = Field(default_factory=list)
+    pre_existing_entity_ids: list[str] = Field(default_factory=list)
+    upserted_entity_ids: list[str] = Field(default_factory=list)
+    report: KGGraphBuildReport | None = None
+    failed_at_stage: str | None = None
+    error: str | None = None
+    reconciliation_action: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class OntologyCompatibilityMode(str, Enum):
+    """Classification of ontology evolution impact on existing chunk extraction watermarks."""
+
+    COMPATIBLE_NO_REBUILD = "COMPATIBLE_NO_REBUILD"
+    ADDITIVE_TARGETED = "ADDITIVE_TARGETED"
+    BREAKING_GLOBAL = "BREAKING_GLOBAL"
+
+
+class OntologyCompatibilityReport(BaseModel):
+    """Assessment decoupling TBox vocabulary edits from blanket corpus re-extraction."""
+
+    tenant_id: str = "enterprise_default"
+    old_tbox_version: str
+    new_tbox_version: str
+    old_schema_epoch: str
+    new_schema_epoch: str
+    compatibility_mode: OntologyCompatibilityMode
+    reason: str
+    added_classes: list[str] = Field(default_factory=list)
+    added_relations: list[str] = Field(default_factory=list)
+    added_aliases: list[str] = Field(default_factory=list)
+    breaking_removed_classes: list[str] = Field(default_factory=list)
+    breaking_removed_relations: list[str] = Field(default_factory=list)
+    narrowed_predicates: list[str] = Field(default_factory=list)
+    targeted_domain_paths: list[str] = Field(default_factory=list)
+    targeted_kb_ids: list[str] = Field(default_factory=list)
+    targeted_lexical_terms: list[str] = Field(default_factory=list)
+    watermarks_invalidated: int = 0
 
 
 class QueryRouteDecision(str, Enum):
@@ -543,11 +686,25 @@ class RetrievedGraphFact(BaseModel):
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
 
 
+class QueryRouteExplanation(BaseModel):
+    """Measurable route decision metadata with confidence score, matched features, and safe-fallback trace."""
+
+    selected_route: QueryRouteDecision
+    candidate_route: QueryRouteDecision
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    reason: str = ""
+    matched_signals: list[str] = Field(default_factory=list)
+    route_scores: dict[str, float] = Field(default_factory=dict)
+    fallback_applied: bool = False
+    cost_tier: str = "medium"
+
+
 class GraphRAGQueryResponse(BaseModel):
     query: str
     tenant_id: str
     tbox_version: str
     route_taken: QueryRouteDecision = QueryRouteDecision.LOCAL_MULTIHOP_PPR
+    route_explanation: QueryRouteExplanation | None = None
     synthesized_answer: str
     generated_opencypher_query: str
     opencypher_results: list[dict[str, Any]] = Field(default_factory=list)

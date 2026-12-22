@@ -318,6 +318,14 @@ class KGFabricMcpServer:
                         "kb_ids": {"type": "array", "items": {"type": "string"}},
                         "max_chunks": {"type": "integer"},
                         "max_chunks_per_kb": {"type": "integer"},
+                        "idempotency_key": {"type": "string"},
+                        "extraction_version": {"type": "string"},
+                        "verifier_mode": {
+                            "type": "string",
+                            "enum": ["exact", "fuzzy", "off"],
+                            "default": "exact",
+                        },
+                        "reconcile_sagas_first": {"type": "boolean", "default": False},
                     },
                 },
             },
@@ -889,15 +897,27 @@ class KGFabricMcpServer:
             return report.model_dump()
 
         if tool_name == "build_or_update_knowledge_graph":
+            t_id = args.get("tenant_id", "enterprise_default")
+            if args.get("reconcile_sagas_first"):
+                await self.service.reconcile_build_sagas(tenant_id=t_id)
             report = await self.service.build_or_update_knowledge_graph(
-                tenant_id=args.get("tenant_id", "enterprise_default"),
+                tenant_id=t_id,
                 incremental=bool(args.get("incremental", True)),
                 validate_shacl=bool(args.get("validate_shacl", True)),
                 allow_dynamic_emergent=bool(args.get("allow_dynamic_emergent", True)),
-                max_chunks=int(args["max_chunks"]) if args.get("max_chunks") is not None else None,
+                max_chunks=int(args["max_chunks"]) if args.get("max_chunks") is not None else 0,
                 kb_ids=list(args["kb_ids"]) if isinstance(args.get("kb_ids"), list) else None,
                 max_chunks_per_kb=(
                     int(args["max_chunks_per_kb"]) if args.get("max_chunks_per_kb") is not None else None
+                ),
+                idempotency_key=(
+                    str(args["idempotency_key"]) if args.get("idempotency_key") else None
+                ),
+                extraction_version=(
+                    str(args["extraction_version"]) if args.get("extraction_version") else None
+                ),
+                verifier_mode=(
+                    str(args["verifier_mode"]) if args.get("verifier_mode") else None
                 ),
             )
             return report.model_dump()
@@ -1424,8 +1444,12 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         kb_ids: list[str] | None = None,
         max_chunks: int | None = None,
         max_chunks_per_kb: int | None = None,
+        idempotency_key: str | None = None,
+        extraction_version: str | None = None,
+        verifier_mode: str | None = None,
+        reconcile_sagas_first: bool = False,
     ) -> dict[str, Any]:
-        """Builds or incrementally updates the tenant's Knowledge Graph and community cache."""
+        """Builds or incrementally updates the tenant's Knowledge Graph via durable cross-store sagas."""
         return await mcp_engine.call_tool(
             "build_or_update_knowledge_graph",
             {
@@ -1436,6 +1460,10 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "kb_ids": kb_ids,
                 "max_chunks": max_chunks,
                 "max_chunks_per_kb": max_chunks_per_kb,
+                "idempotency_key": idempotency_key,
+                "extraction_version": extraction_version,
+                "verifier_mode": verifier_mode,
+                "reconcile_sagas_first": reconcile_sagas_first,
             },
         )
 

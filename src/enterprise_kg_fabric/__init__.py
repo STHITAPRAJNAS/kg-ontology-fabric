@@ -10,7 +10,11 @@ from .adapters import (
     get_rls_app_role_ddl,
     validate_legacy_table_access,
 )
-from .adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
+from .adaptive_router import (
+    DEFAULT_ROUTER_EVAL_SUITE,
+    AdaptiveQueryRouter,
+    PluggableCrossEncoderReranker,
+)
 from .api import API_VERSION as __version__
 from .api import create_kg_fabric_app, create_kg_fabric_app_from_env
 from .auth import (
@@ -88,6 +92,16 @@ from .domain_packs import (
 from .entity_resolution import CrossKBEntityResolver, SiblingCollisionGuard
 from .eval_harness import GraphRAGEvaluationHarness
 from .graph_analytics import GraphAnalyticsEngine
+from .graph_serializers import (
+    SUPPORTED_GRAPH_EXPORT_FORMATS,
+    filter_graph_for_export,
+    serialize_graphml,
+    serialize_jsonld,
+    serialize_knowledge_graph,
+    serialize_mermaid,
+    serialize_neo4j_csv_bundle,
+    serialize_property_graph_json,
+)
 from .llama_index_bridge import (
     LlamaIndexHierarchicalNodeParser,
     LlamaIndexSchemaAndDynamicExtractor,
@@ -114,9 +128,13 @@ from .models import (
     ExtractionAndERQualityMetrics,
     GlobalCommunitySearchRequest,
     GlobalCommunitySearchResponse,
+    GraphBuildSagaRecord,
+    GraphBuildSagaStage,
     GraphRAGQueryRequest,
     GraphRAGQueryResponse,
     GraphTopologyQualityMetrics,
+    HeldFactRecord,
+    HeldFactStatus,
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
@@ -125,6 +143,8 @@ from .models import (
     KGRelationEdge,
     OntologyAuditEntry,
     OntologyClassDef,
+    OntologyCompatibilityMode,
+    OntologyCompatibilityReport,
     OntologyConceptReviewRequest,
     OntologyInductionReport,
     OntologyRelationDef,
@@ -134,11 +154,13 @@ from .models import (
     PPRSearchResponse,
     QualityIssueFinding,
     QueryRouteDecision,
+    QueryRouteExplanation,
     RawDocumentInput,
     ReadOnlyCypherSearchRequest,
     ReadOnlyCypherSearchResponse,
     RetrievedChunkContext,
     RetrievedGraphFact,
+    SourceLocator,
     SubgraphSearchRequest,
     SubgraphSearchResponse,
     SyncJobRecord,
@@ -147,11 +169,17 @@ from .models import (
     VectorChunkRecord,
     VectorKBColumnMapping,
     VectorKBRegistration,
+    VerifierMode,
     domain_matches_filter,
     normalize_domain_path,
 )
 from .multimodal_ingestor import MultimodalDocumentIngestor
 from .ontology_inducer import AutomatedOntologyInducer, OWLSHACLCompiler
+from .provenance_verifier import (
+    QuoteProvenanceVerifier,
+    TripleVerificationOutcome,
+    strip_contextual_prefix,
+)
 from .pii_redaction import (
     PIIDetectionSpan,
     PIIRedactionMode,
@@ -161,6 +189,15 @@ from .pii_redaction import (
 from .quality_auditor import KGQualityAuditor
 from .rag_engine import EnterpriseHybridGraphRAGEngine
 from .service import EnterpriseKGOntologyService
+from .services import (
+    ClusterIndexSyncContract,
+    GraphIngestionAndBuildService,
+    GraphQueryAndRetrievalService,
+    IngestionAndBuildContract,
+    OntologyGovernanceContract,
+    OntologyGovernanceService,
+    ServiceSecurityGuard,
+)
 from .vector_clustering import (
     BedrockEmbeddingProvider,
     EmbeddingProvider,
@@ -254,6 +291,34 @@ __all__ = [
     "OntologyStatus",
     "KBSourceType",
     "QueryRouteDecision",
+    "QueryRouteExplanation",
+    "GraphBuildSagaStage",
+    "GraphBuildSagaRecord",
+    "OntologyCompatibilityMode",
+    "OntologyCompatibilityReport",
+    "VerifierMode",
+    "SourceLocator",
+    "HeldFactStatus",
+    "HeldFactRecord",
+    "QuoteProvenanceVerifier",
+    "TripleVerificationOutcome",
+    "strip_contextual_prefix",
+    "SUPPORTED_GRAPH_EXPORT_FORMATS",
+    "filter_graph_for_export",
+    "serialize_knowledge_graph",
+    "serialize_property_graph_json",
+    "serialize_jsonld",
+    "serialize_graphml",
+    "serialize_neo4j_csv_bundle",
+    "serialize_mermaid",
+    "DEFAULT_ROUTER_EVAL_SUITE",
+    "OntologyGovernanceService",
+    "GraphIngestionAndBuildService",
+    "GraphQueryAndRetrievalService",
+    "OntologyGovernanceContract",
+    "IngestionAndBuildContract",
+    "ClusterIndexSyncContract",
+    "ServiceSecurityGuard",
     "VectorKBColumnMapping",
     "VectorKBRegistration",
     "RawDocumentInput",

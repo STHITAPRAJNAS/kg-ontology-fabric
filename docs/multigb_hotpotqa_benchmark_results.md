@@ -7,6 +7,12 @@ This report documents the live end-to-end scale, retrieval, multi-hop QA, securi
 * **Run ID / Wall-Clock Elapsed**: `7abb1f` / `6,208.6 s` (`1 h 43 m 29 s`)
 * **Hardware**: Single local workstation with NVIDIA GeForce RTX 3080 (`10 GB` VRAM running Ollama `qwen3:8b` Q4_K_M + `nomic-embed-text` F16), CPU `SentenceTransformers` (`all-MiniLM-L6-v2` + `BAAI/bge-small-en-v1.5`), Docker PostgreSQL 16 (`pgvector`), and Docker Neo4j 5.
 
+> [!IMPORTANT]
+> **Scope & Claim Distinction — Selective Graph Enrichment over a `2.12M`-Passage Federated Vector Estate**:
+> In this `10.238 GB` (`2,119,445`-passage) benchmark, **`591` shuffled candidate Wikipedia articles (`686` chunks: 100% of gold + adversarial BM25 distractor context articles across the `60` evaluated `HotpotQA` questions) underwent live `qwen3:8b` Knowledge Graph extraction**, while the remaining **`2,118,759` Wikipedia and MS MARCO passages served as an unextracted, zero-copy federated multi-model vector haystack** routed via `21,201` Neo4j `:ChunkCluster` centroids.
+> * **What this proves**: Selective KG construction on active domain KBs + zero-copy Reference-Mode federation over `2.12M` multi-model archival vector passages delivers **`4.75x` higher multi-hop `SupEM@5` (`6.67% -> 31.67%`, McNemar $p = 0.000061$; cross-model `0.00% -> 35.00%`)** at identical `~1.80 s` warm `p50` latency without copying or re-embedding legacy vector tables.
+> * **What this does NOT claim**: It is **not** a claim of LLM graph extraction across `2.12M` passages (which would require ~150 GPU-days at `~6.4 s/chunk` on a single desktop 8B GPU). For expanded held-out validation + **unseen-KB (`0%` KG-extracted) non-regression** + **`--role query --warmup` readiness (`GET /readyz`)**, see [`examples/live_docker_unseen_kb_and_warmup_benchmark.py`](../examples/live_docker_unseen_kb_and_warmup_benchmark.py); for public **`Re-DocRED` document-level quote verification (`--verifier exact` + `held` quarantine)**, see [`examples/benchmark_redocred_and_zero_model_verification.py`](../examples/benchmark_redocred_and_zero_model_verification.py).
+
 ---
 
 ## 1. Executive Summary
@@ -135,8 +141,9 @@ Across all `60` questions, Hybrid GraphRAG recorded **`0` retrieval losses** on 
 
 Running 100% black-box through `kg-fabric serve` over `10.24 GB` and `251` KBs exposed four concrete operational characteristics that enterprise operators should plan around:
 
-1. **Cold First-Query Initialization (`40.3 s` on First `discover_knowledge` Call vs `1.80 s` Warm `p50`)**:
-   - Immediately after `POST /v1/clusters/rebuild` wrote `21,201` `:ChunkCluster` nodes into Neo4j, the very first `discover_knowledge` MCP call took `40,313 ms` while `kg-fabric serve` lazily loaded all `21,201` cluster centroid vectors over Bolt into `_cluster_cache` and initialized both `SentenceTransformer` models (`all-MiniLM-L6-v2` and `BAAI/bge-small-en-v1.5`). Once warm, all 60 paired queries ran at **`p50 = 1,801.7 ms` (`p95 = 2,263.8 ms`)**. Production deployments should hit `/v1/discover` once in a readiness/warmup probe after cluster rebuilds.
+1. **Cold First-Query Initialization (`40.3 s` Unwarmed vs First-Class `--warmup` & `GET /readyz`)**:
+   - Immediately after `POST /v1/clusters/rebuild` wrote `21,201` `:ChunkCluster` nodes into Neo4j in the `47df320f...` run, the very first unwarmed `discover_knowledge` MCP call took `40,313 ms` while `kg-fabric serve` lazily loaded all `21,201` cluster centroid vectors over Bolt into `_cluster_cache` and initialized both `SentenceTransformer` models (`all-MiniLM-L6-v2` and `BAAI/bge-small-en-v1.5`). Once warm, all 60 paired queries ran at **`p50 = 1,801.7 ms` (`p95 = 2,263.8 ms`)**.
+   - **Operational Remediation Now Built In**: `POST /v1/clusters/rebuild` now primes `_cluster_cache` immediately in memory, `kg-fabric serve --warmup` (`KG_FABRIC_WARMUP_ON_STARTUP=true`, `KG_FABRIC_WARMUP_TENANTS=...`) pre-warms all registered neural encoders and Neo4j `:ChunkCluster` caches during ASGI startup before `GET /readyz` returns `HTTP 200`, and every route is tracked against explicit `p95` latency budgets (`DEFAULT_ROUTE_LATENCY_BUDGETS_MS`) in `/v1/metrics` and Prometheus `/metrics`.
 2. **Steady-State `~1.8 s` Multi-Model Query Latency Breakdown**:
    - Searching `251` KBs across `3` incompatible neural embedding spaces (`2.12M` passages) takes `~1.80 s` at `p50` primarily because `PostgresPgVectorStoreAdapter.hybrid_search_chunks` re-embeds the top shortlist candidates from `MiniLM-384d` and `BGE-384d` into the common `nomic-embed-text` space over HTTP to Ollama so distances from incompatible models are ranked in a single calibrated space. Notably, **4-Path Hybrid GraphRAG + HippoRAG-2 Bipartite PPR added zero net latency (`1,801.7 ms` vs `1,856.1 ms`)** while lifting `SupEM@5` by **`4.75x`** (`6.7% -> 31.7%`).
 3. **Single-GPU `8B` LLM KG Extraction Cost (`~6.43 s/chunk` on Full Wikipedia Paragraphs)**:

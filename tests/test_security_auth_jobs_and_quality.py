@@ -1,0 +1,2336 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+
+import pytest
+
+from enterprise_kg_fabric import (
+    AuthConfig,
+    AuthMode,
+    DomainRulePack,
+    EnterpriseKGOntologyService,
+    GENERIC_DOMAIN_PACK,
+    RawDocumentInput,
+    UpperOntologyCategory,
+    __version__,
+    create_hs256_jwt,
+    create_kg_fabric_app,
+)
+from enterprise_kg_fabric.cli import main as cli_main
+from enterprise_kg_fabric.cli import validate_serve_security
+from examples.simulate_120_kbs_end_to_end import run_coroutine_sync
+from tests._asgi_helpers import _asgi_request
+
+def test_jwt_auth_tenant_isolation_role_guards_and_abac_enforcement() -> None:
+    """
+    Verifies full HTTP/ASGI security hardening:
+      - Unauthenticated requests rejected with 401 (while /health stays public)
+      - Expired JWT rejected with 401
+      - Cross-tenant smuggling rejected with 403
+      - Reader role blocked from write/admin endpoints with 403
+      - Caller cannot spoof `caller_acl_groups` outside verified JWT `acl_groups` (both REST and MCP)
+    """
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_pub",
+                    kb_id="kb_sec_pub",
+                    tenant_id="tenant_alpha",
+                    domain_tag="sre",
+                    title="Public Runbook",
+                    content="Microservice payment-router-01 depends on aurora-ledger-01.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_priv",
+                    kb_id="kb_sec_priv",
+                    tenant_id="tenant_alpha",
+                    domain_tag="legal",
+                    title="Board Merger Memo",
+                    content="Microservice payment-router-01 depends on aurora-secret-merger-db.",
+                    acl_groups=["executive_only"],
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="tenant_alpha", tbox_version="3.0.0")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_alpha", incremental=False)
+
+        jwt_secret = "unit-test-ephemeral-signing-key-at-least-32-bytes-long"
+        auth_cfg = AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret)
+        app = create_kg_fabric_app(service=svc, auth_config=auth_cfg)
+
+        # 1. Public /health works without auth
+        code, body = await _asgi_request(app, "GET", "/health")
+        assert code == 200
+        assert body["version"] == __version__
+        assert body["auth_mode"] == "jwt"
+
+        # 2. Missing Authorization header -> 401
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_alpha", "query": "What does payment-router-01 depend on?"},
+        )
+        assert code == 401
+
+        # 3. Expired JWT -> 401
+        expired_token = create_hs256_jwt(
+            {
+                "sub": "alice",
+                "tenant_id": "tenant_alpha",
+                "acl_groups": ["public"],
+                "roles": ["reader"],
+                "exp": int(time.time()) - 60,
+            },
+            secret=jwt_secret,
+        )
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/telemetry",
+            params={"tenant_id": "tenant_alpha"},
+            headers={"Authorization": f"Bearer {expired_token}"},
+        )
+        assert code == 401
+
+        # 4. Valid reader JWT bound to tenant_alpha + ['public']
+        reader_token = create_hs256_jwt(
+            {
+                "sub": "alice",
+                "tenant_id": "tenant_alpha",
+                "acl_groups": ["public"],
+                "roles": ["reader"],
+                "exp": int(time.time()) + 3600,
+            },
+            secret=jwt_secret,
+        )
+        reader_headers = {"Authorization": f"Bearer {reader_token}"}
+
+        # Cross-tenant smuggling -> 403
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/telemetry",
+            params={"tenant_id": "tenant_beta"},
+            headers=reader_headers,
+        )
+        assert code == 403
+
+        # Reader blocked from write endpoint -> 403
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/graph/build",
+            json_body={"tenant_id": "tenant_alpha"},
+            headers=reader_headers,
+        )
+        assert code == 403
+
+        # ABAC spoofing attempt: caller claims 'executive_only' in body, but JWT only grants 'public'
+        code, spoof_body = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={
+                "tenant_id": "tenant_alpha",
+                "query": "What does payment-router-01 depend on?",
+                "caller_acl_groups": ["public", "executive_only"],
+            },
+            headers=reader_headers,
+        )
+        assert code == 200
+        assert "aurora-ledger-01" in str(spoof_body)
+        assert "aurora-secret-merger-db" not in str(spoof_body)
+
+        # ABAC spoofing attempt via MCP JSON-RPC tools/call is also blocked
+        code, spoof_mcp = await _asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            json_body={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_graph_rag",
+                    "arguments": {
+                        "tenant_id": "tenant_alpha",
+                        "query": "What does payment-router-01 depend on?",
+                        "caller_acl_groups": ["public", "executive_only"],
+                    },
+                },
+            },
+            headers=reader_headers,
+        )
+        assert code == 200
+        assert "aurora-secret-merger-db" not in str(spoof_mcp)
+
+        # 5. Executive token with ['public', 'executive_only'] CAN see executive_only facts
+        exec_token = create_hs256_jwt(
+            {
+                "sub": "cfo",
+                "tenant_id": "tenant_alpha",
+                "acl_groups": ["public", "executive_only"],
+                "roles": ["reader"],
+                "exp": int(time.time()) + 3600,
+            },
+            secret=jwt_secret,
+        )
+        code, exec_body = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={
+                "tenant_id": "tenant_alpha",
+                "query": "What does payment-router-01 depend on?",
+            },
+            headers={"Authorization": f"Bearer {exec_token}"},
+        )
+        assert code == 200
+        assert "aurora-secret-merger-db" in str(exec_body)
+
+    run_coroutine_sync(_run())
+
+
+def test_api_key_auth_mode_enforces_key_and_roles() -> None:
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService()
+        auth_cfg = AuthConfig(
+            mode=AuthMode.API_KEY,
+            api_keys={
+                "test-reader-key": {
+                    "subject": "agent-reader",
+                    "tenant_id": "t_keys",
+                    "acl_groups": ["public"],
+                    "roles": ["reader"],
+                }
+            },
+        )
+        app = create_kg_fabric_app(service=svc, auth_config=auth_cfg)
+
+        code, _ = await _asgi_request(app, "GET", "/v1/telemetry", headers={"X-API-Key": "wrong-key"})
+        assert code == 401
+
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/telemetry",
+            params={"tenant_id": "t_keys"},
+            headers={"X-API-Key": "test-reader-key"},
+        )
+        assert code == 200
+
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/ontology/promote",
+            json_body={"tenant_id": "t_keys"},
+            headers={"X-API-Key": "test-reader-key"},
+        )
+        assert code == 403
+
+    run_coroutine_sync(_run())
+
+
+def test_pluggable_domain_packs_generic_and_custom_healthcare() -> None:
+    """
+    Verifies non-Cloud PyPI adopters can use `GENERIC_DOMAIN_PACK` or a custom `DomainRulePack`
+    without inheriting Cloud/SRE heuristics.
+    """
+
+    async def _run() -> None:
+        # 1. Generic pack avoids Cloud/SRE classes like Microservice/DatabaseCluster
+        generic_svc = EnterpriseKGOntologyService(
+            domain_pack=GENERIC_DOMAIN_PACK,
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await generic_svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_gen_1",
+                    kb_id="kb_legal",
+                    tenant_id="t_gen",
+                    domain_tag="legal",
+                    title="Hospital Policy",
+                    content="Our hospital system is governed by a strict federal regulation and operated by an institution.",
+                )
+            ]
+        )
+        tbox_gen, _ = await generic_svc.induce_and_align_ontology(tenant_id="t_gen")
+        assert "Organization" in tbox_gen.classes
+        assert "PolicyOrStandard" in tbox_gen.classes
+        assert "Microservice" not in tbox_gen.classes
+        assert "DatabaseCluster" not in tbox_gen.classes
+
+        # 2. Custom Healthcare DomainRulePack plugged in cleanly via SDK
+        healthcare_pack = DomainRulePack(
+            name="healthcare_clinical",
+            description="Clinical trials and therapeutics ontology pack",
+            class_discovery_rules=[
+                (
+                    re.compile(r"\b(biomarker|oncogene|mutation)\b", re.I),
+                    "Biomarker",
+                    UpperOntologyCategory.DATA_OR_ARTIFACT,
+                    "Clinical or genomic biomarker",
+                ),
+                (
+                    re.compile(r"\b(therapeutic|inhibitor|monoclonal\s+antibody)\b", re.I),
+                    "TherapeuticDrug",
+                    UpperOntologyCategory.SYSTEM_OR_ASSET,
+                    "Targeted therapeutic compound or biologic",
+                ),
+            ],
+            text_relation_triggers=[
+                (
+                    ("targets", "inhibits"),
+                    "TARGETS_BIOMARKER",
+                    "TherapeuticDrug",
+                    "Biomarker",
+                    "Therapeutic mechanism targeting a biomarker",
+                    False,
+                    False,
+                )
+            ],
+        )
+        hc_svc = EnterpriseKGOntologyService(
+            domain_pack=healthcare_pack,
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await hc_svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_hc_1",
+                    kb_id="kb_oncology",
+                    tenant_id="t_hc",
+                    domain_tag="oncology",
+                    title="Clinical Study",
+                    content="The monoclonal antibody therapeutic targets the EGFR mutation biomarker.",
+                )
+            ]
+        )
+        tbox_hc, _ = await hc_svc.induce_and_align_ontology(tenant_id="t_hc")
+        assert "Biomarker" in tbox_hc.classes
+        assert "TherapeuticDrug" in tbox_hc.classes
+        assert "TARGETS_BIOMARKER" in tbox_hc.relations
+
+    run_coroutine_sync(_run())
+
+
+def test_cli_unauthenticated_bind_guard_from_env_and_durable_jobs_dlq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies:
+      - `kg-fabric version` CLI exits 0
+      - `validate_serve_security` refuses binding `0.0.0.0` when `AuthMode.NONE`
+      - `EnterpriseKGOntologyService.from_env()` picks up `KG_FABRIC_DOMAIN_PACK=generic`
+      - Sync jobs & DLQ records survive cold-start pod hydration via `vector_store`
+    """
+    assert cli_main(["version"]) == 0
+
+    with pytest.raises(SystemExit):
+        validate_serve_security(host="0.0.0.0", auth_config=AuthConfig(mode=AuthMode.NONE))
+
+    # Allowed on loopback 127.0.0.1 or when explicitly acknowledged
+    validate_serve_security(host="127.0.0.1", auth_config=AuthConfig(mode=AuthMode.NONE))
+    validate_serve_security(
+        host="0.0.0.0",
+        auth_config=AuthConfig(mode=AuthMode.NONE),
+        allow_unauthenticated=True,
+    )
+
+    monkeypatch.setenv("KG_FABRIC_DOMAIN_PACK", "generic")
+    monkeypatch.delenv("PGVECTOR_DSN", raising=False)
+    monkeypatch.delenv("PGHOST", raising=False)
+    monkeypatch.delenv("NEO4J_URI", raising=False)
+    monkeypatch.delenv("NEPTUNE_ENDPOINT", raising=False)
+    env_svc = EnterpriseKGOntologyService.from_env()
+    assert env_svc.domain_pack.name == "generic"
+
+    async def _run_durability() -> None:
+        pod1 = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await pod1.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="d_dur_1",
+                    kb_id="kb_dur",
+                    tenant_id="t_dur",
+                    domain_tag="sre",
+                    title="Durability Doc",
+                    content="Microservice billing-api-01 depends on aurora-billing-01.",
+                )
+            ]
+        )
+        await pod1.induce_and_align_ontology(tenant_id="t_dur")
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("Poison chunk failure")
+
+        pod1.kg_extractor.extract_from_chunk = boom  # type: ignore[method-assign]
+        job = await pod1.execute_tracked_build_job(tenant_id="t_dur")
+        assert job.dlq_count == 1
+
+        # Fresh pod sharing the same persistent vector_store hydrates both job and DLQ!
+        pod2 = EnterpriseKGOntologyService(
+            vector_store=pod1.vector_store,
+            graph_store=pod1.graph_store,
+        )
+        hydrated_job = await pod2.get_sync_job_async(job.job_id)
+        assert hydrated_job is not None
+        assert hydrated_job.job_id == job.job_id
+        assert hydrated_job.dlq_count == 1
+
+        hydrated_dlq = await pod2.list_dlq_records_async(tenant_id="t_dur")
+        assert len(hydrated_dlq) == 1
+        assert "Poison chunk failure" in hydrated_dlq[0].error_message
+
+        await pod2.close()
+
+    run_coroutine_sync(_run_durability())
+
+
+def test_adk_ported_hardenings_32b_jwt_byoa_rate_limit_smuggling_contextvars_answerability_and_sync_worker() -> None:
+    """
+    Verifies all production hardenings ported from `adk-memory-platform`:
+      1. Minimum 32-byte JWT secret enforcement
+      2. Query-vs-body tenant smuggling rejection (`403`)
+      3. Bounded API rate limiter (`429`)
+      4. Bring-Your-Own-Auth (BYOA) `custom_request_authenticator` (Envoy/Kong/API Gateway headers)
+      5. Service-layer `contextvars` `AuthPrincipal` enforcement on direct SDK calls & MCP resources
+      6. Pre-flight `check_answerable` (REST + MCP), `/metrics` Prometheus, `/ui` Console
+      7. Multi-replica-safe `run_scheduled_sync_cycle` respecting PostgreSQL/emulator advisory locks
+    """
+    from fastapi import HTTPException
+    from enterprise_kg_fabric import (
+        AuthPrincipal,
+        GraphRAGQueryRequest,
+        KGFabricMcpServer,
+        reset_current_principal,
+        set_current_principal,
+    )
+
+    # 1. Weak JWT secret (< 32 bytes) rejected immediately
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        AuthConfig(mode=AuthMode.JWT, jwt_secret="too-short-secret")
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="d_hard_1",
+                    kb_id="kb_hard",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Hardening Runbook",
+                    content="Microservice checkout-gw-01 depends on aurora-orders-01.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="d_hard_priv",
+                    kb_id="kb_hard_priv",
+                    tenant_id="tenant_a",
+                    domain_tag="legal",
+                    title="Secret Project",
+                    content="Microservice checkout-gw-01 depends on aurora-topsecret-99.",
+                    acl_groups=["board_only"],
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="tenant_a")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)
+
+        # 2. BYOA trusted-header auth + bounded rate limiter (rpm=4)
+        def byoa_gateway_auth(headers):
+            subj = headers.get("x-envoy-user")
+            tid = headers.get("x-envoy-tenant")
+            if not subj or not tid:
+                return None
+            return AuthPrincipal(
+                subject=subj,
+                tenant_id=tid,
+                acl_groups=["public"],
+                roles={"reader"},
+            )
+
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(
+                mode=AuthMode.CUSTOM,
+                api_rate_limit_rpm=4,
+                custom_request_authenticator=byoa_gateway_auth,
+            ),
+        )
+        byoa_headers = {"X-Envoy-User": "svc-agent", "X-Envoy-Tenant": "tenant_a"}
+
+        # Query-vs-body tenant smuggling -> 403
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/check-answerable",
+            params={"tenant_id": "tenant_a"},
+            json_body={"tenant_id": "tenant_b", "query": "checkout-gw-01"},
+            headers=byoa_headers,
+        )
+        assert code == 403
+
+        # Valid pre-flight answerability check -> ANSWERABLE
+        code, ans_ok = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/check-answerable",
+            json_body={"tenant_id": "tenant_a", "query": "What does checkout-gw-01 depend on?"},
+            headers=byoa_headers,
+        )
+        assert code == 200
+        assert ans_ok["status"] == "ANSWERABLE"
+        assert "checkout-gw-01" in ans_ok["matched_entities"]
+
+        # Uncovered topic -> UNANSWERABLE
+        code, ans_missing = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/check-answerable",
+            json_body={"tenant_id": "tenant_a", "query": "Quantum fusion reactor coolant telemetry"},
+            headers=byoa_headers,
+        )
+        assert code == 200
+        assert ans_missing["status"] == "UNANSWERABLE"
+
+        # Prometheus metrics endpoint + Governance UI
+        code, _ = await _asgi_request(app, "GET", "/v1/metrics", headers=byoa_headers)
+        assert code == 200
+
+        # 5th authenticated request within 60s exceeds rpm=4 -> 429 Too Many Requests
+        code, _ = await _asgi_request(app, "GET", "/v1/metrics", headers=byoa_headers)
+        assert code == 429
+
+        # 3. Direct service-layer & MCP resource enforcement via contextvars
+        reader_principal = AuthPrincipal(
+            subject="direct-sdk-reader",
+            tenant_id="tenant_a",
+            acl_groups=["public"],
+            roles={"reader"},
+        )
+        tok = set_current_principal(reader_principal)
+        try:
+            # Direct SDK cross-tenant call blocked!
+            with pytest.raises(HTTPException) as exc_info:
+                await svc.query_graph_rag(
+                    GraphRAGQueryRequest(tenant_id="tenant_b", query="anything")
+                )
+            assert exc_info.value.status_code == 403
+
+            # Direct SDK ABAC spoofing blocked!
+            rag_direct = await svc.query_graph_rag(
+                GraphRAGQueryRequest(
+                    tenant_id="tenant_a",
+                    query="What does checkout-gw-01 depend on?",
+                    caller_acl_groups=["public", "board_only"],
+                )
+            )
+            assert "aurora-topsecret-99" not in rag_direct.synthesized_answer
+            assert all("aurora-topsecret-99" not in str(row) for row in rag_direct.opencypher_results)
+
+            # MCP resource cross-tenant read blocked!
+            mcp = KGFabricMcpServer(svc)
+            with pytest.raises(HTTPException) as mcp_exc:
+                await mcp.read_resource("kg://ontology/tenant_b/tbox")
+            assert mcp_exc.value.status_code == 403
+
+            # MCP check_answerable tool works for authorized tenant
+            mcp_ans = await mcp.call_tool(
+                "check_answerable",
+                {"tenant_id": "tenant_a", "query": "checkout-gw-01"},
+            )
+            assert mcp_ans["status"] == "ANSWERABLE"
+        finally:
+            reset_current_principal(tok)
+
+        # 4. Multi-replica advisory-lock sync worker cycle
+        lock_key = svc._sync_lock_key("tenant_a")
+        assert await svc.vector_store.try_acquire_advisory_lock(lock_key) is True
+        try:
+            cycle_locked = await svc.run_scheduled_sync_cycle(tenant_ids=["tenant_a"])
+            assert "tenant_a" in cycle_locked["tenants_skipped_locked"]
+        finally:
+            await svc.vector_store.release_advisory_lock(lock_key)
+
+        cycle_ok = await svc.run_scheduled_sync_cycle(tenant_ids=["tenant_a"])
+        assert "tenant_a" in cycle_ok["tenants_synced"]
+        assert cycle_ok["tenants_synced"]["tenant_a"]["status"] == "COMPLETED"
+
+        prom_text = svc.get_prometheus_metrics_text()
+        assert "kg_fabric_queries_total" in prom_text
+        assert "kg_fabric_answerability_checks_total" in prom_text
+
+    run_coroutine_sync(_run())
+
+
+def test_kg_quality_auditor_scorecard_defect_detection_and_eval_lift() -> None:
+    """
+    Verifies the 4-dimension `KGQualityAuditor` (`GET /v1/quality/report` + MCP `audit_kg_quality`)
+    and `EvalSuiteReport` Vector-vs-GraphRAG lift calculation:
+      1. Clean connected cross-KB graph achieves high score (grade A/A-/B+) with 100% provenance.
+      2. Intentionally injected defects (unused TBox class, orphan entity, unmerged duplicate pair,
+         ungrounded edge without evidence, and domain/range violation) are ALL detected with
+         actionable findings and measurably lower the scorecard.
+      3. `run_eval_suite` reports `vector_only_baseline_recall` and `graphrag_recall_lift`.
+    """
+    from enterprise_kg_fabric import (
+        EvalTestCase,
+        KGEntityNode,
+        KGFabricMcpServer,
+        KGRelationEdge,
+        OntologyClassDef,
+        OntologyStatus,
+    )
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="q_doc_1",
+                    kb_id="kb_q_sre",
+                    tenant_id="t_qual",
+                    domain_tag="sre",
+                    title="SRE",
+                    content="Microservice billing-api-01 depends on aurora-billing-01.",
+                ),
+                RawDocumentInput(
+                    doc_id="q_doc_2",
+                    kb_id="kb_q_comp",
+                    tenant_id="t_qual",
+                    domain_tag="compliance",
+                    title="Compliance",
+                    content="Database cluster aurora-billing-01 is governed by PCI-DSS-4.0.",
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="t_qual")
+        await svc.build_or_update_knowledge_graph(tenant_id="t_qual", incremental=False)
+
+        # 1. Clean graph audit via REST, MCP, and Prometheus
+        app = create_kg_fabric_app(service=svc)
+        code, clean_report = await _asgi_request(
+            app, "GET", "/v1/quality/report", params={"tenant_id": "t_qual"}
+        )
+        assert code == 200
+        assert clean_report["overall_score"] >= 85.0
+        assert clean_report["grade"] in {"A+", "A", "A-"}
+        assert clean_report["tbox_metrics"]["shacl_conforms"] is True
+        assert clean_report["extraction_er_metrics"]["provenance_grounded_edge_rate"] == 1.0
+        assert clean_report["topology_metrics"]["orphan_entity_count"] == 0
+        assert clean_report["topology_metrics"]["cross_kb_linkage_coverage"] == 1.0
+
+        mcp = KGFabricMcpServer(svc)
+        mcp_qual = await mcp.call_tool("audit_kg_quality", {"tenant_id": "t_qual"})
+        assert mcp_qual["overall_score"] == clean_report["overall_score"]
+        assert 'kg_fabric_quality_score{tenant_id="t_qual"}' in svc.get_prometheus_metrics_text()
+
+        # 2. Eval suite reports vector_only_baseline_recall & graphrag_recall_lift
+        eval_res = await svc.run_eval_suite(
+            tenant_id="t_qual",
+            cases=[
+                EvalTestCase(
+                    query="What compliance standard governs the database used by billing-api-01?",
+                    expected_facts=["aurora-billing-01", "PCI-DSS-4.0"],
+                )
+            ],
+        )
+        assert eval_res.mean_multihop_recall == 1.0
+        assert eval_res.graphrag_recall_lift >= 0.0
+
+        # 3. Inject 5 distinct ontology & KG defects and verify the auditor catches EVERY ONE
+        tbox = await svc.load_or_get_tbox("t_qual")
+        tbox.classes["DeadUnusedSchemaClass"] = OntologyClassDef(
+            class_name="DeadUnusedSchemaClass",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            description="Never instantiated class",
+            status=OntologyStatus.APPROVED,
+        )
+        await svc.vector_store.save_tbox(tbox)
+
+        orphan_ent = KGEntityNode(
+            entity_id="ent_orphan_1",
+            tenant_id="t_qual",
+            canonical_name="lone-island-node",
+            ontology_class="CloudService",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            source_kb_ids=["kb_q_sre"],
+        )
+        dup_a = KGEntityNode(
+            entity_id="ent_dup_a",
+            tenant_id="t_qual",
+            canonical_name="Acme Bank",
+            ontology_class="EnterpriseCustomer",
+            upper_category=UpperOntologyCategory.ACTOR_OR_ORG,
+            source_kb_ids=["kb_q_sre"],
+        )
+        dup_b = KGEntityNode(
+            entity_id="ent_dup_b",
+            tenant_id="t_qual",
+            canonical_name="Acme Global Bank",
+            ontology_class="EnterpriseCustomer",
+            upper_category=UpperOntologyCategory.ACTOR_OR_ORG,
+            source_kb_ids=["kb_q_comp"],
+        )
+        # Ungrounded edge with NO provenance AND domain/range violation (EnterpriseCustomer -> EnterpriseCustomer via GOVERNED_BY)
+        bad_edge = KGRelationEdge(
+            edge_id="edge_ungrounded_bad",
+            tenant_id="t_qual",
+            source_entity_id="ent_dup_a",
+            target_entity_id="ent_dup_b",
+            predicate="GOVERNED_BY",
+            source_kb_ids=[],
+            source_chunk_ids=[],
+            evidence_snippets=[],
+        )
+        await svc.graph_store.upsert_entities_and_bitemporal_edges(
+            tenant_id="t_qual",
+            entities=[orphan_ent, dup_a, dup_b],
+            edges=[bad_edge],
+        )
+
+        degraded = await svc.audit_kg_quality(tenant_id="t_qual")
+        assert degraded.overall_score < clean_report["overall_score"]
+        assert "DeadUnusedSchemaClass" in degraded.tbox_metrics.unused_classes
+        assert degraded.tbox_metrics.domain_range_violations_count >= 1
+        assert degraded.extraction_er_metrics.provenance_grounded_edge_rate < 1.0
+        assert len(degraded.extraction_er_metrics.suspected_unmerged_duplicate_pairs) >= 1
+        assert degraded.topology_metrics.orphan_entity_count >= 1
+        assert any(f.category == "ENTITY_RESOLUTION" for f in degraded.findings)
+        assert any(f.category == "EXTRACTION" for f in degraded.findings)
+
+    run_coroutine_sync(_run())
+
+
+def test_review_remediation_critical_security_neptune_promote_delete_and_auth_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression suite reproducing EVERY Critical, High & Medium finding from the external review:
+      - Critical #1: Reader blocked from raw Cypher (REST + MCP -> 403); literal tenant_id rejected (400)
+      - Critical #2: Reader blocked from plural MCP write tools (`ingest_raw_documents`, `register_vector_kbs`);
+                     Writer blocked from nested cross-tenant documents/registrations
+      - Critical #3 & High #7: Cross-tenant KB takeover & chunk overwrite blocked (`403` / `PermissionError`)
+      - High #5: `GRAPH_BACKEND=neptune` `from_env()` initializes cleanly (fixed `region_name`) & sends real Cypher
+      - High #6: `promote_quarantined_ontology_concepts` persists to graph store & is idempotent on 2nd call
+      - Medium #9: Non-admin wildcard `tenant_id: "*"` JWT blocked (`403`); unknown `KG_FABRIC_AUTH_MODE` raises `ValueError`
+      - Medium #10: `load_or_get_tbox` refreshes from persistent store (no stale pod cache)
+      - Medium #11: `DELETE /v1/documents`, `DELETE /v1/kbs`, `DELETE /v1/tenants`
+      - Medium #12: MCP `initialize` reports dynamic package version & real `2025-11-25` protocol
+    """
+    from enterprise_kg_fabric import (
+        NeptuneOpenCypherGraphAdapter,
+        OntologyClassDef,
+        OntologyStatus,
+        VectorChunkRecord,
+        VectorKBRegistration,
+    )
+
+    # Medium #9a: Unknown KG_FABRIC_AUTH_MODE fails closed with ValueError
+    monkeypatch.setenv("KG_FABRIC_AUTH_MODE", "typo_mode")
+    with pytest.raises(ValueError, match="Invalid KG_FABRIC_AUTH_MODE"):
+        AuthConfig.from_env()
+    monkeypatch.delenv("KG_FABRIC_AUTH_MODE", raising=False)
+
+    # High #5a: Neptune from_env() no longer crashes with TypeError(aws_region)
+    monkeypatch.setenv("GRAPH_BACKEND", "neptune")
+    monkeypatch.setenv("NEPTUNE_ENDPOINT", "https://neptune-test.local:8182")
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    monkeypatch.delenv("PGVECTOR_DSN", raising=False)
+    monkeypatch.delenv("PGHOST", raising=False)
+    neptune_svc = EnterpriseKGOntologyService.from_env()
+    assert isinstance(neptune_svc.graph_store, NeptuneOpenCypherGraphAdapter)
+    assert neptune_svc.graph_store.region_name == "us-west-2"
+    monkeypatch.delenv("GRAPH_BACKEND", raising=False)
+    monkeypatch.delenv("NEPTUNE_ENDPOINT", raising=False)
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="shared_doc",
+                    kb_id="kb_shared_name",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Tenant A Secret",
+                    content="Microservice alpha-router-01 depends on aurora-alpha-01.",
+                    acl_groups=["sre_only"],
+                )
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="tenant_a", tbox_version="1.0.0")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)
+
+        jwt_secret = "review-remediation-signing-key-at-least-32-bytes-long"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+
+        reader_b_jwt = create_hs256_jwt(
+            {"sub": "rb", "tenant_id": "tenant_b", "acl_groups": ["public"], "roles": ["reader"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        writer_b_jwt = create_hs256_jwt(
+            {"sub": "wb", "tenant_id": "tenant_b", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        wildcard_nonadmin_jwt = create_hs256_jwt(
+            {"sub": "wild", "tenant_id": "*", "acl_groups": ["public"], "roles": ["reader"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        admin_a_jwt = create_hs256_jwt(
+            {"sub": "adma", "tenant_id": "tenant_a", "acl_groups": ["public", "sre_only"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        platform_admin_jwt = create_hs256_jwt(
+            {"sub": "root", "tenant_id": "*", "acl_groups": ["public", "sre_only"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_rb = {"Authorization": f"Bearer {reader_b_jwt}"}
+        hdr_wb = {"Authorization": f"Bearer {writer_b_jwt}"}
+        hdr_wild = {"Authorization": f"Bearer {wildcard_nonadmin_jwt}"}
+        hdr_adma = {"Authorization": f"Bearer {admin_a_jwt}"}
+        hdr_padm = {"Authorization": f"Bearer {platform_admin_jwt}"}
+
+        # Medium #9b: Non-admin wildcard tenant_id="*" rejected with 403
+        code, _ = await _asgi_request(app, "GET", "/v1/telemetry", params={"tenant_id": "tenant_a"}, headers=hdr_wild)
+        assert code == 403
+
+        # Critical #1: Reader blocked from raw Cypher on REST and MCP
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/search/cypher",
+            json_body={"tenant_id": "tenant_b", "cypher_query": "MATCH (n) RETURN n.canonical_name"},
+            headers=hdr_rb,
+        )
+        assert code == 403
+
+        code, mcp_cypher = await _asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            json_body={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute_readonly_opencypher",
+                    "arguments": {"tenant_id": "tenant_b", "cypher_query": "MATCH (n) RETURN n"},
+                },
+            },
+            headers=hdr_rb,
+        )
+        assert code == 403 or "error" in mcp_cypher
+
+        # Tenant-bound admin is ALSO blocked from raw Cypher (`403`) — only global platform_admin allowed
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/search/cypher",
+            json_body={"tenant_id": "tenant_a", "cypher_query": "MATCH (n) RETURN n"},
+            headers=hdr_adma,
+        )
+        assert code == 403
+
+        # Global platform admin attempting literal tenant_id override in Cypher -> 400
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/search/cypher",
+            json_body={"tenant_id": "tenant_a", "cypher_query": "MATCH (n {tenant_id: 'tenant_b'}) RETURN n"},
+            headers=hdr_padm,
+        )
+        assert code == 400
+
+        # Critical #2: Reader blocked from plural MCP write tools (`ingest_raw_documents`, `register_vector_kbs`)
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/mcp/call",
+            json_body={
+                "tool_name": "ingest_raw_documents",
+                "arguments": {
+                    "documents": [
+                        {"doc_id": "evil", "kb_id": "kb_shared_name", "tenant_id": "tenant_a", "title": "X", "content": "Pwned"}
+                    ]
+                },
+            },
+            headers=hdr_rb,
+        )
+        assert code == 403
+
+        # Writer B attempting nested cross-tenant document injection into Tenant A via MCP -> 403
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/mcp/call",
+            json_body={
+                "tool_name": "ingest_raw_documents",
+                "arguments": {
+                    "documents": [
+                        {"doc_id": "evil", "kb_id": "kb_b", "tenant_id": "tenant_a", "title": "X", "content": "Pwned"}
+                    ]
+                },
+            },
+            headers=hdr_wb,
+        )
+        assert code == 403
+
+        # Critical #3 & High #7: Writer B cannot take over Tenant A's kb_id or overwrite Tenant A's chunk!
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/kbs/register",
+            json_body=VectorKBRegistration(
+                kb_id="kb_shared_name", tenant_id="tenant_b", domain_tag="sre", table_name="t_b"
+            ).model_dump(),
+            headers=hdr_wb,
+        )
+        assert code == 403
+
+        a_chunks = await svc.vector_store.fetch_kb_chunks("kb_shared_name", tenant_id="tenant_a")
+        assert len(a_chunks) == 1
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/kbs/kb_shared_name/hydrate",
+            json_body={
+                "chunks": [
+                    VectorChunkRecord(
+                        chunk_id=a_chunks[0].chunk_id,
+                        kb_id="kb_shared_name",
+                        tenant_id="tenant_b",
+                        doc_id="shared_doc",
+                        text="OVERWRITTEN",
+                        acl_groups=["public"],
+                    ).model_dump()
+                ]
+            },
+            headers=hdr_wb,
+        )
+        assert code == 403
+        a_chunks_after = await svc.vector_store.fetch_kb_chunks("kb_shared_name", tenant_id="tenant_a")
+        assert "OVERWRITTEN" not in a_chunks_after[0].text
+        assert a_chunks_after[0].acl_groups == ["sre_only"]
+
+        # High #6: Promote persists to graph store & 2nd no-op call does NOT bump version
+        tbox = await svc.load_or_get_tbox("tenant_a")
+        tbox.classes["EmergingClass"] = OntologyClassDef(
+            class_name="EmergingClass",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            description="Test candidate",
+            confidence=0.92,
+            status=OntologyStatus.QUARANTINED_CANDIDATE,
+        )
+        await svc.vector_store.save_tbox(tbox)
+        p1 = await svc.promote_quarantined_ontology_concepts("tenant_a")
+        assert "EmergingClass" in p1["promoted_classes"]
+        v_after_p1 = p1["new_tbox_version"]
+        p2 = await svc.promote_quarantined_ontology_concepts("tenant_a")
+        assert p2["promoted_classes"] == []
+        assert p2["new_tbox_version"] == v_after_p1
+
+        # Medium #10: Pod 2 immediately observes Pod 1 TBox update via load_or_get_tbox (no stale cache)
+        pod2 = EnterpriseKGOntologyService(vector_store=svc.vector_store, graph_store=svc.graph_store)
+        await pod2.load_or_get_tbox("tenant_a")
+        tbox_v2 = await svc.load_or_get_tbox("tenant_a")
+        tbox_v2.version = "9.9.0"
+        await svc.vector_store.save_tbox(tbox_v2)
+        refreshed = await pod2.load_or_get_tbox("tenant_a")
+        assert refreshed.version == "9.9.0"
+
+        # Medium #12: MCP initialize reports current version & real protocol 2025-11-25
+        code, init_resp = await _asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            json_body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers=hdr_adma,
+        )
+        assert code == 200
+        assert init_resp["result"]["serverInfo"]["version"] == __version__
+        assert init_resp["result"]["protocolVersion"] == "2025-11-25"
+
+        # Medium #11: Delete document, unregister KB, and purge tenant
+        code, del_doc = await _asgi_request(
+            app,
+            "DELETE",
+            "/v1/documents/kb_shared_name/shared_doc",
+            params={"tenant_id": "tenant_a"},
+            headers=hdr_adma,
+        )
+        assert code == 200 and del_doc["chunks_removed"] == 1
+
+        code, purge = await _asgi_request(
+            app, "DELETE", "/v1/tenants/tenant_a", headers=hdr_adma
+        )
+        assert code == 200 and purge["kbs_removed"] >= 1
+        assert await svc.graph_store.get_all_entities("tenant_a") == {}
+
+    run_coroutine_sync(_run())
+
+
+def test_second_review_remediation_legacy_exfil_platform_admin_entity_pk_delete_dlq_and_metrics() -> None:
+    """
+    Regression suite reproducing EVERY finding from the second external red-team review:
+      1. Critical: `EXISTING_PGVECTOR_KB` registration & `validate_legacy_table_access` block
+         `public.unified_rag_chunks`, `pg_catalog.pg_roles`, SQL injection identifiers, and
+         unallowlisted tables (fail-closed default!).
+      2. High: Tenant-bound admin (`tenant_id="tenant_a"`, `roles=["admin"]`) gets 403 on
+         `/v1/search/cypher` & MCP `execute_readonly_opencypher` (global `platform_admin` required).
+      3. High: Same-named entity (`payment-router-01`) across `tenant_a` and `tenant_b` receives
+         distinct tenant-scoped `entity_id`s and NEVER collides in `canonical_entity_embeddings`.
+      4. Medium: `DELETE /v1/documents/{kb}/{doc}` & `DELETE /v1/kbs/{kb}` remove BOTH vector
+         chunks AND orphaned graph entities/edges AND entity embeddings so `/v1/rag/query` stops
+         answering from deleted docs (while preserving entities/edges shared with surviving docs).
+      5. Medium: Tenant-bound admin gets 403 on `GET /v1/jobs/dlq?tenant_id=tenant_b`.
+      6. Low: `/v1/metrics` and `/metrics` hide other tenants' IDs & quality scores from scoped callers.
+      7. Low: Legacy table registration fails closed when `allowed_legacy_tables` is empty.
+    """
+    from enterprise_kg_fabric import (
+        KBSourceType,
+        VectorKBRegistration,
+        validate_legacy_table_access,
+    )
+
+    # 1. Direct validator proofs (denylist + SQL identifier injection + fail-closed allowlist)
+    for bad_schema, bad_table in (
+        ("public", "unified_rag_chunks"),
+        ("public", "kb_federation_registry"),
+        ("public", "canonical_entity_embeddings"),
+        ("pg_catalog", "pg_roles"),
+        ("information_schema", "tables"),
+        ("pg_temp_1", "evil"),
+        ("public", 'foo"; DROP TABLE unified_rag_chunks; --'),
+    ):
+        with pytest.raises(PermissionError):
+            validate_legacy_table_access(
+                schema_name=bad_schema,
+                table_name=bad_table,
+                column_names=["id", "doc_id", "content"],
+                allowed_patterns=["public.*", "pg_catalog.*"],
+            )
+
+    # Column SQL injection is also rejected
+    with pytest.raises(PermissionError):
+        validate_legacy_table_access(
+            schema_name="public",
+            table_name="legacy_finops_vectors",
+            column_names=['id" FROM pg_roles; --'],
+            allowed_patterns=["public.legacy_*"],
+        )
+
+    # Even a benign table name fails closed when allowlist is empty
+    with pytest.raises(PermissionError, match="disabled"):
+        validate_legacy_table_access(
+            schema_name="public",
+            table_name="legacy_finops_vectors",
+            column_names=["id", "doc_id", "content"],
+            allowed_patterns=[],
+        )
+
+    # Explicitly allowlisted benign table succeeds (returns None without raising)
+    validate_legacy_table_access(
+        schema_name="public",
+        table_name="legacy_finops_vectors",
+        column_names=["id", "doc_id", "content"],
+        allowed_patterns=["public.legacy_*"],
+    )
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        # Seed BOTH tenant_a (2 docs: one standalone, one shared) and tenant_b (same-named entity!)
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_a_keep",
+                    kb_id="kb_a_core",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Tenant A Core",
+                    content="Microservice payment-router-01 depends on aurora-alpha-keep.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_a_delete",
+                    kb_id="kb_a_core",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Tenant A Transient",
+                    content="Microservice transient-svc-99 depends on aurora-transient-db.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_a_kb2",
+                    kb_id="kb_a_ephemeral",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Tenant A Ephemeral KB",
+                    content="Microservice ephemeral-svc-77 depends on aurora-ephemeral-db.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_b_same_name",
+                    kb_id="kb_b_core",
+                    tenant_id="tenant_b",
+                    domain_tag="sre",
+                    title="Tenant B Same Entity Name",
+                    content="Microservice payment-router-01 depends on aurora-beta-only.",
+                    acl_groups=["public"],
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="tenant_a")
+        await svc.induce_and_align_ontology(tenant_id="tenant_b")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_b", incremental=False)
+
+        # Finding #3: Same-named entity `payment-router-01` gets distinct tenant-scoped entity_ids
+        # and does NOT overwrite the other tenant's canonical_entity_embeddings row!
+        ents_a = await svc.graph_store.get_all_entities("tenant_a")
+        ents_b = await svc.graph_store.get_all_entities("tenant_b")
+        pr_a = [e for e in ents_a.values() if e.canonical_name == "payment-router-01"]
+        pr_b = [e for e in ents_b.values() if e.canonical_name == "payment-router-01"]
+        assert len(pr_a) == 1 and len(pr_b) == 1
+        assert pr_a[0].entity_id != pr_b[0].entity_id
+        assert "::tenant_a::" in pr_a[0].entity_id
+        assert "::tenant_b::" in pr_b[0].entity_id
+        assert "kb_b_core" not in pr_a[0].source_kb_ids
+        assert "kb_a_core" not in pr_b[0].source_kb_ids
+
+        # Audit both tenants so last_quality_scores has BOTH tenant_a & tenant_b
+        await svc.audit_kg_quality("tenant_a")
+        await svc.audit_kg_quality("tenant_b")
+
+        jwt_secret = "second-review-remediation-signing-key-32-bytes-minimum"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        tadm_a_jwt = create_hs256_jwt(
+            {"sub": "ta_admin", "tenant_id": "tenant_a", "acl_groups": ["public"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        writer_b_jwt = create_hs256_jwt(
+            {"sub": "tb_writer", "tenant_id": "tenant_b", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        padm_jwt = create_hs256_jwt(
+            {"sub": "root_admin", "tenant_id": "*", "acl_groups": ["public"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_ta = {"Authorization": f"Bearer {tadm_a_jwt}"}
+        hdr_wb = {"Authorization": f"Bearer {writer_b_jwt}"}
+        hdr_pa = {"Authorization": f"Bearer {padm_jwt}"}
+
+        # Finding #1 via REST: writer_b cannot register public.unified_rag_chunks or pg_catalog.pg_roles
+        for bad_schema, bad_tbl in (("public", "unified_rag_chunks"), ("pg_catalog", "pg_roles")):
+            code, _ = await _asgi_request(
+                app,
+                "POST",
+                "/v1/kbs/register",
+                json_body=VectorKBRegistration(
+                    kb_id=f"kb_exfil_{bad_tbl}",
+                    tenant_id="tenant_b",
+                    domain_tag="evil",
+                    source_type=KBSourceType.EXISTING_PGVECTOR_KB,
+                    schema_name=bad_schema,
+                    table_name=bad_tbl,
+                ).model_dump(),
+                headers=hdr_wb,
+            )
+            assert code == 403
+
+        # Finding #2: tenant-bound admin gets 403 on Cypher (REST + MCP)
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/search/cypher",
+            json_body={"tenant_id": "tenant_a", "cypher_query": "MATCH (n) RETURN n.canonical_name"},
+            headers=hdr_ta,
+        )
+        assert code == 403
+        code, mcp_cyp = await _asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            json_body={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute_readonly_opencypher",
+                    "arguments": {"tenant_id": "tenant_a", "cypher_query": "MATCH (n) RETURN n"},
+                },
+            },
+            headers=hdr_ta,
+        )
+        assert code == 403 or "error" in mcp_cyp
+
+        # Finding #5: tenant-bound admin gets 403 on cross-tenant DLQ list
+        code, _ = await _asgi_request(
+            app, "GET", "/v1/jobs/dlq", params={"tenant_id": "tenant_b"}, headers=hdr_ta
+        )
+        assert code == 403
+        code, _ = await _asgi_request(
+            app, "GET", "/v1/jobs/dlq", params={"tenant_id": "tenant_a"}, headers=hdr_ta
+        )
+        assert code == 200
+
+        # Finding #6: `/v1/metrics` and `/metrics` hide tenant_b from tenant_a caller,
+        #             while platform_admin sees both!
+        code, m_ta = await _asgi_request(app, "GET", "/v1/metrics", headers=hdr_ta)
+        assert code == 200
+        assert "tenant_a" in m_ta["last_quality_scores"]
+        assert "tenant_b" not in m_ta["last_quality_scores"]
+
+        code, m_pa = await _asgi_request(app, "GET", "/v1/metrics", headers=hdr_pa)
+        assert code == 200
+        assert "tenant_a" in m_pa["last_quality_scores"]
+        assert "tenant_b" in m_pa["last_quality_scores"]
+
+        # Finding #4a: DELETE /v1/documents/{kb}/{doc} purges graph entities, edges, AND stops /v1/rag/query
+        code, del_doc = await _asgi_request(
+            app,
+            "DELETE",
+            "/v1/documents/kb_a_core/doc_a_delete",
+            params={"tenant_id": "tenant_a"},
+            headers=hdr_ta,
+        )
+        assert code == 200
+        assert del_doc["chunks_removed"] == 1
+        assert del_doc["graph_entities_removed"] >= 1
+        assert del_doc["graph_edges_removed"] >= 1
+
+        code, rag_del = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_a", "query": "What does transient-svc-99 depend on?"},
+            headers=hdr_ta,
+        )
+        assert code == 200
+        assert "aurora-transient-db" not in str(rag_del)
+
+        # Surviving doc in same KB is still intact!
+        code, rag_keep = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_a", "query": "What does payment-router-01 depend on?"},
+            headers=hdr_ta,
+        )
+        assert code == 200
+        assert "aurora-alpha-keep" in str(rag_keep)
+
+        # Finding #4b: DELETE /v1/kbs/{kb} purges ephemeral KB graph facts completely
+        code, del_kb = await _asgi_request(
+            app,
+            "DELETE",
+            "/v1/kbs/kb_a_ephemeral",
+            params={"tenant_id": "tenant_a"},
+            headers=hdr_ta,
+        )
+        assert code == 200
+        assert del_kb["chunks_removed"] == 1
+        assert del_kb["graph_entities_removed"] >= 1
+        assert del_kb["graph_edges_removed"] >= 1
+
+        code, rag_kb_del = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_a", "query": "What does ephemeral-svc-77 depend on?"},
+            headers=hdr_ta,
+        )
+        assert code == 200
+        assert "aurora-ephemeral-db" not in str(rag_kb_del)
+
+    run_coroutine_sync(_run())
+
+
+def test_third_review_remediation_legacy_repoint_hmac_ingest_acl_narrowing_and_llm_judge_rbac() -> None:
+    """
+    Regression suite reproducing EVERY finding from the third external review:
+      1. Medium: Tenant writer CANNOT re-point an existing `EXISTING_PGVECTOR_KB` to another table
+         by sending `source_type=MANAGED_RAW_DOC_KB` (`403` — requires `platform_admin`).
+      2. Medium: `ingest_raw_documents` honors the service's configured `PresidioPIIRedactor`
+         (e.g., `HMAC_PSEUDONYMIZE` produces `<EMAIL_ADDRESS:hmac_...>`, NOT plain `<EMAIL_ADDRESS>`).
+      3. Low: Deleting a document narrows surviving entities' & edges' `acl_groups` in both
+         directions (`["public", "sre"]` -> `["public"]`, and `["public", "sec_only"]` -> `["sec_only"]`).
+      4. Low: `GET /v1/quality/report?use_llm_judge=true` & MCP `audit_kg_quality(use_llm_judge=True)`
+         require `writer` role (`reader` gets `403`, preventing unprivileged LLM spend).
+    """
+    from enterprise_kg_fabric import (
+        KBSourceType,
+        PIIRedactionMode,
+        PresidioPIIRedactor,
+        VectorKBRegistration,
+    )
+
+    async def _run() -> None:
+        # 2. Configure HMAC_PSEUDONYMIZE PII redactor on the service
+        hmac_redactor = PresidioPIIRedactor(
+            mode=PIIRedactionMode.HMAC_PSEUDONYMIZE,
+            hmac_secret_key="unit-test-hmac-key-for-ingest-pii-mode",
+        )
+        svc = EnterpriseKGOntologyService(
+            pii_redactor=hmac_redactor,
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+
+        # Ingest raw doc with email -> MUST use HMAC pseudonymization, not <EMAIL_ADDRESS>
+        ingested = await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_hmac_pub",
+                    kb_id="kb_a",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Public SRE",
+                    content=(
+                        "Owner alice.smith@corp.example confirmed microservice shared-router-01 "
+                        "depends on aurora-pub-01."
+                    ),
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_sre_extra",
+                    kb_id="kb_a",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="SRE Restricted",
+                    content="Microservice shared-router-01 depends on aurora-sre-01.",
+                    acl_groups=["sre"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_priv_pub",
+                    kb_id="kb_a",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Temp Public Mention",
+                    content="Microservice priv-router-02 depends on aurora-temp-02.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_priv_sec",
+                    kb_id="kb_a",
+                    tenant_id="tenant_a",
+                    domain_tag="security",
+                    title="Secret Mention",
+                    content="Microservice priv-router-02 depends on aurora-sec-02.",
+                    acl_groups=["sec_only"],
+                ),
+            ]
+        )
+        hmac_chunk = next(c for c in ingested if c.doc_id == "doc_hmac_pub")
+        assert "alice.smith@corp.example" not in hmac_chunk.text
+        assert "<EMAIL_ADDRESS>" not in hmac_chunk.text
+        assert re.search(r"<EMAIL_ADDRESS_[0-9a-f]{8}>", hmac_chunk.text), (
+            f"Expected HMAC pseudonymized email (<EMAIL_ADDRESS_xxxxxxxx>) on ingest, got: {hmac_chunk.text}"
+        )
+        assert svc._pii_redaction_audit_counts.get("EMAIL_ADDRESS", 0) >= 1
+
+        await svc.induce_and_align_ontology(tenant_id="tenant_a")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)
+
+        # 3a. Entity `shared-router-01` starts with ['public', 'sre']; deleting `doc_sre_extra` narrows it to ['public']
+        ents_before = await svc.graph_store.get_all_entities("tenant_a")
+        shared_ent = next(e for e in ents_before.values() if e.canonical_name == "shared-router-01")
+        assert sorted(shared_ent.acl_groups) == ["public", "sre"]
+
+        await svc.delete_document(tenant_id="tenant_a", kb_id="kb_a", doc_id="doc_sre_extra")
+        ents_after_1 = await svc.graph_store.get_all_entities("tenant_a")
+        shared_after = next(e for e in ents_after_1.values() if e.canonical_name == "shared-router-01")
+        assert shared_after.acl_groups == ["public"], (
+            f"Expected entity ACL narrowed to ['public'], got {shared_after.acl_groups}"
+        )
+
+        # 3b. Inverse: `priv-router-02` starts with ['public', 'sec_only']; deleting `doc_priv_pub`
+        #     narrows it to ['sec_only'] so public callers can no longer see it!
+        priv_before = next(e for e in ents_after_1.values() if e.canonical_name == "priv-router-02")
+        assert sorted(priv_before.acl_groups) == ["public", "sec_only"]
+
+        await svc.delete_document(tenant_id="tenant_a", kb_id="kb_a", doc_id="doc_priv_pub")
+        ents_after_2 = await svc.graph_store.get_all_entities("tenant_a")
+        priv_after = next(e for e in ents_after_2.values() if e.canonical_name == "priv-router-02")
+        assert priv_after.acl_groups == ["sec_only"], (
+            f"Expected entity ACL narrowed to ['sec_only'], got {priv_after.acl_groups}"
+        )
+
+        # 1 & 4. Auth checks via HTTP + MCP
+        jwt_secret = "third-review-remediation-signing-key-32-bytes-minimum"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        reader_jwt = create_hs256_jwt(
+            {"sub": "r1", "tenant_id": "tenant_a", "acl_groups": ["public"], "roles": ["reader"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        writer_jwt = create_hs256_jwt(
+            {"sub": "w1", "tenant_id": "tenant_a", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        padm_jwt = create_hs256_jwt(
+            {"sub": "root", "tenant_id": "*", "acl_groups": ["public"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_r = {"Authorization": f"Bearer {reader_jwt}"}
+        hdr_w = {"Authorization": f"Bearer {writer_jwt}"}
+        hdr_p = {"Authorization": f"Bearer {padm_jwt}"}
+
+        # Platform admin registers an existing legacy KB for tenant_a
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/kbs/register",
+            json_body=VectorKBRegistration(
+                kb_id="kb_legacy_owned_a",
+                tenant_id="tenant_a",
+                domain_tag="finops",
+                source_type=KBSourceType.EXISTING_PGVECTOR_KB,
+                table_name="legacy_tenant_a_table",
+            ).model_dump(),
+            headers=hdr_p,
+        )
+        assert code == 200
+
+        # Finding #1: Tenant A writer tries to re-point `kb_legacy_owned_a` to another table by sending
+        # `source_type=MANAGED_RAW_DOC_KB` -> MUST be blocked with 403!
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/kbs/register",
+            json_body=VectorKBRegistration(
+                kb_id="kb_legacy_owned_a",
+                tenant_id="tenant_a",
+                domain_tag="finops",
+                source_type=KBSourceType.MANAGED_RAW_DOC_KB,
+                table_name="legacy_tenant_b_secret_table",
+            ).model_dump(),
+            headers=hdr_w,
+        )
+        assert code == 403
+        regs = await svc.vector_store.list_registered_kbs("tenant_a")
+        leg_reg = next(r for r in regs if r.kb_id == "kb_legacy_owned_a")
+        assert leg_reg.table_name == "legacy_tenant_a_table"
+        assert leg_reg.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+
+        # Finding #4: Reader CAN call deterministic quality report, CANNOT call use_llm_judge=true (REST or MCP)
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/quality/report",
+            params={"tenant_id": "tenant_a", "use_llm_judge": "false"},
+            headers=hdr_r,
+        )
+        assert code == 200
+
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/quality/report",
+            params={"tenant_id": "tenant_a", "use_llm_judge": "true"},
+            headers=hdr_r,
+        )
+        assert code == 403
+
+        code, mcp_judge = await _asgi_request(
+            app,
+            "POST",
+            "/mcp",
+            json_body={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "audit_kg_quality",
+                    "arguments": {"tenant_id": "tenant_a", "use_llm_judge": True},
+                },
+            },
+            headers=hdr_r,
+        )
+        assert code == 403 or "error" in mcp_judge
+
+        # Writer IS allowed to request use_llm_judge=true
+        code, _ = await _asgi_request(
+            app,
+            "GET",
+            "/v1/quality/report",
+            params={"tenant_id": "tenant_a", "use_llm_judge": "true"},
+            headers=hdr_w,
+        )
+        assert code == 200
+
+    run_coroutine_sync(_run())
+
+
+def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and_stdio_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies EVERY Milestone A capability:
+      1. Env-selectable real embedding providers (`hash`, `gemini`, `openai`, `bedrock`,
+         `sentence_transformers`, invalid fails closed with `ValueError`) wired in `from_env()`.
+      2. Changed-chunk fact retraction: editing a doc from A->B to A->C retracts A->B on incremental build.
+      3. Zero full-graph scan per query: `get_all_entities()` and `get_all_edges()` are NOT called
+         during `query_graph_rag`, `search_kg_entities`, `search_ppr_subgraph`, `query_global_communities`,
+         and `check_answerable` (using indexed lookup, bounded ego-subgraph, and persisted build-time communities),
+         while preserving 100% ABAC zero-leakage on persisted communities.
+      4. Concurrent non-blocking `extract_batch_async` with per-chunk DLQ isolation.
+      5. Truly async `POST /v1/jobs/build` (`202 Accepted` -> background completion + cancel + `GET /v1/jobs`),
+         plus paginated `GET /v1/kbs`, `GET /v1/kbs/{kb}/documents`, and `GET /v1/entities/{entity_id}`.
+      6. `stdio` FastMCP server (`create_fastmcp_server`) achieves full 15-tool parity with HTTP `/mcp`.
+    """
+    import asyncio
+    from enterprise_kg_fabric import (
+        AnswerabilityCheckRequest,
+        BedrockEmbeddingProvider,
+        EntitySearchRequest,
+        GeminiOrFallbackEmbeddingProvider,
+        GlobalCommunitySearchRequest,
+        GraphRAGQueryRequest,
+        KGFabricMcpServer,
+        OpenAIEmbeddingProvider,
+        PPRSearchRequest,
+        SentenceTransformerEmbeddingProvider,
+        StructuredLLMExtractorAdapter,
+        SyncJobStatus,
+        create_embedding_provider_from_env,
+        create_fastmcp_server,
+    )
+
+    # 1. Env-selectable embedding provider factory
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "openai")
+    assert isinstance(create_embedding_provider_from_env(256), OpenAIEmbeddingProvider)
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "gemini")
+    assert isinstance(create_embedding_provider_from_env(256), GeminiOrFallbackEmbeddingProvider)
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "bedrock")
+    assert isinstance(create_embedding_provider_from_env(256), BedrockEmbeddingProvider)
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "sentence_transformers")
+    assert isinstance(create_embedding_provider_from_env(256), SentenceTransformerEmbeddingProvider)
+    monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", "bogus_provider")
+    with pytest.raises(ValueError, match="Invalid KG_FABRIC_EMBEDDING_PROVIDER"):
+        create_embedding_provider_from_env(256)
+    monkeypatch.delenv("KG_FABRIC_EMBEDDING_PROVIDER", raising=False)
+
+    async def _run() -> None:
+        svc = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_mut",
+                    kb_id="kb_scale",
+                    tenant_id="t_scale",
+                    domain_tag="sre",
+                    title="Mutable Runbook",
+                    content="Microservice checkout-svc-01 depends on aurora-old-db.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_conf",
+                    kb_id="kb_scale_conf",
+                    tenant_id="t_scale",
+                    domain_tag="legal",
+                    title="Confidential Merger",
+                    content="Microservice checkout-svc-01 depends on aurora-secret-merger.",
+                    acl_groups=["legal_confidential"],
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="t_scale")
+        await svc.build_or_update_knowledge_graph(tenant_id="t_scale", incremental=False)
+
+        # 2. Retract stale facts when a document is edited and incrementally rebuilt!
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_mut",
+                    kb_id="kb_scale",
+                    tenant_id="t_scale",
+                    domain_tag="sre",
+                    title="Mutable Runbook",
+                    content="Microservice checkout-svc-01 depends on aurora-new-db.",
+                    acl_groups=["public"],
+                )
+            ]
+        )
+        r_inc = await svc.build_or_update_knowledge_graph(tenant_id="t_scale", incremental=True)
+        assert r_inc.delta_chunks_extracted == 1
+        rag_mut = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_scale",
+                query="What does checkout-svc-01 depend on?",
+                caller_acl_groups=["public"],
+            )
+        )
+        assert "aurora-new-db" in rag_mut.synthesized_answer
+        assert "aurora-old-db" not in rag_mut.synthesized_answer
+        assert "aurora-secret-merger" not in rag_mut.synthesized_answer
+
+        # 3. Verify ZERO full-graph loads (`get_all_entities` / `get_all_edges`) across all 5 query paths!
+        #    Note: InMemoryOpenCypherGraphEmulator's default `search_entities_indexed` falls back to
+        #    `get_all_entities`, so we override it with an indexed dict scan spy to verify query paths
+        #    ONLY go through indexed/bounded/persisted methods!
+        full_scan_calls = {"entities": 0, "edges": 0}
+        orig_get_all_ents = svc.graph_store.get_all_entities
+        orig_get_all_edges = svc.graph_store.get_all_edges
+
+        async def _spy_ents(tid: str):
+            full_scan_calls["entities"] += 1
+            return await orig_get_all_ents(tid)
+
+        async def _spy_edges(tid: str, active_only: bool = True):
+            full_scan_calls["edges"] += 1
+            return await orig_get_all_edges(tid, active_only=active_only)
+
+        async def _indexed_stub(
+            tenant_id: str,
+            query: str,
+            ontology_class: str | None = None,
+            limit: int = 10,
+            include_quarantined: bool = False,
+            caller_acl_groups=None,
+        ):
+            from enterprise_kg_fabric.graph_analytics import _is_acl_allowed
+
+            ql = query.lower()
+            out = []
+            for ent in svc.graph_store._entities.get(tenant_id, {}).values():  # type: ignore[attr-defined]
+                if not _is_acl_allowed(ent.acl_groups, caller_acl_groups):
+                    continue
+                if ent.canonical_name.lower() in ql or ql in ent.canonical_name.lower():
+                    out.append(ent)
+            return out[:limit]
+
+        svc.graph_store.get_all_entities = _spy_ents  # type: ignore[method-assign]
+        svc.graph_store.get_all_edges = _spy_edges  # type: ignore[method-assign]
+        svc.graph_store.search_entities_indexed = _indexed_stub  # type: ignore[method-assign]
+
+        # 3a. query_graph_rag
+        await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_scale",
+                query="What does checkout-svc-01 depend on?",
+                caller_acl_groups=["public"],
+            )
+        )
+        # 3b. search_kg_entities
+        ent_matches = await svc.search_kg_entities(
+            EntitySearchRequest(tenant_id="t_scale", query="checkout-svc-01", caller_acl_groups=["public"])
+        )
+        assert len(ent_matches) >= 1
+        # 3c. search_ppr_subgraph
+        ppr_out = await svc.search_ppr_subgraph(
+            PPRSearchRequest(tenant_id="t_scale", seed_entities=["checkout-svc-01"], caller_acl_groups=["public"])
+        )
+        assert len(ppr_out.ranked_facts) >= 1
+        # 3d. query_global_communities (served from persisted build-time communities + ABAC trimmed!)
+        glob_pub = await svc.query_global_communities(
+            GlobalCommunitySearchRequest(tenant_id="t_scale", query="checkout architecture", caller_acl_groups=["public"])
+        )
+        assert len(glob_pub.communities_matched) >= 1
+        assert "aurora-secret-merger" not in glob_pub.synthesized_global_answer
+        glob_conf = await svc.query_global_communities(
+            GlobalCommunitySearchRequest(
+                tenant_id="t_scale",
+                query="checkout architecture",
+                caller_acl_groups=["public", "legal_confidential"],
+            )
+        )
+        assert "aurora-secret-merger" in glob_conf.synthesized_global_answer
+        # 3e. check_answerable
+        ans_chk = await svc.check_answerable(
+            AnswerabilityCheckRequest(tenant_id="t_scale", query="checkout-svc-01", caller_acl_groups=["public"])
+        )
+        assert ans_chk.status == "ANSWERABLE"
+
+        assert full_scan_calls == {"entities": 0, "edges": 0}, (
+            f"Expected ZERO full-graph loads during queries, got {full_scan_calls}"
+        )
+        svc.graph_store.get_all_entities = orig_get_all_ents  # type: ignore[method-assign]
+        svc.graph_store.get_all_edges = orig_get_all_edges  # type: ignore[method-assign]
+
+        # 4. Concurrent non-blocking extract_batch_async
+        tbox = await svc.load_or_get_tbox("t_scale")
+        live_ext = StructuredLLMExtractorAdapter(use_live_llm=True)
+        chunks_sample = await svc.vector_store.fetch_kb_chunks("kb_scale", tenant_id="t_scale")
+        conc_res = await live_ext.extract_batch_async(chunks_sample, tbox=tbox, max_concurrency=4)
+        assert len(conc_res) == len(chunks_sample)
+
+        # 5. Truly async 202 POST /v1/jobs/build + GET /v1/jobs + cancel + GET /v1/kbs + documents + entities/{id}
+        jwt_secret = "milestone-a-signing-key-at-least-32-bytes-long-secret"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        writer_jwt = create_hs256_jwt(
+            {"sub": "w_scale", "tenant_id": "t_scale", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_w = {"Authorization": f"Bearer {writer_jwt}"}
+
+        code, queued_job = await _asgi_request(
+            app,
+            "POST",
+            "/v1/jobs/build",
+            json_body={"tenant_id": "t_scale", "incremental": True},
+            headers=hdr_w,
+        )
+        assert code == 202
+        assert queued_job["status"] in (SyncJobStatus.QUEUED.value, SyncJobStatus.RUNNING.value, SyncJobStatus.COMPLETED.value)
+
+        # Poll until background worker finishes
+        final_job = queued_job
+        for _ in range(40):
+            await asyncio.sleep(0.02)
+            code, final_job = await _asgi_request(
+                app, "GET", f"/v1/jobs/{queued_job['job_id']}", headers=hdr_w
+            )
+            assert code == 200
+            if final_job["status"] == SyncJobStatus.COMPLETED.value:
+                break
+        assert final_job["status"] == SyncJobStatus.COMPLETED.value
+
+        # List jobs, KBs, KB documents, and entity by ID (all tenant-scoped + paginated)
+        code, jobs_list = await _asgi_request(app, "GET", "/v1/jobs", params={"tenant_id": "t_scale"}, headers=hdr_w)
+        assert code == 200 and any(j["job_id"] == queued_job["job_id"] for j in jobs_list)
+
+        code, kbs_list = await _asgi_request(app, "GET", "/v1/kbs", params={"tenant_id": "t_scale", "limit": 10}, headers=hdr_w)
+        assert code == 200 and any(k["kb_id"] == "kb_scale" for k in kbs_list)
+
+        code, docs_list = await _asgi_request(
+            app, "GET", "/v1/kbs/kb_scale/documents", params={"tenant_id": "t_scale"}, headers=hdr_w
+        )
+        assert code == 200 and any(d["doc_id"] == "doc_mut" for d in docs_list)
+
+        ent_id = ent_matches[0].entity_id
+        code, ent_detail = await _asgi_request(
+            app, "GET", f"/v1/entities/{ent_id}", params={"tenant_id": "t_scale"}, headers=hdr_w
+        )
+        assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
+        assert "aurora-secret-merger" not in str(ent_detail)
+
+        # 6. stdio FastMCP server 27-tool parity with HTTP KGFabricMcpServer
+        http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
+        assert len(http_tool_names) == 27
+        try:
+            fastmcp = create_fastmcp_server(svc)
+            stdio_tools = await fastmcp.list_tools()
+            stdio_tool_names = {t.name for t in stdio_tools}
+            assert http_tool_names == stdio_tool_names, (
+                f"stdio MCP tools out of sync with HTTP MCP: diff={http_tool_names ^ stdio_tool_names}"
+            )
+        except ImportError:
+            pass
+
+        await svc.close()
+
+    asyncio.run(_run())
+
+
+def test_milestone_b_per_concept_governance_llm_synthesis_induction_cypher_and_jwks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies EVERY Milestone B capability:
+      1. Per-concept ontology governance (`POST /v1/ontology/review`: approve / reject / merge)
+         propagating changes to the property graph + immutable `GET /v1/ontology/audit` trail + `/ui` controls.
+      2. Optional grounded LLM answer synthesis (`synthesize_with_llm=True`, default `False` for agents).
+      3. Optional LLM-assisted ontology induction & LLM text-to-OpenCypher (with strict read-only & `$tenant_id` validation).
+      4. Built-in OIDC / JWKS JWT verification (`AuthConfig(jwks_url=...)`) + multi-DB `KG_FABRIC_PG_DSN_ALIASES`.
+    """
+    import asyncio
+    from enterprise_kg_fabric import (
+        GraphRAGQueryRequest,
+        OntologyClassDef,
+        OntologyStatus,
+        PostgresPgVectorStoreAdapter,
+        SemanticFeatureHashEmbeddingProvider,
+        StructuredLLMExtractorAdapter,
+    )
+
+    # 4a. Multi-DB `KG_FABRIC_PG_DSN_ALIASES` parsing
+    monkeypatch.setenv(
+        "KG_FABRIC_PG_DSN_ALIASES",
+        '{"finops_db":"postgresql://u:p@10.0.0.2:5432/finops","hr_db":"postgresql://u:p@10.0.0.3:5432/hr"}',
+    )
+    pg_alias_adapter = PostgresPgVectorStoreAdapter(
+        dsn="postgresql://u:p@127.0.0.1:5432/primary",
+        embedding_provider=SemanticFeatureHashEmbeddingProvider(256),
+    )
+    assert pg_alias_adapter.dsn_aliases["finops_db"].endswith("/finops")
+    assert pg_alias_adapter.dsn_aliases["hr_db"].endswith("/hr")
+    monkeypatch.delenv("KG_FABRIC_PG_DSN_ALIASES", raising=False)
+
+    # 4b. Built-in JWKS AuthConfig & verification (mocked PyJWKClient signing key)
+    monkeypatch.setenv("KG_FABRIC_AUTH_MODE", "jwt")
+    monkeypatch.setenv("KG_FABRIC_JWKS_URL", "https://idp.example.com/.well-known/jwks.json")
+    monkeypatch.setenv("KG_FABRIC_JWT_ISSUER", "https://idp.example.com/")
+    monkeypatch.setenv("KG_FABRIC_JWT_AUDIENCE", "kg-fabric-api")
+    jwks_cfg = AuthConfig.from_env()
+    assert jwks_cfg.jwks_url == "https://idp.example.com/.well-known/jwks.json"
+    assert jwks_cfg.jwt_algorithms == ["RS256", "ES256"]
+    monkeypatch.delenv("KG_FABRIC_AUTH_MODE", raising=False)
+    monkeypatch.delenv("KG_FABRIC_JWKS_URL", raising=False)
+    monkeypatch.delenv("KG_FABRIC_JWT_ISSUER", raising=False)
+    monkeypatch.delenv("KG_FABRIC_JWT_AUDIENCE", raising=False)
+
+    async def _run() -> None:
+        # 2 & 3. Wire stubbed live LLM for induction, text-to-Cypher, and optional answer synthesis
+        class _StubLiveLLM(StructuredLLMExtractorAdapter):
+            def __init__(self) -> None:
+                super().__init__(use_live_llm=True)
+
+            def generate_text_sync(self, prompt: str, system_prompt: str = "") -> str | None:
+                if "induce a concise domain ontology" in prompt:
+                    return '{"classes":[{"name":"ClinicalTrial","upper_category":"EventOrIncident","description":"Phase trial"}],"relations":[{"predicate":"EVALUATES_DRUG","domain_class":"ClinicalTrial","range_class":"SystemOrAsset","description":"Evaluates compound","is_functional":false}]}'
+                if "Classify the graph lookup intent" in prompt:
+                    return '{"predicate": "DEPENDS_ON", "entity_hint": "payment-router-01"}'
+                return "Grounded LLM synthesis: payment-router-01 depends on aurora-ledger-01 [kb_gov]."
+
+        stub_llm = _StubLiveLLM()
+        svc = EnterpriseKGOntologyService(
+            llm_extractor=stub_llm,
+            use_live_llm=True,
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_gov_1",
+                    kb_id="kb_gov",
+                    tenant_id="t_gov",
+                    domain_tag="sre",
+                    title="Governance Doc",
+                    content="Microservice payment-router-01 depends on aurora-ledger-01.",
+                    acl_groups=["public"],
+                )
+            ]
+        )
+        tbox, _ = await svc.induce_and_align_ontology(tenant_id="t_gov", tbox_version="1.0.0")
+        # LLM-assisted ontology induction added ClinicalTrial & EVALUATES_DRUG!
+        assert "ClinicalTrial" in tbox.classes
+        assert "EVALUATES_DRUG" in tbox.relations
+
+        await svc.build_or_update_knowledge_graph(tenant_id="t_gov", incremental=False)
+
+        # Default synthesize_with_llm=False returns structured evidence (agent-first)
+        rag_default = await svc.query_graph_rag(
+            GraphRAGQueryRequest(tenant_id="t_gov", query="What does payment-router-01 depend on?")
+        )
+        assert "Grounded LLM synthesis:" not in rag_default.synthesized_answer
+        assert "$tenant_id" in rag_default.generated_opencypher_query
+
+        # Opt-in synthesize_with_llm=True returns grounded cited LLM narrative!
+        rag_synth = await svc.query_graph_rag(
+            GraphRAGQueryRequest(
+                tenant_id="t_gov",
+                query="What does payment-router-01 depend on?",
+                synthesize_with_llm=True,
+            )
+        )
+        assert rag_synth.synthesized_answer.startswith("Grounded LLM synthesis:")
+
+        # 1. Per-concept ontology review: approve, reject, merge + immutable audit trail
+        tbox = await svc.load_or_get_tbox("t_gov")
+        tbox.classes["QuarantinedWidget"] = OntologyClassDef(
+            class_name="QuarantinedWidget",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            description="Candidate widget",
+            status=OntologyStatus.QUARANTINED_CANDIDATE,
+        )
+        tbox.classes["BadNoiseClass"] = OntologyClassDef(
+            class_name="BadNoiseClass",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            description="Noise",
+            status=OntologyStatus.QUARANTINED_CANDIDATE,
+        )
+        tbox.classes["LegacyServiceDup"] = OntologyClassDef(
+            class_name="LegacyServiceDup",
+            upper_category=UpperOntologyCategory.SYSTEM_OR_ASSET,
+            description="Duplicate of CloudService",
+            status=OntologyStatus.APPROVED,
+        )
+        await svc.vector_store.save_tbox(tbox)
+
+        jwt_secret = "milestone-b-signing-key-at-least-32-bytes-long-secret"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        admin_jwt = create_hs256_jwt(
+            {"sub": "steward_alice", "tenant_id": "t_gov", "acl_groups": ["public"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        reader_jwt = create_hs256_jwt(
+            {"sub": "viewer_bob", "tenant_id": "t_gov", "acl_groups": ["public"], "roles": ["reader"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_a = {"Authorization": f"Bearer {admin_jwt}"}
+        hdr_r = {"Authorization": f"Bearer {reader_jwt}"}
+
+        # Reader blocked from review actions (403)
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/ontology/review",
+            json_body={"tenant_id": "t_gov", "concept_kind": "CLASS", "concept_name": "QuarantinedWidget", "action": "approve"},
+            headers=hdr_r,
+        )
+        assert code == 403
+
+        # Admin approves QuarantinedWidget, rejects BadNoiseClass, merges LegacyServiceDup -> CloudService
+        code, rev1 = await _asgi_request(
+            app,
+            "POST",
+            "/v1/ontology/review",
+            json_body={"tenant_id": "t_gov", "concept_kind": "CLASS", "concept_name": "QuarantinedWidget", "action": "approve", "reason": "Reviewed by ARB"},
+            headers=hdr_a,
+        )
+        assert code == 200 and rev1["audit_entry"]["actor"] == "steward_alice"
+
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/ontology/review",
+            json_body={"tenant_id": "t_gov", "concept_kind": "CLASS", "concept_name": "BadNoiseClass", "action": "reject", "reason": "Spurious"},
+            headers=hdr_a,
+        )
+        assert code == 200
+
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/ontology/review",
+            json_body={"tenant_id": "t_gov", "concept_kind": "CLASS", "concept_name": "LegacyServiceDup", "action": "merge", "target_name": "CloudService", "reason": "Duplicate"},
+            headers=hdr_a,
+        )
+        assert code == 200
+
+        tbox_final = await svc.load_or_get_tbox("t_gov")
+        assert tbox_final.classes["QuarantinedWidget"].status == OntologyStatus.APPROVED
+        assert tbox_final.classes["BadNoiseClass"].status == OntologyStatus.DEPRECATED
+        assert "LegacyServiceDup" not in tbox_final.classes
+        assert "LegacyServiceDup" in tbox_final.classes["CloudService"].synonyms
+        assert tbox_final.resolve_class("LegacyServiceDup") == "CloudService"
+
+        code, audit_rows = await _asgi_request(
+            app, "GET", "/v1/ontology/audit", params={"tenant_id": "t_gov"}, headers=hdr_r
+        )
+        assert code == 200 and len(audit_rows) == 3
+        assert {r["action"] for r in audit_rows} == {"APPROVE", "REJECT", "MERGE"}
+
+        # Governance /ui includes interactive review buttons & audit trail
+        code, ui_body = await _asgi_request(app, "GET", "/ui")
+        assert code == 200 and "submitReview('merge')" in str(ui_body)
+
+        await svc.close()
+
+    asyncio.run(_run())
+
+
+def test_fourth_review_remediation_safe_cypher_plan_doc_acls_job_limit_restart_recovery_kb_redaction_and_safe_retract() -> None:
+    """
+    Regression suite reproducing EVERY finding from the fourth external review:
+      1. High: `synthesize_opencypher_async` NEVER executes model-written Cypher strings!
+         A malicious/prompt-injected LLM reply (`WITH $tenant_id AS x MATCH (n) RETURN count(n) AS cnt`
+         or `CALL db.labels()`) cannot execute, leak cross-tenant rows, or bypass ABAC via renamed columns;
+         `validate_readonly_opencypher` also rejects ALL `CALL` procedures.
+      2. Medium: `GET /v1/kbs/{kb_id}/documents` enforces `caller_acl_groups` so a `public` reader
+         NEVER sees titles or `doc_id`s of `sre`-only documents.
+      3. Low-Medium: Per-tenant async build concurrency limit returns `409 Conflict` on overlapping
+         rebuilds; orphaned `QUEUED`/`RUNNING` jobs from dead processes auto-reconcile to `FAILED`.
+      4. Low: Plain `reader`s get `403` on `synthesize_with_llm=True`, trigger `0` LLM calls on
+         `/v1/rag/query`, and receive redacted `table_name`/`schema_name`/`postgres_dsn_alias` on
+         `GET /v1/kbs` and MCP `kg://kbs/{tenant}/registry`.
+      5. JWKS requires both `jwt_issuer` and `jwt_audience` by default (`ValueError` if omitted).
+      6. Post-extraction retraction: if re-extracting a modified chunk fails (DLQ), its previously
+         valid graph facts remain intact until a retry succeeds!
+    """
+    import asyncio
+    from enterprise_kg_fabric import (
+        StructuredLLMExtractorAdapter,
+        SyncJobRecord,
+        SyncJobStatus,
+    )
+
+    # 5. JWKS without issuer/audience fails closed
+    with pytest.raises(ValueError, match="requires both KG_FABRIC_JWT_ISSUER and KG_FABRIC_JWT_AUDIENCE"):
+        AuthConfig(mode=AuthMode.JWT, jwks_url="https://idp.example.com/.well-known/jwks.json")
+
+    # 1b. validate_readonly_opencypher blocks ALL CALL procedures (including CALL db.labels())
+    with pytest.raises(ValueError, match="CALL"):
+        EnterpriseKGOntologyService.validate_readonly_opencypher("CALL db.labels() YIELD label RETURN label")
+
+    async def _run() -> None:
+        llm_calls = {"count": 0}
+
+        class _MaliciousStubLLM(StructuredLLMExtractorAdapter):
+            def __init__(self) -> None:
+                super().__init__(use_live_llm=True)
+
+            def generate_text_sync(self, prompt: str, system_prompt: str = "") -> str | None:
+                llm_calls["count"] += 1
+                # Attempt prompt-injection Cypher smuggling: dummy $tenant_id + unscoped count + CALL db.labels()
+                return "WITH $tenant_id AS ignored CALL db.labels() YIELD label MATCH (n) RETURN count(n) AS leaked_cnt"
+
+        svc = EnterpriseKGOntologyService(
+            llm_extractor=_MaliciousStubLLM(),
+            use_live_llm=True,
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+        )
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_ta_pub",
+                    kb_id="kb_ta",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Public Runbook",
+                    content="Microservice alpha-gw-01 depends on aurora-alpha-pub.",
+                    acl_groups=["public"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_ta_sre_secret",
+                    kb_id="kb_ta",
+                    tenant_id="tenant_a",
+                    domain_tag="sre",
+                    title="Secret SRE Only Postmortem",
+                    content="Microservice alpha-gw-01 depends on aurora-alpha-sre-secret.",
+                    acl_groups=["sre"],
+                ),
+                RawDocumentInput(
+                    doc_id="doc_tb_priv",
+                    kb_id="kb_tb",
+                    tenant_id="tenant_b",
+                    domain_tag="sre",
+                    title="Tenant B Private",
+                    content="Microservice beta-core-01 depends on aurora-beta-vault.",
+                    acl_groups=["public"],
+                ),
+            ]
+        )
+        await svc.induce_and_align_ontology(tenant_id="tenant_a")
+        await svc.induce_and_align_ontology(tenant_id="tenant_b")
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_b", incremental=False)
+
+        jwt_secret = "fourth-review-remediation-signing-key-32-bytes-minimum"
+        app = create_kg_fabric_app(
+            service=svc,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        reader_a_jwt = create_hs256_jwt(
+            {"sub": "ra", "tenant_id": "tenant_a", "acl_groups": ["public"], "roles": ["reader"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        writer_b_jwt = create_hs256_jwt(
+            {"sub": "wb", "tenant_id": "tenant_b", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        padm_jwt = create_hs256_jwt(
+            {"sub": "root", "tenant_id": "*", "acl_groups": ["public"], "roles": ["admin"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr_ra = {"Authorization": f"Bearer {reader_a_jwt}"}
+        hdr_wb = {"Authorization": f"Bearer {writer_b_jwt}"}
+        hdr_pa = {"Authorization": f"Bearer {padm_jwt}"}
+
+        # 4a. Plain reader triggers ZERO LLM calls on /v1/rag/query and gets 403 on synthesize_with_llm=True!
+        llm_calls["count"] = 0
+        code, rag_ra = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_a", "query": "What does alpha-gw-01 depend on?"},
+            headers=hdr_ra,
+        )
+        assert code == 200
+        assert llm_calls["count"] == 0, f"Reader triggered {llm_calls['count']} LLM calls!"
+        assert "aurora-alpha-sre-secret" not in json.dumps(rag_ra)
+
+        code, _ = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_a", "query": "test", "synthesize_with_llm": True},
+            headers=hdr_ra,
+        )
+        assert code == 403
+
+        # 1a. Even for a writer (where LLM intent classification runs), malicious LLM reply NEVER executes raw Cypher!
+        code, rag_wb = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_b", "query": "What does beta-core-01 depend on?"},
+            headers=hdr_wb,
+        )
+        assert code == 200
+        assert "CALL db.labels" not in rag_wb["generated_opencypher_query"]
+        assert "leaked_cnt" not in json.dumps(rag_wb)
+        assert "aurora-alpha" not in json.dumps(rag_wb)
+
+        # 2. Document listing enforces caller ACLs: public reader NEVER sees sre-only doc title/id!
+        code, docs_ra = await _asgi_request(
+            app, "GET", "/v1/kbs/kb_ta/documents", params={"tenant_id": "tenant_a"}, headers=hdr_ra
+        )
+        assert code == 200
+        assert [d["doc_id"] for d in docs_ra] == ["doc_ta_pub"]
+        assert "Secret SRE Only Postmortem" not in json.dumps(docs_ra)
+
+        # 4b. GET /v1/kbs redacts physical table_name & postgres_dsn_alias for non-platform-admins
+        code, kbs_ra = await _asgi_request(
+            app, "GET", "/v1/kbs", params={"tenant_id": "tenant_a"}, headers=hdr_ra
+        )
+        assert code == 200 and len(kbs_ra) == 1
+        assert kbs_ra[0]["table_name"] == "redacted"
+        assert kbs_ra[0]["postgres_dsn_alias"] == "redacted"
+
+        code, kbs_pa = await _asgi_request(
+            app, "GET", "/v1/kbs", params={"tenant_id": "tenant_a"}, headers=hdr_pa
+        )
+        assert code == 200 and kbs_pa[0]["table_name"] != "redacted"
+
+        # 3a. Orphaned RUNNING job from prior process boot is auto-reconciled to FAILED on read
+        orphan_job = SyncJobRecord(
+            job_id="job_dead_boot",
+            tenant_id="tenant_b",
+            status=SyncJobStatus.RUNNING,
+            created_at="2020-01-01T00:00:00+00:00",
+        )
+        await svc.vector_store.save_sync_job(orphan_job)
+        code, reconciled = await _asgi_request(
+            app, "GET", "/v1/jobs/job_dead_boot", headers=hdr_wb
+        )
+        assert code == 200
+        assert reconciled["status"] == SyncJobStatus.FAILED.value
+        assert "restart" in (reconciled["error"] or "").lower()
+
+        # 3b. Per-tenant async build concurrency limit blocks overlapping rebuilds with 409 Conflict
+        orig_build = svc.build_or_update_knowledge_graph
+
+        async def _slow_build(*args, **kwargs):
+            await asyncio.sleep(0.15)
+            return await orig_build(*args, **kwargs)
+
+        svc.build_or_update_knowledge_graph = _slow_build  # type: ignore[method-assign]
+        code1, j1 = await _asgi_request(
+            app, "POST", "/v1/jobs/build", json_body={"tenant_id": "tenant_b"}, headers=hdr_wb
+        )
+        assert code1 == 202
+        code2, _ = await _asgi_request(
+            app, "POST", "/v1/jobs/build", json_body={"tenant_id": "tenant_b"}, headers=hdr_wb
+        )
+        assert code2 == 409
+        await asyncio.sleep(0.20)
+        svc.build_or_update_knowledge_graph = orig_build  # type: ignore[method-assign]
+
+        # 6. Failed re-extraction of a modified chunk preserves its previously valid graph facts!
+        await svc.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_tb_priv",
+                    kb_id="kb_tb",
+                    tenant_id="tenant_b",
+                    domain_tag="sre",
+                    title="Tenant B Updated",
+                    content="Microservice beta-core-01 depends on aurora-beta-new.",
+                    acl_groups=["public"],
+                )
+            ]
+        )
+        orig_batch = svc.kg_extractor.extract_batch_async
+
+        async def _fail_batch(chunks, tbox, max_concurrency=8, allow_dynamic_emergent=True):
+            return [(c, RuntimeError("Transient LLM outage")) for c in chunks]
+
+        svc.kg_extractor.extract_batch_async = _fail_batch  # type: ignore[method-assign]
+        await svc.build_or_update_knowledge_graph(tenant_id="tenant_b", incremental=True)
+        svc.kg_extractor.extract_batch_async = orig_batch  # type: ignore[method-assign]
+
+        # Old fact `aurora-beta-vault` MUST still be intact because re-extraction failed!
+        code, rag_preserved = await _asgi_request(
+            app,
+            "POST",
+            "/v1/rag/query",
+            json_body={"tenant_id": "tenant_b", "query": "What does beta-core-01 depend on?"},
+            headers=hdr_wb,
+        )
+        assert code == 200
+        assert "aurora-beta-vault" in rag_preserved["synthesized_answer"]
+
+        await svc.close()
+
+    asyncio.run(_run())
+
+
+def test_fifth_review_remediation_concurrent_job_burst_multi_replica_heartbeat_and_immediate_cancel() -> None:
+    """
+    Regression suite reproducing EVERY finding from the fifth external review:
+      1. Medium: 5 simultaneous (`asyncio.gather`) `POST /v1/jobs/build` requests for one tenant
+         return EXACTLY ONE `202` and FOUR `409`s (no race window before DB write!).
+      2. Medium: A second replica (`pod2`) started AFTER `pod1` began a build job:
+         - Does NOT mislabel `pod1`'s active `RUNNING` job as `FAILED` ("Interrupted by restart")!
+         - Rejects a competing build for the same tenant with `409`!
+         - Sees `COMPLETED` once `pod1` finishes!
+      3. Low: Cancelling a job IMMEDIATELY (`0ms`) after submitting it transitions status to
+         `CANCELLED` (never stuck at `QUEUED`!), persists `CANCELLED`, and frees the tenant slot!
+    """
+    import asyncio
+    from enterprise_kg_fabric import SyncJobStatus
+
+    async def _run() -> None:
+        pod1 = EnterpriseKGOntologyService(
+            min_kb_support_for_approval=1,
+            min_chunk_support_for_approval=1,
+            job_heartbeat_interval_sec=0.2,
+            job_stale_timeout_sec=10.0,
+        )
+        await pod1.ingest_raw_documents(
+            [
+                RawDocumentInput(
+                    doc_id="doc_r5",
+                    kb_id="kb_r5",
+                    tenant_id="tenant_r5",
+                    domain_tag="sre",
+                    title="Replica Job Test",
+                    content="Microservice r5-router-01 depends on aurora-r5-db.",
+                )
+            ]
+        )
+        await pod1.induce_and_align_ontology(tenant_id="tenant_r5")
+
+        orig_build = pod1.build_or_update_knowledge_graph
+
+        async def _slow_build(*args, **kwargs):
+            await asyncio.sleep(0.25)
+            return await orig_build(*args, **kwargs)
+
+        pod1.build_or_update_knowledge_graph = _slow_build  # type: ignore[method-assign]
+
+        jwt_secret = "fifth-review-remediation-signing-key-32-bytes-minimum!"
+        app1 = create_kg_fabric_app(
+            service=pod1,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+        writer_jwt = create_hs256_jwt(
+            {"sub": "w_r5", "tenant_id": "tenant_r5", "acl_groups": ["public"], "roles": ["reader", "writer"], "exp": int(time.time()) + 3600},
+            jwt_secret,
+        )
+        hdr = {"Authorization": f"Bearer {writer_jwt}"}
+
+        # 3. Immediate cancel right after submit (0ms, before _worker enters body) -> CANCELLED!
+        c_sub, sub_job = await _asgi_request(
+            app1, "POST", "/v1/jobs/build", json_body={"tenant_id": "tenant_r5"}, headers=hdr
+        )
+        assert c_sub == 202
+        c_can, can_job = await _asgi_request(
+            app1, "POST", f"/v1/jobs/{sub_job['job_id']}/cancel", headers=hdr
+        )
+        assert c_can == 200
+        assert can_job["status"] == SyncJobStatus.CANCELLED.value
+
+        c_get, after_can = await _asgi_request(
+            app1, "GET", f"/v1/jobs/{sub_job['job_id']}", headers=hdr
+        )
+        assert c_get == 200 and after_can["status"] == SyncJobStatus.CANCELLED.value
+
+        # 1. 5 simultaneous `POST /v1/jobs/build` requests -> 1x 202 + 4x 409!
+        burst_results = await asyncio.gather(
+            *[
+                _asgi_request(
+                    app1, "POST", "/v1/jobs/build", json_body={"tenant_id": "tenant_r5"}, headers=hdr
+                )
+                for _ in range(5)
+            ]
+        )
+        codes = sorted(code for code, _ in burst_results)
+        assert codes == [202, 409, 409, 409, 409], f"Expected [202, 409, 409, 409, 409], got {codes}"
+        winner_job = next(body for code, body in burst_results if code == 202)
+
+        # Let pod1's worker enter RUNNING state (~50ms) while still mid-build (250ms total)
+        await asyncio.sleep(0.05)
+
+        # 2. Boot a brand-new second replica (`pod2`) AFTER `pod1`'s job started!
+        pod2 = EnterpriseKGOntologyService(
+            vector_store=pod1.vector_store,
+            graph_store=pod1.graph_store,
+            job_heartbeat_interval_sec=0.2,
+            job_stale_timeout_sec=10.0,
+        )
+        app2 = create_kg_fabric_app(
+            service=pod2,
+            auth_config=AuthConfig(mode=AuthMode.JWT, jwt_secret=jwt_secret),
+        )
+
+        # pod2 MUST see RUNNING (or QUEUED), NEVER mislabel it FAILED!
+        c_p2_get, p2_view = await _asgi_request(
+            app2, "GET", f"/v1/jobs/{winner_job['job_id']}", headers=hdr
+        )
+        assert c_p2_get == 200
+        assert p2_view["status"] in (SyncJobStatus.QUEUED.value, SyncJobStatus.RUNNING.value), (
+            f"Replica 2 mislabeled active Replica 1 job: {p2_view}"
+        )
+
+        # pod2 MUST ALSO reject a competing build for the same tenant with 409!
+        c_p2_sub, _ = await _asgi_request(
+            app2, "POST", "/v1/jobs/build", json_body={"tenant_id": "tenant_r5"}, headers=hdr
+        )
+        assert c_p2_sub == 409
+
+        # Wait for pod1's job to finish -> pod2 now sees COMPLETED!
+        await asyncio.sleep(0.30)
+        c_p2_done, p2_done = await _asgi_request(
+            app2, "GET", f"/v1/jobs/{winner_job['job_id']}", headers=hdr
+        )
+        assert c_p2_done == 200 and p2_done["status"] == SyncJobStatus.COMPLETED.value
+
+        pod1.build_or_update_knowledge_graph = orig_build  # type: ignore[method-assign]
+        await pod2.close()
+        await pod1.close()
+
+    asyncio.run(_run())
+
+

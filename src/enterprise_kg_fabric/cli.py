@@ -76,6 +76,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=float(os.getenv("KG_FABRIC_SYNC_INTERVAL_SEC", "300")),
         help="Background incremental sync interval in seconds (default: 300)",
     )
+    p_serve.add_argument(
+        "--warmup",
+        action="store_true",
+        help="Eagerly warm registered embedding models and Neo4j topic cluster caches before serving traffic",
+    )
+    p_serve.add_argument(
+        "--role",
+        choices=["all", "ingestion", "governance", "query"],
+        default=os.getenv("KG_FABRIC_SERVICE_ROLE", "all"),
+        help="Bounded-context service role to mount for independent horizontal scaling (default: all)",
+    )
 
     # 2. `kg-fabric mcp`
     p_mcp = sub.add_parser(
@@ -101,7 +112,44 @@ def build_parser() -> argparse.ArgumentParser:
             help="Optional least-privilege PostgreSQL role name (NOBYPASSRLS). Password read from KG_FABRIC_APP_ROLE_PASSWORD env var.",
         )
 
-    # 4. `kg-fabric version`
+    # 4. `kg-fabric extract` (Stateless file/folder extraction + verification + universal serializer)
+    p_ext = sub.add_parser(
+        "extract",
+        help="Extract a file or folder into a quote-verified Knowledge Graph in any output format",
+    )
+    p_ext.add_argument("target", help="Path to file or directory to extract")
+    p_ext.add_argument(
+        "--verifier",
+        choices=["exact", "fuzzy", "off"],
+        default=os.getenv("KG_FABRIC_VERIFIER_MODE", "exact"),
+        help="Proof-before-output quote verification mode (default: exact)",
+    )
+    p_ext.add_argument(
+        "-f",
+        "--format",
+        dest="output_format",
+        choices=["property_graph", "jsonld", "turtle", "graphml", "neo4j_csv", "mermaid"],
+        default="property_graph",
+        help="Output graph serialization format (default: property_graph)",
+    )
+    p_ext.add_argument(
+        "--offline",
+        action="store_true",
+        help="Force deterministic zero-model extraction without calling an LLM API",
+    )
+    p_ext.add_argument(
+        "--domain",
+        default="general",
+        help="Domain or domain/subdomain path tag (default: general)",
+    )
+    p_ext.add_argument(
+        "-o",
+        "--output",
+        default="",
+        help="Optional output file path (prints to stdout when omitted; required for neo4j_csv .zip)",
+    )
+
+    # 5. `kg-fabric version`
     sub.add_parser("version", help="Print installed kg-fabric version")
 
     return parser
@@ -125,6 +173,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.enable_sync_worker:
             os.environ["KG_FABRIC_ENABLE_SYNC_WORKER"] = "true"
             os.environ["KG_FABRIC_SYNC_INTERVAL_SEC"] = str(args.sync_interval_sec)
+        if args.warmup:
+            os.environ["KG_FABRIC_WARMUP_ON_STARTUP"] = "true"
+        if args.role:
+            os.environ["KG_FABRIC_SERVICE_ROLE"] = args.role
 
         import uvicorn
 
@@ -181,6 +233,106 @@ def main(argv: Sequence[str] | None = None) -> int:
         if app_role:
             msg += f" Provisioned least-privilege NOBYPASSRLS role '{app_role}'."
         print(msg)
+        return 0
+
+    if args.command == "extract":
+        from pathlib import Path
+
+        from .models import KBSourceType, VectorKBRegistration
+        from .multimodal_ingestor import MultimodalDocumentIngestor
+        from .service import EnterpriseKGOntologyService
+
+        target_path = Path(args.target)
+        if not target_path.exists():
+            print(f"ERROR: Target path does not exist: {target_path}", file=sys.stderr)
+            return 1
+
+        files = (
+            [target_path]
+            if target_path.is_file()
+            else sorted(p for p in target_path.rglob("*") if p.is_file())
+        )
+        if not files:
+            print(f"ERROR: No files found under: {target_path}", file=sys.stderr)
+            return 1
+
+        if args.offline:
+            os.environ["KG_FABRIC_USE_LIVE_LLM"] = "false"
+            os.environ.setdefault("KG_FABRIC_EMBEDDING_PROVIDER", "hash")
+
+        # Stateless in-memory service (no Postgres/Neo4j required for `kg-fabric extract`!)
+        saved_pg = os.environ.pop("PGVECTOR_DSN", None)
+        saved_neo = os.environ.pop("NEO4J_URI", None)
+        try:
+            svc = EnterpriseKGOntologyService.from_env()
+        finally:
+            if saved_pg is not None:
+                os.environ["PGVECTOR_DSN"] = saved_pg
+            if saved_neo is not None:
+                os.environ["NEO4J_URI"] = saved_neo
+        if args.offline:
+            svc.kg_extractor.use_live_llm = False
+
+        async def _run_extract() -> tuple[str | bytes, str]:
+            kb_id = "kb_cli_extract"
+            await svc.register_vector_kb(
+                VectorKBRegistration(
+                    kb_id=kb_id,
+                    tenant_id="cli_extract",
+                    domain_tag=args.domain,
+                    source_type=KBSourceType.MANAGED_RAW_DOC_KB,
+                    table_name="pgvec_cli_extract",
+                    embedding_dim=svc.canonical_dim,
+                )
+            )
+            docs = [
+                MultimodalDocumentIngestor.parse_file_to_raw_document(
+                    file_path=fp,
+                    doc_id=f"doc_{idx}_{fp.stem}",
+                    kb_id=kb_id,
+                    tenant_id="cli_extract",
+                    domain_tag=args.domain,
+                )
+                for idx, fp in enumerate(files)
+            ]
+            await svc.ingest_raw_documents(docs, native_kb_dim=svc.canonical_dim)
+            await svc.build_or_update_knowledge_graph(
+                tenant_id="cli_extract",
+                incremental=False,
+                verifier_mode=args.verifier,
+            )
+            out_data, media_type = await svc.export_knowledge_graph(
+                tenant_id="cli_extract",
+                fmt=args.output_format,
+                include_held=True,
+            )
+            await svc.close()
+            return out_data, media_type
+
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+        if in_running_loop:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                payload, _ = pool.submit(lambda: asyncio.run(_run_extract())).result()
+        else:
+            payload, _ = asyncio.run(_run_extract())
+        if args.output:
+            out_file = Path(args.output)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(payload, bytes):
+                out_file.write_bytes(payload)
+            else:
+                out_file.write_text(payload, encoding="utf-8")
+        else:
+            if isinstance(payload, bytes):
+                sys.stdout.buffer.write(payload)
+            else:
+                print(payload)
         return 0
 
     return 1

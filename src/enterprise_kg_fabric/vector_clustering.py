@@ -792,3 +792,28 @@ class FederatedEmbeddingModelRouter:
             (model_id, dim): self.embed_query_for_model(query_text, model_id, dim)
             for (model_id, dim) in model_groups
         }
+
+    def warmup_registered_models(self, probe_text: str = "enterprise readiness warmup") -> dict[str, float]:
+        """
+        Eagerly initializes weights/connections for the primary embedder and every registered
+        secondary model so the first production query never pays cold PyTorch/HTTP load latency.
+        """
+        import time as _time
+
+        timings_ms: dict[str, float] = {}
+        seen_ids: set[int] = set()
+        t0 = _time.perf_counter()
+        default_dim = int(getattr(self.default_provider, "default_dim", 256) or 256)
+        self.default_provider.embed_text(probe_text, dim=default_dim)
+        default_label = str(getattr(self.default_provider, "model_name", "primary") or "primary")
+        timings_ms[default_label] = round((_time.perf_counter() - t0) * 1000.0, 2)
+        seen_ids.add(id(self.default_provider))
+
+        for model_id, (prov, dim) in list(self._providers_by_model.items()):
+            if id(prov) in seen_ids:
+                continue
+            t_m = _time.perf_counter()
+            prov.embed_text(probe_text, dim=dim)
+            timings_ms[model_id] = round((_time.perf_counter() - t_m) * 1000.0, 2)
+            seen_ids.add(id(prov))
+        return timings_ms

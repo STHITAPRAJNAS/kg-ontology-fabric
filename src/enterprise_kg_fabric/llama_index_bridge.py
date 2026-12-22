@@ -10,6 +10,7 @@ from .models import (
     ExtractedEntityMention,
     ExtractedRelationTriple,
     RawDocumentInput,
+    SourceLocator,
     UpperOntologyCategory,
     VectorChunkRecord,
     compute_sha256,
@@ -107,6 +108,10 @@ class LlamaIndexHierarchicalNodeParser:
         )
         records: list[VectorChunkRecord] = []
         parent_id = f"{doc.doc_id}::root"
+        search_cursor = 0
+        doc_struct_ents = doc.metadata.get("structured_entities")
+        doc_struct_triples = doc.metadata.get("structured_triples")
+        page_breaks = [m.start() for m in re.finditer(r"\f|<!--\s*page:\s*\d+\s*-->", scrubbed_content, re.I)]
 
         for sec_idx, section in enumerate(raw_sections):
             sec_clean = section.strip()
@@ -154,6 +159,91 @@ class LlamaIndexHierarchicalNodeParser:
 
             for sub_idx, chunk_text in enumerate(sub_chunks):
                 chunk_id = f"{doc.tenant_id}::{doc.kb_id}::{doc.doc_id}::s{sec_idx}_c{sub_idx}"
+                # Compute exact character & 1-based line offsets inside the scrubbed source document
+                probe = chunk_text[: min(len(chunk_text), 80)].strip()
+                pos = scrubbed_content.find(probe, max(0, search_cursor - self.chunk_overlap_chars - 8)) if probe else -1
+                if pos < 0 and probe:
+                    pos = scrubbed_content.find(probe)
+                doc_char_start = max(0, pos) if pos >= 0 else search_cursor
+                doc_char_end = min(len(scrubbed_content), doc_char_start + len(chunk_text))
+                if pos >= 0:
+                    search_cursor = max(search_cursor, doc_char_start + max(1, len(chunk_text) - self.chunk_overlap_chars))
+                doc_line_start = 1 + scrubbed_content[:doc_char_start].count("\n")
+                doc_line_end = doc_line_start + chunk_text.count("\n")
+                inferred_page = doc.metadata.get("page_number")
+                if inferred_page is None and page_breaks:
+                    inferred_page = 1 + sum(1 for pb in page_breaks if pb <= doc_char_start)
+
+                # Scope document-level structured entities/triples by char_start (or first chunk if unlocated)
+                chunk_meta = {
+                    k: v
+                    for k, v in doc.metadata.items()
+                    if k not in {"structured_entities", "structured_triples"}
+                }
+                is_first_chunk = sec_idx == 0 and sub_idx == 0
+                if isinstance(doc_struct_ents, list):
+                    scoped_ents = [
+                        e
+                        for e in doc_struct_ents
+                        if isinstance(e, dict)
+                        and (
+                            (
+                                isinstance(e.get("source_locator"), dict)
+                                and e["source_locator"].get("char_start") is not None
+                                and doc_char_start
+                                <= int(e["source_locator"]["char_start"])
+                                < max(doc_char_end, doc_char_start + 1)
+                            )
+                            or (
+                                (
+                                    not isinstance(e.get("source_locator"), dict)
+                                    or e["source_locator"].get("char_start") is None
+                                )
+                                and is_first_chunk
+                            )
+                        )
+                    ]
+                    if scoped_ents:
+                        chunk_meta["structured_entities"] = scoped_ents
+                if isinstance(doc_struct_triples, list):
+                    scoped_trs = [
+                        t
+                        for t in doc_struct_triples
+                        if isinstance(t, dict)
+                        and (
+                            (
+                                isinstance(t.get("source_locator"), dict)
+                                and t["source_locator"].get("char_start") is not None
+                                and doc_char_start
+                                <= int(t["source_locator"]["char_start"])
+                                < max(doc_char_end, doc_char_start + 1)
+                            )
+                            or (
+                                (
+                                    not isinstance(t.get("source_locator"), dict)
+                                    or t["source_locator"].get("char_start") is None
+                                )
+                                and is_first_chunk
+                            )
+                        )
+                    ]
+                    if scoped_trs:
+                        chunk_meta["structured_triples"] = scoped_trs
+
+                # Apply WebVTT/SRT segment timestamp range if present on lines overlapping this chunk
+                seg_locs = doc.metadata.get("media_segments")
+                if isinstance(seg_locs, list):
+                    overlapping_segs = [
+                        s
+                        for s in seg_locs
+                        if isinstance(s, dict)
+                        and int(s.get("char_end", 0)) >= doc_char_start
+                        and int(s.get("char_start", 0)) <= doc_char_end
+                    ]
+                    if overlapping_segs:
+                        chunk_meta["media_t_start_ms"] = int(overlapping_segs[0]["t_start_ms"])
+                        chunk_meta["media_t_end_ms"] = int(overlapping_segs[-1]["t_end_ms"])
+
                 # Contextual Retrieval header preserves domain, KB, and section hierarchy in both dense & BM25 space
                 ctx_prefix = f"[Domain: {doc.domain_tag} | KB: {doc.kb_id} | Section: {section_path}]"
                 contextual_text = (
@@ -161,6 +251,20 @@ class LlamaIndexHierarchicalNodeParser:
                     if not chunk_text.startswith("[Domain:")
                     else chunk_text
                 )
+                chunk_meta.update(
+                    {
+                        "title": doc.title,
+                        "source_uri": doc.source_uri,
+                        "section_path": section_path,
+                        "doc_char_start": doc_char_start,
+                        "doc_char_end": doc_char_end,
+                        "doc_line_start": doc_line_start,
+                        "doc_line_end": doc_line_end,
+                    }
+                )
+                if inferred_page is not None:
+                    chunk_meta["page_number"] = int(inferred_page)
+
                 rec = VectorChunkRecord(
                     chunk_id=chunk_id,
                     kb_id=doc.kb_id,
@@ -175,12 +279,7 @@ class LlamaIndexHierarchicalNodeParser:
                     parent_node_id=parent_id,
                     section_path=section_path,
                     acl_groups=list(doc.acl_groups),
-                    metadata={
-                        **doc.metadata,
-                        "title": doc.title,
-                        "source_uri": doc.source_uri,
-                        "section_path": section_path,
-                    },
+                    metadata=chunk_meta,
                 )
                 records.append(rec)
 
@@ -416,6 +515,15 @@ class LlamaIndexSchemaAndDynamicExtractor:
                 )
                 if isinstance(me.get("attributes"), dict):
                     ent_m.attributes.update(me["attributes"])
+                if isinstance(me.get("source_locator"), dict):
+                    loc_obj = SourceLocator(
+                        **{
+                            "doc_id": chunk.doc_id,
+                            "chunk_id": chunk.chunk_id,
+                            **me["source_locator"],
+                        }
+                    )
+                    ent_m.source_locator = loc_obj
 
         # 1. Extract structured triples from metadata if provided by upstream vector KB ETL
         meta_triples = chunk.metadata.get("structured_triples", [])
@@ -442,6 +550,23 @@ class LlamaIndexSchemaAndDynamicExtractor:
                 is_novel_pred = pred not in tbox.relations
                 if is_novel_pred and not allow_dynamic_emergent:
                     continue
+                loc_obj = None
+                if isinstance(mt.get("source_locator"), dict):
+                    loc_obj = SourceLocator(
+                        **{
+                            "doc_id": chunk.doc_id,
+                            "chunk_id": chunk.chunk_id,
+                            **mt["source_locator"],
+                        }
+                    )
+                quals = (
+                    dict(mt.get("qualifiers", {}))
+                    if isinstance(mt.get("qualifiers"), dict)
+                    else {}
+                )
+                if loc_obj is not None:
+                    quals.setdefault("source_locator", loc_obj.model_dump(exclude_none=True))
+                ev_snip = str(mt.get("evidence_quote") or mt.get("evidence_snippet") or text[:240])
                 triples.append(
                     ExtractedRelationTriple(
                         subject_name=s_ent.surface_name,
@@ -449,13 +574,12 @@ class LlamaIndexSchemaAndDynamicExtractor:
                         predicate=pred,
                         object_name=o_ent.surface_name,
                         object_class=o_ent.proposed_class,
-                        evidence_snippet=text[:240],
+                        evidence_snippet=ev_snip[:300],
                         confidence=conf,
                         t_valid=str(mt.get("t_valid", t_valid_override)),
                         is_novel_predicate=is_novel_pred,
-                        qualifiers=dict(mt.get("qualifiers", {}))
-                        if isinstance(mt.get("qualifiers"), dict)
-                        else {},
+                        source_locator=loc_obj,
+                        qualifiers=quals,
                     )
                 )
 

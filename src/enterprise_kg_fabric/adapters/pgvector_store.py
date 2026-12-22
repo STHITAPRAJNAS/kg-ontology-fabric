@@ -15,6 +15,8 @@ from ..models import (
     CommunitySummaryRecord,
     DLQFailedChunkRecord,
     EnterpriseCompiledTBox,
+    GraphBuildSagaRecord,
+    HeldFactRecord,
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
@@ -48,6 +50,8 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_community_summaries",
     "kg_warehouse_connectors",
     "kg_ontology_proposals",
+    "kg_build_sagas",
+    "kg_held_facts",
 }
 
 
@@ -161,9 +165,13 @@ CREATE TABLE IF NOT EXISTS kb_ingestion_watermarks (
     chunk_id TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
     tbox_version TEXT NOT NULL,
+    extraction_version TEXT NOT NULL DEFAULT 'ext-v1',
     last_indexed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (kb_id, chunk_id)
 );
+
+ALTER TABLE kb_ingestion_watermarks
+    ADD COLUMN IF NOT EXISTS extraction_version TEXT NOT NULL DEFAULT 'ext-v1';
 
 CREATE TABLE IF NOT EXISTS unified_rag_chunks (
     chunk_id TEXT PRIMARY KEY,
@@ -296,6 +304,41 @@ CREATE TABLE IF NOT EXISTS kg_ontology_proposals (
 CREATE INDEX IF NOT EXISTS idx_kg_ontology_proposals_tenant
     ON kg_ontology_proposals (tenant_id, status, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS kg_build_sagas (
+    tenant_id TEXT NOT NULL,
+    saga_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    saga_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, saga_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_build_sagas_tenant_stage
+    ON kg_build_sagas (tenant_id, stage, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_kg_build_sagas_idempotency
+    ON kg_build_sagas (tenant_id, idempotency_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS kg_held_facts (
+    tenant_id TEXT NOT NULL,
+    held_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    chunk_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'HELD',
+    hold_reason TEXT NOT NULL,
+    acl_groups JSONB NOT NULL DEFAULT '["public"]'::jsonb,
+    held_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, held_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_held_facts_tenant_status
+    ON kg_held_facts (tenant_id, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_kg_held_facts_chunk
+    ON kg_held_facts (tenant_id, kb_id, chunk_id);
+
 -- Fail-Closed Row-Level Security (RLS) across all multi-tenant tables
 -- Enforced automatically for non-superuser app roles (`NOBYPASSRLS`) via `SET LOCAL app.current_tenant_id`
 ALTER TABLE kb_federation_registry ENABLE ROW LEVEL SECURITY;
@@ -307,6 +350,8 @@ ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_ontology_proposals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_build_sagas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_held_facts ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -438,6 +483,28 @@ CREATE POLICY rls_ontology_proposals_tenant ON kg_ontology_proposals
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
     );
+
+DROP POLICY IF EXISTS rls_build_sagas_tenant ON kg_build_sagas;
+CREATE POLICY rls_build_sagas_tenant ON kg_build_sagas
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_held_facts_tenant ON kg_held_facts;
+CREATE POLICY rls_held_facts_tenant ON kg_held_facts
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
 """.strip()
 
 
@@ -547,6 +614,66 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         raise NotImplementedError
 
+    async def save_build_saga(self, saga: GraphBuildSagaRecord) -> None:
+        return None
+
+    async def get_build_saga(self, tenant_id: str, saga_id: str) -> GraphBuildSagaRecord | None:
+        return None
+
+    async def get_build_saga_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> GraphBuildSagaRecord | None:
+        return None
+
+    async def list_build_sagas(
+        self,
+        tenant_id: str,
+        stages: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[GraphBuildSagaRecord]:
+        return []
+
+    async def save_held_facts(self, records: Sequence[HeldFactRecord]) -> int:
+        return 0
+
+    async def get_held_fact(
+        self,
+        tenant_id: str,
+        held_id: str,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> HeldFactRecord | None:
+        return None
+
+    async def list_held_facts(
+        self,
+        tenant_id: str,
+        status: str | None = None,
+        kb_id: str | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[HeldFactRecord]:
+        return []
+
+    async def delete_held_facts_for_chunks(
+        self, tenant_id: str, chunk_ids: Sequence[str], only_held: bool = True
+    ) -> int:
+        return 0
+
+    async def delete_watermarks_for_chunks(
+        self, kb_chunk_pairs: Sequence[tuple[str, str]]
+    ) -> int:
+        return 0
+
+    async def invalidate_chunk_watermarks(
+        self,
+        tenant_id: str,
+        kb_ids: Sequence[str] | None = None,
+        domain_paths: Sequence[str] | None = None,
+        lexical_terms: Sequence[str] | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> int:
+        return 0
+
     async def rename_entity_ontology_class(
         self, tenant_id: str, old_class: str, new_class: str
     ) -> int:
@@ -631,6 +758,7 @@ class PgVectorStorePort(ABC):
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
         limit: int | None = None,
+        target_extraction_version: str | None = None,
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
 
@@ -743,6 +871,149 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._advisory_locks: set[int] = set()
         self._connectors: dict[tuple[str, str], Any] = {}
         self._proposals: dict[tuple[str, str], Any] = {}
+        self._build_sagas: dict[tuple[str, str], GraphBuildSagaRecord] = {}
+        self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
+
+    @staticmethod
+    def _held_acl_visible(rec_acls: Sequence[str], caller_acls: Sequence[str] | None) -> bool:
+        if caller_acls is None:
+            return True
+        r_set = {str(g).lower() for g in (rec_acls or ["public"])}
+        if "public" in r_set:
+            return True
+        c_set = {str(g).lower() for g in caller_acls}
+        return bool(r_set & c_set)
+
+    async def save_held_facts(self, records: Sequence[HeldFactRecord]) -> int:
+        for rec in records:
+            self._held_facts[(rec.tenant_id, rec.held_id)] = rec.model_copy(deep=True)
+        return len(records)
+
+    async def get_held_fact(
+        self,
+        tenant_id: str,
+        held_id: str,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> HeldFactRecord | None:
+        rec = self._held_facts.get((tenant_id, held_id))
+        if rec is None or not self._held_acl_visible(rec.acl_groups, caller_acl_groups):
+            return None
+        return rec.model_copy(deep=True)
+
+    async def list_held_facts(
+        self,
+        tenant_id: str,
+        status: str | None = None,
+        kb_id: str | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[HeldFactRecord]:
+        st_norm = status.strip().upper() if status else None
+        out = [
+            r.model_copy(deep=True)
+            for (tid, _), r in self._held_facts.items()
+            if tid == tenant_id
+            and (st_norm is None or r.status.value == st_norm)
+            and (kb_id is None or r.kb_id == kb_id)
+            and self._held_acl_visible(r.acl_groups, caller_acl_groups)
+        ]
+        out.sort(key=lambda x: x.updated_at, reverse=True)
+        return out[:limit]
+
+    async def delete_held_facts_for_chunks(
+        self, tenant_id: str, chunk_ids: Sequence[str], only_held: bool = True
+    ) -> int:
+        if not chunk_ids:
+            return 0
+        c_set = set(chunk_ids)
+        to_del = [
+            k
+            for k, r in self._held_facts.items()
+            if k[0] == tenant_id
+            and r.chunk_id in c_set
+            and (not only_held or r.status.value == "HELD")
+        ]
+        for k in to_del:
+            del self._held_facts[k]
+        return len(to_del)
+
+    async def save_build_saga(self, saga: GraphBuildSagaRecord) -> None:
+        self._build_sagas[(saga.tenant_id, saga.saga_id)] = saga.model_copy(deep=True)
+
+    async def get_build_saga(self, tenant_id: str, saga_id: str) -> GraphBuildSagaRecord | None:
+        rec = self._build_sagas.get((tenant_id, saga_id))
+        return rec.model_copy(deep=True) if rec is not None else None
+
+    async def get_build_saga_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> GraphBuildSagaRecord | None:
+        matches = [
+            s.model_copy(deep=True)
+            for (tid, _), s in self._build_sagas.items()
+            if tid == tenant_id and s.idempotency_key == idempotency_key
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda s: s.updated_at, reverse=True)
+        return matches[0]
+
+    async def list_build_sagas(
+        self,
+        tenant_id: str,
+        stages: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[GraphBuildSagaRecord]:
+        stage_set = {str(st).upper() for st in stages} if stages else None
+        items = [
+            s.model_copy(deep=True)
+            for (tid, _), s in self._build_sagas.items()
+            if tid == tenant_id and (stage_set is None or s.stage.value in stage_set)
+        ]
+        items.sort(key=lambda s: s.updated_at, reverse=True)
+        return items[:limit]
+
+    async def delete_watermarks_for_chunks(
+        self, kb_chunk_pairs: Sequence[tuple[str, str]]
+    ) -> int:
+        removed = 0
+        for kb_id, cid in kb_chunk_pairs:
+            if self._watermarks.pop((kb_id, cid), None) is not None:
+                removed += 1
+        return removed
+
+    async def invalidate_chunk_watermarks(
+        self,
+        tenant_id: str,
+        kb_ids: Sequence[str] | None = None,
+        domain_paths: Sequence[str] | None = None,
+        lexical_terms: Sequence[str] | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> int:
+        kb_allow = set(kb_ids) if kb_ids else None
+        cid_allow = set(chunk_ids) if chunk_ids else None
+        dom_filters = [normalize_domain_path(d) for d in (domain_paths or []) if d]
+        terms = [t.strip().lower() for t in (lexical_terms or []) if len(t.strip()) >= 3]
+        if kb_allow is None and cid_allow is None and not dom_filters and not terms:
+            return 0
+        pairs: list[tuple[str, str]] = []
+        for kid, table in self._kb_tables.items():
+            if kb_allow is not None and kid not in kb_allow:
+                continue
+            for cid, chk in table.items():
+                if chk.tenant_id != tenant_id:
+                    continue
+                if (kid, cid) not in self._watermarks:
+                    continue
+                if cid_allow is not None and cid not in cid_allow:
+                    continue
+                if dom_filters and not domain_matches_filter(chk.domain_tag, dom_filters):
+                    continue
+                if terms:
+                    low_txt = (chk.text or "").lower()
+                    if not any(term in low_txt for term in terms):
+                        continue
+                pairs.append((kid, cid))
+        return await self.delete_watermarks_for_chunks(pairs)
 
     async def save_ontology_proposal(self, proposal: Any) -> None:
         self._proposals[(proposal.tenant_id, proposal.proposal_id)] = proposal.model_copy(deep=True)
@@ -793,6 +1064,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         for cid in gone:
             del table[cid]
             self._watermarks.pop((kb_id, cid), None)
+        if gone:
+            await self.delete_held_facts_for_chunks(tenant_id, gone, only_held=False)
         return gone
 
     async def try_acquire_advisory_lock(self, lock_key: int) -> bool:
@@ -932,6 +1205,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         removed_ids = list(self._kb_tables.pop(kb_id, {}).keys())
         for key in [k for k in self._watermarks if k[0] == kb_id]:
             del self._watermarks[key]
+        for key in [k for k, r in self._held_facts.items() if k[0] == tenant_id and r.kb_id == kb_id]:
+            del self._held_facts[key]
         return removed_ids
 
     async def delete_document_chunks(self, tenant_id: str, kb_id: str, doc_id: str) -> list[str]:
@@ -945,6 +1220,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         for cid in to_delete:
             del table[cid]
             self._watermarks.pop((kb_id, cid), None)
+        if to_delete:
+            await self.delete_held_facts_for_chunks(tenant_id, to_delete, only_held=False)
         return to_delete
 
     async def delete_canonical_entity_embeddings(
@@ -989,6 +1266,11 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             chk.acl_groups = list(normalized)
             chk.metadata["acl_groups"] = list(normalized)
             affected.append(cid)
+        if affected:
+            aff_set = set(affected)
+            for (tid, _), hrec in self._held_facts.items():
+                if tid == tenant_id and hrec.chunk_id in aff_set:
+                    hrec.acl_groups = list(normalized)
         return affected
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
@@ -1003,6 +1285,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         tbox_removed = 1 if self._tboxes.pop(tenant_id, None) is not None else 0
         self._connectors = {k: v for k, v in self._connectors.items() if k[0] != tenant_id}
         self._proposals = {k: v for k, v in self._proposals.items() if k[0] != tenant_id}
+        self._build_sagas = {k: v for k, v in self._build_sagas.items() if k[0] != tenant_id}
+        self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -1148,6 +1432,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
         limit: int | None = None,
+        target_extraction_version: str | None = None,
     ) -> list[VectorChunkRecord]:
         table = self._kb_tables.get(kb_id, {})
         values = [
@@ -1164,6 +1449,11 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             elif wm.content_sha256 != chk.content_sha256:
                 delta_chunks.append(chk)
             elif target_tbox_version is not None and wm.tbox_version != target_tbox_version:
+                delta_chunks.append(chk)
+            elif (
+                target_extraction_version is not None
+                and wm.extraction_version != target_extraction_version
+            ):
                 delta_chunks.append(chk)
         return delta_chunks[:limit] if limit else delta_chunks
 
@@ -1559,6 +1849,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             chunk_ids = [r["chunk_id"] for r in rows]
             await conn.execute("DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1", kb_id)
             await conn.execute(
+                "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND kb_id = $2",
+                tenant_id,
+                kb_id,
+            )
+            await conn.execute(
                 "DELETE FROM kb_federation_registry WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
@@ -1578,6 +1873,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 await conn.execute(
                     "DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1 AND chunk_id = ANY($2::text[])",
                     kb_id,
+                    chunk_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
+                    tenant_id,
                     chunk_ids,
                 )
             return chunk_ids
@@ -1775,6 +2075,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb_id,
                 gone,
             )
+            if gone:
+                await conn.execute(
+                    "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
+                    tenant_id,
+                    gone,
+                )
             return gone
 
     async def delete_canonical_entity_embeddings(
@@ -1850,7 +2156,21 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 """,
                 *params,
             )
-            return [str(r["chunk_id"]) for r in rows]
+            updated_cids = [str(r["chunk_id"]) for r in rows]
+            if updated_cids:
+                await conn.execute(
+                    """
+                    UPDATE kg_held_facts
+                    SET acl_groups = $3::jsonb,
+                        held_json = jsonb_set(held_json, '{acl_groups}', $3::jsonb, true),
+                        updated_at = NOW()
+                    WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])
+                    """,
+                    tenant_id,
+                    updated_cids,
+                    acls_json,
+                )
+            return updated_cids
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         async with self._scoped_conn(tenant_id) as conn:
@@ -1910,6 +2230,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_ontology_proposals WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_build_sagas WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,
@@ -2585,6 +2907,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         tenant_id: str | None = None,
         resolve_reference_text: bool = False,
         limit: int | None = None,
+        target_extraction_version: str | None = None,
     ) -> list[VectorChunkRecord]:
         async with self._scoped_conn(tenant_id or "*") as conn:
             if only_unindexed_or_changed:
@@ -2599,13 +2922,15 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     WHERE c.kb_id = $1
                       AND ($3::text IS NULL OR c.tenant_id = $3)
                       AND (w.chunk_id IS NULL OR w.content_sha256 != c.content_sha256
-                           OR ($2::text IS NOT NULL AND w.tbox_version != $2))
+                           OR ($2::text IS NOT NULL AND w.tbox_version != $2)
+                           OR ($5::text IS NOT NULL AND w.extraction_version != $5))
                     LIMIT $4::int
                     """,
                     kb_id,
                     target_tbox_version,
                     tenant_id,
                     limit,
+                    target_extraction_version,
                 )
             else:
                 rows = await conn.fetch(
@@ -2746,19 +3071,301 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
     async def mark_chunks_watermarked(self, watermarks: Sequence[KBWatermarkState]) -> None:
         pool = await self._get_pool()
-        rows = [(w.kb_id, w.chunk_id, w.content_sha256, w.tbox_version) for w in watermarks]
+        rows = [
+            (w.kb_id, w.chunk_id, w.content_sha256, w.tbox_version, w.extraction_version)
+            for w in watermarks
+        ]
         async with pool.acquire() as conn:
             await conn.executemany(
                 """
-                INSERT INTO kb_ingestion_watermarks (kb_id, chunk_id, content_sha256, tbox_version)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO kb_ingestion_watermarks (
+                    kb_id, chunk_id, content_sha256, tbox_version, extraction_version
+                )
+                VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (kb_id, chunk_id) DO UPDATE SET
                     content_sha256 = EXCLUDED.content_sha256,
                     tbox_version = EXCLUDED.tbox_version,
+                    extraction_version = EXCLUDED.extraction_version,
                     last_indexed_at = NOW()
                 """,
                 rows,
             )
+
+    async def save_build_saga(self, saga: GraphBuildSagaRecord) -> None:
+        async with self._scoped_conn(saga.tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO kg_build_sagas (
+                    tenant_id, saga_id, idempotency_key, stage, saga_json, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+                ON CONFLICT (tenant_id, saga_id) DO UPDATE SET
+                    idempotency_key = EXCLUDED.idempotency_key,
+                    stage = EXCLUDED.stage,
+                    saga_json = EXCLUDED.saga_json,
+                    updated_at = NOW()
+                """,
+                saga.tenant_id,
+                saga.saga_id,
+                saga.idempotency_key,
+                saga.stage.value,
+                saga.model_dump_json(),
+            )
+
+    async def get_build_saga(self, tenant_id: str, saga_id: str) -> GraphBuildSagaRecord | None:
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                "SELECT saga_json FROM kg_build_sagas WHERE tenant_id = $1 AND saga_id = $2",
+                tenant_id,
+                saga_id,
+            )
+            if not row:
+                return None
+            return GraphBuildSagaRecord.model_validate(self._parse_json_safe(row["saga_json"]))
+
+    async def get_build_saga_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> GraphBuildSagaRecord | None:
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT saga_json
+                FROM kg_build_sagas
+                WHERE tenant_id = $1 AND idempotency_key = $2
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                tenant_id,
+                idempotency_key,
+            )
+            if not row:
+                return None
+            return GraphBuildSagaRecord.model_validate(self._parse_json_safe(row["saga_json"]))
+
+    async def list_build_sagas(
+        self,
+        tenant_id: str,
+        stages: Sequence[str] | None = None,
+        limit: int = 50,
+    ) -> list[GraphBuildSagaRecord]:
+        stage_list = [str(s).upper() for s in stages] if stages else None
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT saga_json
+                FROM kg_build_sagas
+                WHERE tenant_id = $1
+                  AND ($2::text[] IS NULL OR stage = ANY($2::text[]))
+                ORDER BY updated_at DESC
+                LIMIT $3::int
+                """,
+                tenant_id,
+                stage_list,
+                limit,
+            )
+            return [
+                GraphBuildSagaRecord.model_validate(self._parse_json_safe(r["saga_json"]))
+                for r in rows
+            ]
+
+    async def save_held_facts(self, records: Sequence[HeldFactRecord]) -> int:
+        if not records:
+            return 0
+        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        for rec in records:
+            acls = list(rec.acl_groups or ["public"])
+            by_tenant.setdefault(rec.tenant_id, []).append(
+                (
+                    rec.tenant_id,
+                    rec.held_id,
+                    rec.kb_id,
+                    rec.chunk_id,
+                    rec.status.value,
+                    rec.hold_reason,
+                    json.dumps(acls),
+                    rec.model_dump_json(),
+                )
+            )
+        for tid, rows in by_tenant.items():
+            async with self._scoped_conn(tid) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO kg_held_facts (
+                        tenant_id, held_id, kb_id, chunk_id, status, hold_reason, acl_groups, held_json, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, NOW())
+                    ON CONFLICT (tenant_id, held_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        hold_reason = EXCLUDED.hold_reason,
+                        acl_groups = EXCLUDED.acl_groups,
+                        held_json = EXCLUDED.held_json,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                )
+        return len(records)
+
+    async def get_held_fact(
+        self,
+        tenant_id: str,
+        held_id: str,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> HeldFactRecord | None:
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                "SELECT held_json, acl_groups FROM kg_held_facts WHERE tenant_id = $1 AND held_id = $2",
+                tenant_id,
+                held_id,
+            )
+            if not row:
+                return None
+            rec_acls = self._parse_json_safe(row["acl_groups"]) or ["public"]
+            if caller_acl_groups is not None:
+                r_set = {str(g).lower() for g in rec_acls}
+                c_set = {str(g).lower() for g in caller_acl_groups}
+                if "public" not in r_set and not (r_set & c_set):
+                    return None
+            return HeldFactRecord.model_validate(self._parse_json_safe(row["held_json"]))
+
+    async def list_held_facts(
+        self,
+        tenant_id: str,
+        status: str | None = None,
+        kb_id: str | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+        limit: int = 100,
+    ) -> list[HeldFactRecord]:
+        st_norm = status.strip().upper() if status else None
+        acl_list = [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT held_json, acl_groups
+                FROM kg_held_facts
+                WHERE tenant_id = $1
+                  AND ($2::text IS NULL OR status = $2)
+                  AND ($3::text IS NULL OR kb_id = $3)
+                ORDER BY updated_at DESC
+                LIMIT $4::int
+                """,
+                tenant_id,
+                st_norm,
+                kb_id,
+                max(limit * 2, 100),
+            )
+            out: list[HeldFactRecord] = []
+            for r in rows:
+                rec_acls = self._parse_json_safe(r["acl_groups"]) or ["public"]
+                if acl_list is not None:
+                    r_set = {str(g).lower() for g in rec_acls}
+                    if "public" not in r_set and not (r_set & set(acl_list)):
+                        continue
+                out.append(HeldFactRecord.model_validate(self._parse_json_safe(r["held_json"])))
+                if len(out) >= limit:
+                    break
+            return out
+
+    async def delete_held_facts_for_chunks(
+        self, tenant_id: str, chunk_ids: Sequence[str], only_held: bool = True
+    ) -> int:
+        if not chunk_ids:
+            return 0
+        async with self._scoped_conn(tenant_id) as conn:
+            if only_held:
+                res = await conn.execute(
+                    "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND chunk_id = ANY($2::text[]) AND status = 'HELD'",
+                    tenant_id,
+                    list(chunk_ids),
+                )
+            else:
+                res = await conn.execute(
+                    "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])",
+                    tenant_id,
+                    list(chunk_ids),
+                )
+            return int(res.split()[-1])
+
+    async def delete_watermarks_for_chunks(
+        self, kb_chunk_pairs: Sequence[tuple[str, str]]
+    ) -> int:
+        if not kb_chunk_pairs:
+            return 0
+        by_kb: dict[str, list[str]] = {}
+        for kb_id, cid in kb_chunk_pairs:
+            by_kb.setdefault(kb_id, []).append(cid)
+        removed = 0
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            for kb_id, cids in by_kb.items():
+                res = await conn.execute(
+                    "DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1 AND chunk_id = ANY($2::text[])",
+                    kb_id,
+                    cids,
+                )
+                parts = str(res).split()
+                if parts and parts[-1].isdigit():
+                    removed += int(parts[-1])
+        return removed
+
+    async def invalidate_chunk_watermarks(
+        self,
+        tenant_id: str,
+        kb_ids: Sequence[str] | None = None,
+        domain_paths: Sequence[str] | None = None,
+        lexical_terms: Sequence[str] | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> int:
+        kb_list = list(kb_ids) if kb_ids else None
+        cid_list = list(chunk_ids) if chunk_ids else None
+        dom_exact, dom_prefixes = _sql_domain_filters(domain_paths)
+        terms = [t.strip().lower() for t in (lexical_terms or []) if len(t.strip()) >= 3]
+        if kb_list is None and cid_list is None and dom_exact is None and not terms:
+            return 0
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT c.kb_id, c.chunk_id, c.text, c.domain_tag, c.doc_id
+                FROM unified_rag_chunks c
+                INNER JOIN kb_ingestion_watermarks w
+                  ON c.kb_id = w.kb_id AND c.chunk_id = w.chunk_id
+                WHERE c.tenant_id = $1
+                  AND ($2::text[] IS NULL OR c.kb_id = ANY($2::text[]))
+                  AND ($3::text[] IS NULL OR c.chunk_id = ANY($3::text[]))
+                  AND (
+                        $4::text[] IS NULL
+                        OR lower(c.domain_tag) = ANY($4::text[])
+                        OR lower(c.domain_tag) LIKE ANY($5::text[])
+                  )
+                """,
+                tenant_id,
+                kb_list,
+                cid_list,
+                dom_exact,
+                dom_prefixes,
+            )
+        if not rows:
+            return 0
+        if not terms:
+            return await self.delete_watermarks_for_chunks(
+                [(str(r["kb_id"]), str(r["chunk_id"])) for r in rows]
+            )
+        probes = [
+            RetrievedChunkContext(
+                chunk_id=str(r["chunk_id"]),
+                kb_id=str(r["kb_id"]),
+                domain_tag=str(r["domain_tag"]),
+                doc_id=str(r["doc_id"]),
+                text=str(r["text"] or ""),
+                rrf_score=0.0,
+            )
+            for r in rows
+        ]
+        await self._resolve_reference_text(probes, tenant_id=tenant_id)
+        matched_pairs = [
+            (p.kb_id, p.chunk_id)
+            for p in probes
+            if any(term in (p.text or "").lower() for term in terms)
+        ]
+        return await self.delete_watermarks_for_chunks(matched_pairs)
 
     async def upsert_canonical_entity_embeddings(self, entities: Sequence[KGEntityNode]) -> None:
         if not entities:

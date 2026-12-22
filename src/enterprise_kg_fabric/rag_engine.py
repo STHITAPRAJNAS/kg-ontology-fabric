@@ -15,6 +15,7 @@ from .models import (
     KGEntityNode,
     OntologyStatus,
     QueryRouteDecision,
+    QueryRouteExplanation,
     domain_matches_filter,
 )
 from .vector_clustering import EmbeddingProvider, run_blocking
@@ -273,11 +274,23 @@ class EnterpriseHybridGraphRAGEngine:
         allow_llm_calls: bool = True,
     ) -> GraphRAGQueryResponse:
         t0 = time.perf_counter()
-        route = (
-            AdaptiveQueryRouter.classify_query(request.query, as_of_iso=request.as_of_iso)
-            if request.use_adaptive_routing
-            else QueryRouteDecision.LOCAL_MULTIHOP_PPR
-        )
+        if request.use_adaptive_routing:
+            route_exp = AdaptiveQueryRouter.explain_route(
+                request.query, as_of_iso=request.as_of_iso, tbox=tbox
+            )
+            route = route_exp.selected_route
+        else:
+            route = QueryRouteDecision.LOCAL_MULTIHOP_PPR
+            route_exp = QueryRouteExplanation(
+                selected_route=route,
+                candidate_route=route,
+                confidence=1.0,
+                reason="Adaptive routing disabled by caller (use_adaptive_routing=False); pinned to LOCAL_MULTIHOP_PPR.",
+                matched_signals=["explicit_pin:LOCAL_MULTIHOP_PPR"],
+                route_scores={route.value: 1.0},
+                fallback_applied=False,
+                cost_tier="medium",
+            )
 
         # Route A / DRIFT Priming: Microsoft GraphRAG Global Sensemaking via Persisted Communities
         drift_communities: list[Any] = []
@@ -357,6 +370,7 @@ class EnterpriseHybridGraphRAGEngine:
                     tenant_id=request.tenant_id,
                     tbox_version=tbox.version,
                     route_taken=route,
+                    route_explanation=route_exp,
                     synthesized_answer=g_ans,
                     generated_opencypher_query="-- Routed to Persisted Leiden Community Global Sensemaking + Vector RRF",
                     chunk_contexts=g_chunks,
@@ -410,6 +424,7 @@ class EnterpriseHybridGraphRAGEngine:
                 tenant_id=request.tenant_id,
                 tbox_version=tbox.version,
                 route_taken=route,
+                route_explanation=route_exp,
                 synthesized_answer=fast_ans,
                 generated_opencypher_query="-- Skipped via AdaptiveQueryRouter (FACTUAL_VECTOR)",
                 chunk_contexts=chunk_contexts,
@@ -675,6 +690,7 @@ class EnterpriseHybridGraphRAGEngine:
             tenant_id=request.tenant_id,
             tbox_version=tbox.version,
             route_taken=route,
+            route_explanation=route_exp,
             synthesized_answer=final_answer,
             generated_opencypher_query=cypher_query,
             opencypher_results=opencypher_rows,
