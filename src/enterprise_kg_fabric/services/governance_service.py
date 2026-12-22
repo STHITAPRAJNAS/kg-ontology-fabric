@@ -1715,6 +1715,7 @@ class OntologyGovernanceService:
             default_acl_groups=request.default_acl_groups,
             quarantine_unverified_generated=request.quarantine_unverified_generated,
             existing_entities=existing_entities,
+            extract_prose_with_llm=request.extract_prose_with_llm,
         )
 
         if request.stage_as_proposal:

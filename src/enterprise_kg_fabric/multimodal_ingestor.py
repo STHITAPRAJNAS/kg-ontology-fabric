@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +205,50 @@ class MultimodalDocumentIngestor:
                         "structured_triples": triples,
                     },
                 )
+
+        # 5b. Zero-Model SQL DDL Schema Parsing (.sql)
+        if suffix == ".sql":
+            ddl_md, entities, triples = cls.parse_sql_ddl_to_triples(
+                raw_text, catalog_name="sql_ddl", schema_name=path.stem
+            )
+            return RawDocumentInput(
+                doc_id=doc_id,
+                kb_id=kb_id,
+                tenant_id=tenant_id,
+                domain_tag=domain_tag,
+                title=path.name,
+                source_uri=str(path),
+                mime_type="application/sql",
+                content=raw_text if len(raw_text) <= 4000 else ddl_md,
+                acl_groups=acls,
+                metadata={
+                    "parser_engine": "zero_model_sql_ddl",
+                    "zero_model_parsed": True,
+                    "structured_entities": entities,
+                    "structured_triples": triples,
+                },
+            )
+
+        # 5c. HTML / HTM Document & Table Preprocessor (.html, .htm)
+        if suffix in {".html", ".htm"}:
+            html_md, html_triples = cls.parse_html_to_markdown_and_triples(
+                raw_text, doc_title=path.stem
+            )
+            return RawDocumentInput(
+                doc_id=doc_id,
+                kb_id=kb_id,
+                tenant_id=tenant_id,
+                domain_tag=domain_tag,
+                title=path.stem,
+                source_uri=str(path),
+                mime_type="text/html",
+                content=html_md,
+                acl_groups=acls,
+                metadata={
+                    "parser_engine": "html_document_ingestor",
+                    "structured_triples": html_triples,
+                },
+            )
 
         # 6. Markdown / Plaintext with automatic Markdown table-to-triple extraction
         triples = cls.extract_triples_from_markdown_tables(raw_text, table_title=path.stem)
@@ -533,6 +578,240 @@ class MultimodalDocumentIngestor:
         for t in triples[:80]:
             summary_lines.append(f"- `{t['subject']}` --{t['predicate']}--> `{t['object']}`")
         return "\n".join(summary_lines), entities, triples
+
+    # -------------------------------------------------------------------------
+    # Zero-Model SQL DDL & HTML Table Preprocessors
+    # -------------------------------------------------------------------------
+
+    @classmethod
+    def parse_sql_ddl_to_triples(
+        cls,
+        raw_sql: str,
+        *,
+        catalog_name: str = "sql_ddl",
+        schema_name: str = "public",
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+        """
+        Deterministically parses `.sql` `CREATE TABLE` DDL into `DataTable`, `DataColumn`, and
+        relational domain ontology classes/triples with exact line and character `SourceLocator`s
+        and zero LLM calls.
+        """
+        from .adapters.warehouse_adapters import ddl_to_unity_catalog_tables
+        from .catalog_ingestor import CatalogIngestionRequest, DataPlatformCatalogIngestor
+        from .models import EnterpriseCompiledTBox
+        from .schema_ontology_inducer import (
+            RelationalSchemaOntologyInducer,
+            SchemaOntologyInductionRequest,
+        )
+
+        line_offsets = _line_offset_table(raw_sql)
+        lines = raw_sql.splitlines()
+
+        def _find_table_locator(table_name: str) -> dict[str, Any]:
+            pat = re.compile(
+                rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?(?:[A-Za-z0-9_]+\.)*{re.escape(table_name)}[\"`\]]?\b.*?;",
+                re.I | re.S,
+            )
+            m = pat.search(raw_sql)
+            if not m:
+                return {
+                    "char_start": 0,
+                    "char_end": min(len(raw_sql), 120),
+                    "line_start": 1,
+                    "line_end": max(1, min(len(lines), 5)),
+                    "symbol_path": f"{schema_name}.{table_name}",
+                }
+            c0, c1 = m.start(), m.end()
+            ls = 1 + sum(1 for off in line_offsets[1:] if off <= c0)
+            le = 1 + sum(1 for off in line_offsets[1:] if off < c1)
+            return {
+                "char_start": c0,
+                "char_end": c1,
+                "line_start": ls,
+                "line_end": max(ls, le),
+                "symbol_path": f"{schema_name}.{table_name}",
+            }
+
+        clean_schema = re.sub(r"[^A-Za-z0-9_]+", "_", schema_name).strip("_") or "public"
+        uc_payload = ddl_to_unity_catalog_tables(
+            raw_sql,
+            catalog_name=catalog_name,
+            schema_name=clean_schema,
+        )
+        specs = DataPlatformCatalogIngestor.from_databricks_unity_catalog_payload(uc_payload)
+        if not specs:
+            return raw_sql, [], []
+
+        cat_docs, _ = DataPlatformCatalogIngestor.compile_catalog_to_raw_documents(
+            CatalogIngestionRequest(
+                tenant_id="sql_ddl",
+                kb_id="kb_sql_ddl",
+                platform="postgres",
+                tables=specs,
+                column_graph_mode="all",
+                auto_build_graph=False,
+            )
+        )
+        _classes, _rels, onto_docs, _res = RelationalSchemaOntologyInducer.induce_from_schema(
+            SchemaOntologyInductionRequest(
+                tenant_id="sql_ddl",
+                kb_id="kb_sql_ddl",
+                platform="postgres",
+                tables=specs,
+                auto_build_graph=False,
+            ),
+            existing_tbox=EnterpriseCompiledTBox(tenant_id="sql_ddl"),
+        )
+
+        loc_by_fqn = {s.fqn: _find_table_locator(s.table_name) for s in specs}
+        entities: list[dict[str, Any]] = []
+        triples: list[dict[str, Any]] = []
+        summary_parts: list[str] = [f"# SQL DDL Schema `{catalog_name}.{clean_schema}`"]
+
+        for doc in [*cat_docs, *onto_docs]:
+            t_fqn = str(doc.metadata.get("table_fqn") or "")
+            loc = loc_by_fqn.get(t_fqn)
+            c0 = int(loc["char_start"]) if loc else 0
+            c1 = int(loc["char_end"]) if loc else min(len(raw_sql), 120)
+            quote = raw_sql[c0:c1].strip()[:260] if raw_sql else doc.title
+            for se in doc.metadata.get("structured_entities", []):
+                if isinstance(se, dict):
+                    entities.append({**se, **({"source_locator": loc} if loc else {})})
+            for st in doc.metadata.get("structured_triples", []):
+                if isinstance(st, dict):
+                    triples.append(
+                        {
+                            **st,
+                            "evidence_quote": quote,
+                            **({"source_locator": loc} if loc else {}),
+                        }
+                    )
+            summary_parts.append(doc.content)
+
+        return "\n\n".join(summary_parts), entities, triples
+
+    @classmethod
+    def parse_html_to_markdown_and_triples(
+        cls,
+        raw_html: str,
+        doc_title: str = "html_document",
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """
+        Converts HTML headings, paragraphs, list items, and `<table>` elements into clean
+        Markdown + cell-located (`R{row}C{col}`) structured triples using stdlib `html.parser`.
+        """
+
+        class _SimpleHTMLTableAndTextParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.skip_depth = 0
+                self.in_table = False
+                self.in_row = False
+                self.in_cell = False
+                self.heading_level = 0
+                self.buf: list[str] = []
+                self.blocks: list[str] = []
+                self.tables: list[list[list[str]]] = []
+                self.cur_table: list[list[str]] = []
+                self.cur_row: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                t = tag.lower()
+                if t in {"script", "style", "noscript"}:
+                    self.skip_depth += 1
+                    return
+                if self.skip_depth:
+                    return
+                if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                    self._flush_text_block()
+                    self.heading_level = int(t[1])
+                elif t in {"p", "li", "div", "section", "article"} and not self.in_table:
+                    self._flush_text_block()
+                elif t == "table":
+                    self._flush_text_block()
+                    self.in_table = True
+                    self.cur_table = []
+                elif t == "tr" and self.in_table:
+                    self.in_row = True
+                    self.cur_row = []
+                elif t in {"th", "td"} and self.in_row:
+                    self.in_cell = True
+                    self.buf = []
+
+            def handle_endtag(self, tag: str) -> None:
+                t = tag.lower()
+                if t in {"script", "style", "noscript"} and self.skip_depth > 0:
+                    self.skip_depth -= 1
+                    return
+                if self.skip_depth:
+                    return
+                if t in {"th", "td"} and self.in_cell:
+                    self.cur_row.append(" ".join("".join(self.buf).split()))
+                    self.buf = []
+                    self.in_cell = False
+                elif t == "tr" and self.in_row:
+                    if any(c for c in self.cur_row):
+                        self.cur_table.append(self.cur_row)
+                    self.cur_row = []
+                    self.in_row = False
+                elif t == "table" and self.in_table:
+                    if self.cur_table:
+                        self.tables.append(self.cur_table)
+                    self.cur_table = []
+                    self.in_table = False
+                elif t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                    txt = " ".join("".join(self.buf).split())
+                    if txt:
+                        self.blocks.append(f"{'#' * max(1, self.heading_level)} {txt}")
+                    self.buf = []
+                    self.heading_level = 0
+                elif t in {"p", "li"} and not self.in_table:
+                    self._flush_text_block(prefix="- " if t == "li" else "")
+
+            def handle_data(self, data: str) -> None:
+                if self.skip_depth:
+                    return
+                if self.in_cell or not self.in_table:
+                    self.buf.append(data)
+
+            def _flush_text_block(self, prefix: str = "") -> None:
+                if self.in_table:
+                    return
+                txt = " ".join("".join(self.buf).split())
+                self.buf = []
+                if txt:
+                    self.blocks.append(f"{prefix}{txt}")
+
+        parser = _SimpleHTMLTableAndTextParser()
+        parser.feed(raw_html)
+        parser._flush_text_block()
+
+        all_triples: list[dict[str, Any]] = []
+        md_parts = list(parser.blocks)
+        for tbl_idx, grid in enumerate(parser.tables, start=1):
+            if len(grid) < 2:
+                continue
+            headers = [h or f"col_{i + 1}" for i, h in enumerate(grid[0])]
+            md_tbl = [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join("---" for _ in headers) + " |",
+            ]
+            row_dicts: list[dict[str, str]] = []
+            for r in grid[1:]:
+                padded = [*r, *([""] * max(0, len(headers) - len(r)))][: len(headers)]
+                md_tbl.append("| " + " | ".join(padded) + " |")
+                row_dicts.append(dict(zip(headers, padded)))
+            md_parts.append("\n".join(md_tbl))
+            all_triples.extend(
+                cls._extract_triples_from_row_dicts(
+                    row_dicts,
+                    table_title=doc_title,
+                    sheet_name=f"{doc_title}#table{tbl_idx}",
+                    headers=headers,
+                )
+            )
+
+        return ("\n\n".join(md_parts) if md_parts else raw_html), all_triples
 
     @staticmethod
     def _extract_ast_calls(

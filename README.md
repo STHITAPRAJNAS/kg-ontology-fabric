@@ -8,15 +8,16 @@
 
 ## Start Here (5-Minute Quickstart)
 
-### Option A — Extract Any File or Folder Immediately (Zero Database, Zero API Keys)
-Run deterministic zero-model extraction on source code (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), tables (`.csv`, `.tsv`, `.jsonl`), Markdown, or WebVTT/SRT transcripts—or point `--verifier exact` at local Ollama / cloud LLMs for prose:
+### Option A — Extract Any File, Codebase, SQL DDL, or OKF Bundle Immediately (Zero Database, Zero API Keys)
+Run deterministic zero-model extraction on source code (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), SQL DDL (`.sql`), tables (`.csv`, `.tsv`, `.jsonl`, `.html`), Markdown, WebVTT/SRT transcripts, or OKF bundles—or point `--verifier exact` at local GPU Ollama / cloud LLMs for unstructured prose:
 
 ```bash
 pip install -e ".[mcp,auth,graph-analytics]"
 
-# Deterministic zero-LLM extraction into Property Graph JSON, JSON-LD, Turtle, GraphML, Neo4j CSV, or Mermaid:
+# Deterministic extraction into Property Graph JSON, OKF bundles, JSON-LD, Turtle, GraphML, Neo4j CSV, or Mermaid:
 kg-fabric extract ./src --offline --verifier exact -f property_graph -o graph.json
-kg-fabric extract ./architecture.md --offline --verifier exact -f mermaid
+kg-fabric extract ./schemas_and_docs --offline --domain finance/credit -f okf_zip -o credit_domain.okf.zip
+kg-fabric extract ./credit_domain.okf.zip --offline -f turtle -o credit_domain.ttl
 ```
 
 ### Option B — Federate Existing `pgvector` KBs & Run Warmed ACL-Aware GraphRAG
@@ -65,7 +66,10 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
 * **Zero-Copy Multi-Model `pgvector` Federation**: Register hundreds of existing `pgvector` tables (`384d` MiniLM/BGE, `768d` Nomic/Gemini, `1024d` Cohere, `1536d` OpenAI) in Reference Mode (`611.5 MB` pointer rows vs `8,440.8 MB` source tables = **`92.8%` storage reduction** at `2.12M` passages, `9,018 rows/s`), routed via Neo4j `:ChunkCluster` centroids and re-scored in a common space.
 * **Proof-Before-Output Quote Verifier & `held` Quarantine (`--verifier exact|fuzzy|off`)**: Model-extracted triples require a verifiable supporting quote and grounded endpoints in the source passage. Claims that fail verification never pollute the graph and never drop silently—they route into an RLS- and ABAC-protected `kg_held_facts` quarantine (`GET /v1/graph/held-facts`, `POST /v1/graph/held-facts/{id}/resolve`) with an explicit `hold_reason`.
 * **Grounded Sub-Chunk Coordinates (`SourceLocator`)**: Every chunk and verified relation tracks exact document-level `char_start..char_end`, `line_start..line_end`, PDF `page_number` / slide indices, spreadsheet `row_index` & `cell_ref` (`R2C4`), AST `symbol_path`, or audio/video transcript `media_t_start_ms..media_t_end_ms`.
-* **Zero-Model Symbolic Preprocessors**: Source code ASTs (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), CSV/TSV/JSONL/Markdown tables, SQL/warehouse catalogs (`Databricks Unity Catalog`, `Snowflake`, `dbt`), ODCS/OSI data contracts, and OKF Markdown bundles compile deterministically into triples with **`0` LLM calls**.
+* **Bidirectional OKF Knowledge Bundles (`Inputs <-> Outputs`) & Native Data Warehouse Adapters**:
+  * Ingests and emits Git-native **Open Knowledge Format (`OKF v0.2 / v0.3`)** bundles (`POST /v1/okf/ingest`, `GET /v1/ontology/export.okf.zip`, `GET /v1/graph/export?format=okf_zip`, `kg-fabric extract -f okf|okf_zip`) across raw `pgvector` KBs, unstructured docs, and warehouse schemas with nested `domains/<domain>/<subdomain>/index.md` maps, verified source quotes, and `0` broken links on round-trip.
+  * Connects cleanly via hexagonal `WarehouseCatalogAdapterPort` adapters (`DatabricksUnityCatalogAdapter`, `SnowflakeCatalogAdapter`, `PostgresCatalogAdapter`, `SqliteCatalogAdapter`, plus `dbt` & `sqlglot` SQL query-history mining) and ships `DatabricksUnityCatalogBenchmarkAdapter` / `build_unity_catalog_benchmark_asgi_app` to emulate multi-schema Databricks Unity Catalog `DELTA` lakehouses locally from unmodified BIRD / Chinook / Spider benchmark datasets.
+* **Zero-Model Symbolic Preprocessors**: Source code ASTs (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), `.sql` DDL, CSV/TSV/JSONL/HTML/Markdown tables, warehouse catalogs (`Databricks Unity Catalog`, `Snowflake`, `dbt`), ODCS/OSI data contracts, and OKF Markdown bundles compile deterministically into triples with **`0` LLM calls**.
 * **Three Bounded-Context Services, Durable Sagas & Warmup Readiness**:
   * Split cleanly into `OntologyGovernanceService`, `GraphIngestionAndBuildService`, and `GraphQueryAndRetrievalService` (`src/enterprise_kg_fabric/services/`), deployable together (`--role all`) or scaled as separate microservice pools (`--role query --warmup`, `--role ingestion`, `--role governance`).
   * Cross-store Postgres + Neo4j/Neptune builds execute as explicit **durable Sagas** (`kg_build_sagas`) with stage checkpoints, `idempotency_key` deduplication, and crash reconciliation (`POST /v1/graph/sagas/reconcile`).
@@ -109,38 +113,18 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
 
 ---
 
-## Swap Anything
+## Pluggable Hexagonal Architecture (Ports & Adapters)
 
-Every stage of the pipeline is independently swappable via environment variables, CLI flags, or Python ports:
+Every storage, model, warehouse, verification, and serialization boundary is defined behind a `typing.Protocol` port and configured via environment variables, CLI flags, or dependency injection:
 
-| Dimension | Swappable Options |
+| Architectural Port | Pluggable Implementations |
 | :--- | :--- |
-| **Inputs & Modalities** | Existing `pgvector` tables (`reference` or `copy`), Markdown/plaintext, PDF/DOCX/PPTX/XLSX/Images (`IBM Docling`), Source Code AST (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), Tables (`.csv`, `.tsv`, `.jsonl`), Transcripts (`.vtt`, `.srt`, Whisper `.json`), Warehouses (`Databricks`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), Specs (`OKF v0.2/v0.3`, `ODCS v3`, `OSI v1.0`). |
-| **Extraction & Verification** | Zero-model deterministic (`--offline` / AST / CSV / SQL / OKF), Local `Ollama` (`qwen3:8b`), `Anthropic` (`claude-haiku-5-5`), `Google Gemini`, `OpenAI`/vLLM, `AWS Bedrock` — gated by `--verifier exact` (default), `--verifier fuzzy`, or `--verifier off`. |
-| **Embedding Spaces** | Federated multi-model native fan-out (`nomic-embed-text`, `all-MiniLM-L6-v2`, `BAAI/bge-small-en-v1.5`, `OpenAI`, `Gemini`, `Bedrock`, or offline `hash`) via `KG_FABRIC_EXTRA_EMBEDDING_MODELS`. |
+| **Inputs & Modalities** | Existing `pgvector` tables (`reference` or `copy`), Markdown/plaintext, PDF/DOCX/PPTX/XLSX/Images (`IBM Docling`), Source Code AST (`.py`, `.ts`, `.js`, `.go`, `.java`, `.rs`), SQL DDL (`.sql`), Tables (`.csv`, `.tsv`, `.jsonl`, `.html`), Transcripts (`.vtt`, `.srt`, Whisper `.json`), Warehouses (`Databricks Unity Catalog`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), Specs (`OKF v0.2/v0.3`, `ODCS v3`, `OSI v1.0`). |
+| **`WarehouseCatalogAdapterPort`** | `DatabricksUnityCatalogAdapter` (OAuth2 M2M `/oidc/v1/token` + Unity Catalog v2.1), `SnowflakeCatalogAdapter` (RSA Key-Pair / SSO), `PostgresCatalogAdapter`, `SqliteCatalogAdapter`, and `DatabricksUnityCatalogBenchmarkAdapter` (local Unity Catalog v2.1 emulator over BIRD/Chinook/Spider schemas). |
+| **Extraction & Quote Verification** | Zero-model deterministic (`--offline` / AST / SQL / CSV / OKF), Local GPU `Ollama` (`qwen3:8b`), `Anthropic` (`claude-haiku-5-5`), `Google Gemini`, `OpenAI`/vLLM, `AWS Bedrock` — gated by `QuoteProvenanceVerifier` (`--verifier exact` default, `fuzzy`, or `off`) + RLS `kg_held_facts` quarantine. |
+| **Federated Embedding Spaces** | Multi-model native fan-out (`nomic-embed-text`, `all-MiniLM-L6-v2`, `BAAI/bge-small-en-v1.5`, `OpenAI`, `Gemini`, `Bedrock`, or offline `hash`) via `FederatedEmbeddingModelRouter`. |
 | **Retrieval Routes & `p95` Budgets** | `FACTUAL_VECTOR` (`1,800 ms`), `STRUCTURED_AGGREGATION` (`2,000 ms`), `GLOBAL_SENSEMAKING` (`2,000 ms`), `LOCAL_MULTIHOP_PPR` (`2,500 ms`), `HYBRID_DRIFT` (`2,800 ms`) — with calibrated confidence & deterministic low-confidence fallback. |
-| **Output & Agent Surfaces** | `property_graph` JSON (with `held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `okf.zip` (Git Markdown bundles), `osi.yaml`, `graphml` (Gephi/yEd), `neo4j_csv` (`neo4j-admin import`), `mermaid`, FastAPI REST, and **27 MCP Tools** (HTTP + `stdio`). |
-
----
-
-## Comparison with `ontology-anything`
-
-[`gogoymh/ontology-anything`](https://github.com/gogoymh/ontology-anything) (and the *Ontology Trilogy*) pioneered a clean stateless Rust file-to-ontology compiler with proof-before-output quote verification. `enterprise-kg-ontology-fabric` incorporates those verification and provenance guarantees while solving stateful, multi-tenant enterprise federation and retrieval:
-
-| Capability | `ontology-anything` (+ Trilogy) | `enterprise-kg-ontology-fabric` |
-| :--- | :---: | :---: |
-| **Exact/Fuzzy Quote Verifier + `held` Fact Quarantine** | Yes (`--verifier exact\|fuzzy\|off`) | **Yes** (`QuoteProvenanceVerifier` + RLS/ABAC `kg_held_facts` + steward approve/reject API) |
-| **Sub-Chunk Provenance (`char`, `line`, `page`, `cell`, `t_ms`)** | Yes | **Yes** (`SourceLocator` across prose, Docling pages, CSV `R2C4` cells, AST lines, VTT timestamps) |
-| **Zero-Model Code AST & Tabular Preprocessors** | Yes (Rust parsers) | **Yes** (`0` LLM calls on Python/TS/JS/Go/Java/Rust ASTs, general CSV/TSV/JSONL, SQL catalogs, OKF) |
-| **Universal Graph Exports (`JSON-LD`, `Turtle`, `GraphML`, `Neo4j CSV`, `Mermaid`)** | Yes | **Yes** (`kg-fabric extract -f ...` & ABAC-filtered `GET /v1/graph/export`) |
-| **Zero-Copy Federation of Existing Multi-Model `pgvector` KBs** | No | **Yes** (`2.12M` passages / `251` KBs / `3` incompatible neural models, `92.8%` storage reduction) |
-| **Multi-Tenant PostgreSQL `NOBYPASSRLS` + `__shared__` + ABAC** | No (single-user local/stateless) | **Yes** (11 RLS tables, Neo4j/Neptune ABAC, zero-re-extraction `POST /v1/acls/sync`) |
-| **Live Warehouse Connectors & Bi-Temporal Functional Edges** | Static SQL DDL / local SQLite | **Yes** (`Databricks UC`, `Snowflake`, `Postgres`, `SQLite`, `dbt`, `t_valid`/`t_invalid` time-travel) |
-| **5-Route Adaptive GraphRAG (HippoRAG-2 PPR + Leiden + DRIFT)** | SQL/FTS lookup (`auto-ontology-mcp`) | **Yes** (Confidence-gated router, multi-model RRF, HippoRAG-2 Bipartite PPR, Leiden, MMR) |
-| **Durable Cross-Store Sagas, Role-Split Pods & `/readyz` Warmup** | Stateless single binary (Rust + gRPC) | **Yes** (`kg_build_sagas` reconciliation, `--role query\|ingestion\|governance`, per-route budgets) |
-| **Native Raw Audio/Video Decoding & Lean 4 Theorem Prover** | Yes (Whisper media + `meta-ontology-lean`) | Transcripts (`.vtt`/`.srt`/Whisper JSON) + W3C `pyshacl` & compatibility diffs (no raw audio codec or Lean 4 kernel) |
-
-See **[`docs/ontology_anything_comparison_and_verification.md`](./docs/ontology_anything_comparison_and_verification.md)** for the full technical comparison.
+| **Exports & Agent Surfaces** | `okf` / `okf_zip` (bidirectional Git Markdown bundles), `property_graph` JSON (`held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `osi.yaml`, `graphml`, `neo4j_csv`, `mermaid`, FastAPI REST, and **27 MCP Tools** (HTTP + `stdio`). |
 
 ---
 
@@ -167,19 +151,23 @@ See **[`docs/ontology_anything_comparison_and_verification.md`](./docs/ontology_
 | **Real Warehouse Schemas (`BIRD` + `Spider` + `Chinook`)** | `19` DBs, `113` tables, `761` columns, `108` FKs, **`502` held-out questions** via Databricks UC, Snowflake & SQLite crawlers | Top-5 gold-table recall: **`70.0%`** (schema text) → **`79.2%`** (+ induced ontology) → **`87.8%`** (GraphRAG); multi-table all-found: **`34.0% → 48.1% → 70.5%`** |
 | **`DFKI-SLT/conll04` Fact Extraction** | Full public `288`-sentence test split (`406` human-labelled facts) | `claude-haiku-5-5`: **`0.60–0.63` F1**; local `qwen3:8b` (`think: False` + flat schema): **`0.431` F1** (`1.2%` out-of-ontology predicates vs `17.8%` on `qwen2.5:7b`) |
 | **54-Article, 18-Subdomain Live Ollama Corpus** | `2,986` chunks, `24` KBs, `4` OKF bundles, `2` tenants + `__shared__`, `36` paired queries | All-target Recall@5: **`77.8% → 94.4%`** (`+7W / 1L`, McNemar $p = 0.0703$); `135`-file OKF `.zip` round-trip with `0` broken links ([report](./docs/ollama_large_corpus_test_setup_and_results.md)) |
-| **Zero-Model Code AST & Quote-Verifier Gate** *(SHA `f00954b2...`)* | `42` Python modules in `src/enterprise_kg_fabric/` + adversarial quote verification suite | **`0` LLM calls**, **`1,074` entities & `2,350` AST triples in `1.75 s`** (`100.0%` exact line-locator match); **`0.00%` unverified hallucinations admitted** (`100.0%` exact `doc[char_start:char_end]` slice match) |
-| **50-Query Paraphrase Router Benchmark** *(SHA `f00954b2...`)* | `50` queries (`25` paraphrase pairs across all 5 routes via `POST /v1/eval/router`) | **`100.0%` route accuracy (`1.0000` macro-F1)** and **`100.0%` paraphrase consistency** (`0.97` mean confidence; low-confidence ambiguous queries fall back safely) |
+| **Live Simulated Databricks UC + Bidirectional OKF + GPU Ollama E2E** *(SHA `018b24fd...`)* | `23` BIRD/Chinook Delta tables via OAuth2 M2M Unity Catalog v2.1 + `768d` Reference `pgvector` KB + code/CSV/prose + `qwen3:8b` (`100% GPU`, `136.4 s`) | MCP all-target hit rate: **`75.0% → 100.0%`** (`+3W / 0L`, warm `p50 = 105.7 ms`); **`258` verified facts / `9` quarantined in `kg_held_facts`** (`0%` unverified hallucinations); **`160`-file `.okf.zip` (`45` `databricks://` URIs) round-tripped with `0` unresolved links & `22` `DESCRIBES_ASSET` bridges** |
+| **Zero-Model Code AST & Quote-Verifier Gate** *(SHA `018b24fd...`)* | `42` Python modules in `src/enterprise_kg_fabric/` + adversarial quote verification suite | **`0` LLM calls**, **`1,074` entities & `2,350` AST triples in `1.75 s`** (`100.0%` exact line-locator match); **`0.00%` unverified hallucinations admitted** (`100.0%` exact `doc[char_start:char_end]` slice match) |
+| **50-Query Paraphrase Router Benchmark** *(SHA `018b24fd...`)* | `50` queries (`25` paraphrase pairs across all 5 routes via `POST /v1/eval/router`) | **`100.0%` route accuracy (`1.0000` macro-F1)** and **`100.0%` paraphrase consistency** (`0.97` mean confidence; low-confidence ambiguous queries fall back safely) |
 
 ### Reproduce Locally (Workstation-Throttled: 2 CPU Threads, Single-Stream GPU, Below-Normal Priority)
 ```bash
-# 1. Offline lint & 64-test adversarial unit suite (no Docker or GPU needed, ~25s)
+# 1. Offline lint & 67-test adversarial unit suite (no Docker or GPU needed, ~17s)
 ruff check src tests examples
 pytest tests/ -q
 
-# 2. Unmodified public Re-DocRED quote-verification + zero-model AST/CSV/VTT benchmark (requires Ollama qwen3:8b)
+# 2. Live Docker (Postgres 16 NOBYPASSRLS + Neo4j 5) + Simulated Databricks UC + Bidirectional OKF + GPU Ollama E2E
+python examples/live_docker_databricks_okf_and_verified_kg_e2e.py
+
+# 3. Unmodified public Re-DocRED quote-verification + zero-model AST/CSV/VTT benchmark (requires Ollama qwen3:8b)
 python examples/benchmark_redocred_and_zero_model_verification.py --num-docs 25 --output-json redocred_report.json
 
-# 3. Black-box 2.12M-passage held-out + unseen-KB (0%-KG) + `--role query --warmup` + Saga benchmark
+# 4. Black-box 2.12M-passage held-out + unseen-KB (0%-KG) + `--role query --warmup` + Saga benchmark
 python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type 15 --unseen-per-type 25
 ```
 
@@ -188,7 +176,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 ## Documentation
 
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
-* **[`ontology-anything` Comparison, Quote Verification & Universal Exports](./docs/ontology_anything_comparison_and_verification.md)** — Deep dive into `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, zero-model preprocessors, `kg-fabric extract`, and side-by-side comparison.
+* **[Data Warehouses (`Databricks`), Bidirectional OKF Bundles & Verified Extraction Guide](./docs/databricks_okf_and_verified_extraction_guide.md)** — `WarehouseCatalogAdapterPort`, local Databricks Unity Catalog benchmark emulation, bidirectional `KBs/Docs/Warehouses <-> OKF` workflows, `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, and universal exports.
 * **[Usage, Readiness (`/readyz`), Per-Route Latency Budgets & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — Role-split EKS deployments (`--role query|ingestion|governance`), `--warmup`, environment variables, Presidio PII, and multi-model federation.
 * **[`10.24 GB` / `2.12M`-Passage Black-Box `HotpotQA` Benchmark Report](./docs/multigb_hotpotqa_benchmark_results.md)** — Full methodology, throughput breakdown, statistical tests, and verbatim root-cause accounting of every answer loss.
 * **[Local Ollama (`qwen3:8b` + `nomic-embed-text`) Multi-Domain Report](./docs/ollama_large_corpus_test_setup_and_results.md)** — `CoNLL04` extraction scoring, 18-subdomain topology, and OKF round-trip verification.

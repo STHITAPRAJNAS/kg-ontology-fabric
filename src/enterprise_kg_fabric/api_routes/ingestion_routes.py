@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +38,8 @@ from ..models import (
     VectorKBRegistration,
 )
 from ..service import EnterpriseKGOntologyService
+
+logger = logging.getLogger(__name__)
 
 
 def register_ingestion_and_build_routes(
@@ -252,6 +255,7 @@ def register_ingestion_and_build_routes(
         except HTTPException:
             raise
         except Exception as exc:
+            logger.exception("Warehouse connector sync failed for connector_id=%s", connector_id)
             raise HTTPException(
                 status_code=502,
                 detail="Connector crawl failed: source unreachable or rejected the request.",

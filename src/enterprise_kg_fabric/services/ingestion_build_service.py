@@ -18,6 +18,10 @@ from ..adapters.pgvector_store import (
     is_job_heartbeat_stale,
     validate_legacy_table_access,
 )
+from ..adapters.warehouse_adapters import (
+    WarehouseCatalogAdapterPort,
+    build_default_warehouse_adapters,
+)
 from ..auth import get_current_principal
 from ..catalog_ingestor import (
     CatalogIngestionReport,
@@ -150,6 +154,7 @@ class GraphIngestionAndBuildService:
         job_heartbeat_interval_sec: float = 2.0,
         job_stale_timeout_sec: float = 45.0,
         extraction_version: str | None = None,
+        warehouse_adapters: dict[str, WarehouseCatalogAdapterPort] | None = None,
     ) -> None:
         self.canonical_dim = canonical_embedding_dim
         self.llm_concurrency = max(1, int(llm_concurrency))
@@ -200,6 +205,10 @@ class GraphIngestionAndBuildService:
         self._clusters: ClusterIndexSyncContract | None = cluster_contract
         self._schema_induce_fn = schema_induce_fn
         self._build_dispatch_fn = build_dispatch_fn
+        self.warehouse_adapters: dict[str, WarehouseCatalogAdapterPort] = {
+            **build_default_warehouse_adapters(),
+            **(warehouse_adapters or {}),
+        }
 
         self._job_submit_lock = asyncio.Lock()
         self._cancelled_job_ids: set[str] = set()
@@ -228,6 +237,15 @@ class GraphIngestionAndBuildService:
 
     def bind_build_dispatch(self, fn: Callable[..., Any]) -> None:
         self._build_dispatch_fn = fn
+
+    def register_warehouse_adapter(
+        self, platform: str, adapter: WarehouseCatalogAdapterPort
+    ) -> None:
+        """Registers or overrides a `WarehouseCatalogAdapterPort` (e.g. benchmark Databricks Unity Catalog emulator)."""
+        key = platform.strip().lower()
+        if not key:
+            raise ValueError("Warehouse platform key must be non-empty.")
+        self.warehouse_adapters[key] = adapter
 
     async def _invoke_build(self, *args: Any, **kwargs: Any) -> KGGraphBuildReport:
         if self._build_dispatch_fn is not None:
@@ -946,7 +964,11 @@ class GraphIngestionAndBuildService:
                     f"Warehouse connector '{connector_id}' not found for tenant '{safe_tenant}'."
                 )
 
-            live_tables = await DataPlatformCatalogIngestor.crawl_connector(conn)
+            adapter = self.warehouse_adapters.get(conn.platform.lower())
+            if adapter is not None:
+                live_tables = await adapter.crawl_tables(conn)
+            else:
+                live_tables = await DataPlatformCatalogIngestor.crawl_connector(conn)
             new_snapshot: dict[str, list[str]] = {
                 t.fqn: sorted(c.name for c in t.columns) for t in live_tables
             }
@@ -1654,6 +1676,55 @@ class GraphIngestionAndBuildService:
             if include_held
             else []
         )
+        norm_fmt = fmt.strip().lower()
+        if norm_fmt in {"okf", "okf_zip"}:
+            import json as _json
+
+            from ..okf_bundles import export_okf_bundle_files, pack_okf_bundle_zip_bytes
+
+            kbs = await self.vector_store.list_registered_kbs(safe_tenant)
+            kb_domain_by_id = {kb.kb_id: kb.domain_tag for kb in kbs}
+            all_cids = sorted(
+                {cid for ent in all_entities for cid in ent.source_chunk_ids if cid}
+            )[:400]
+            fetched_chunks = (
+                await self.vector_store.fetch_chunks_by_ids(
+                    safe_tenant, all_cids, caller_acl_groups=safe_acls
+                )
+                if all_cids
+                else []
+            )
+            chunks_by_id = (
+                dict(fetched_chunks)
+                if isinstance(fetched_chunks, dict)
+                else {c.chunk_id: c for c in fetched_chunks}
+            )
+            files = export_okf_bundle_files(
+                tbox=tbox,
+                entities={e.entity_id: e for e in all_entities},
+                active_edges=all_edges,
+                tenant_id=safe_tenant,
+                caller_acl_groups=safe_acls,
+                domain_prefix=domain_prefix,
+                kb_domain_by_id=kb_domain_by_id,
+                evidence_chunks_by_id=chunks_by_id,
+            )
+            if norm_fmt == "okf_zip":
+                return (pack_okf_bundle_zip_bytes(files), "application/zip")
+            return (
+                _json.dumps(
+                    {
+                        "format": "okf",
+                        "tenant_id": safe_tenant,
+                        "tbox_version": tbox.version,
+                        "file_count": len(files),
+                        "files": files,
+                    },
+                    indent=2,
+                ),
+                "application/json",
+            )
+
         vis_ents, vis_edges, vis_held = filter_graph_for_export(
             entities=all_entities,
             edges=all_edges,

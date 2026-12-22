@@ -225,6 +225,48 @@ _SAFE_SQL_IDENT = re.compile(r"^[A-Za-z0-9_.\-$]{1,128}$")
 
 
 class DataPlatformCatalogIngestor:
+    @staticmethod
+    def platform_to_resource_scheme(platform: str) -> str:
+        p = (platform or "warehouse").strip().lower()
+        mapping = {
+            "databricks": "databricks",
+            "snowflake": "snowflake",
+            "postgres": "postgresql",
+            "postgresql": "postgresql",
+            "sqlite": "sqlite",
+            "bigquery": "bigquery",
+            "duckdb": "duckdb",
+        }
+        return mapping.get(p, "warehouse")
+
+    @staticmethod
+    def _validate_databricks_base_url(
+        host: str,
+        *,
+        allow_loopback_http: bool | None = None,
+        has_custom_transport: bool = False,
+    ) -> str:
+        from urllib.parse import urlparse
+
+        base = host.strip().rstrip("/")
+        if base.startswith("https://"):
+            return base
+        eff_loopback = (
+            allow_loopback_http
+            if allow_loopback_http is not None
+            else (
+                os.getenv("KG_FABRIC_ALLOW_LOOPBACK_WAREHOUSE_HTTP", "").strip().lower()
+                in {"1", "true", "yes"}
+            )
+        )
+        parsed = urlparse(base)
+        if (
+            (eff_loopback or has_custom_transport)
+            and parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        ):
+            return base
+        raise ValueError("Databricks host URL must use https://")
     """
     Converts structured metadata from Databricks Unity Catalog, Snowflake INFORMATION_SCHEMA /
     ACCOUNT_USAGE, and dbt `manifest.json` into:
@@ -604,6 +646,10 @@ class DataPlatformCatalogIngestor:
             if fk_lines or lineage_lines:
                 sections.append("# Joins & Data Lineage\n" + "\n".join(fk_lines + lineage_lines))
 
+            resource_scheme = DataPlatformCatalogIngestor.platform_to_resource_scheme(
+                request.platform
+            )
+            resource_uri = f"{resource_scheme}://{fqn}"
             docs.append(
                 RawDocumentInput(
                     doc_id=f"cat_{request.platform}_{fqn.replace('.', '_')}",
@@ -611,14 +657,32 @@ class DataPlatformCatalogIngestor:
                     tenant_id=request.tenant_id,
                     domain_tag="data_catalog",
                     title=f"{request.platform.title()} Table {fqn}",
-                    source_uri=f"{request.platform}://{fqn}",
+                    source_uri=resource_uri,
                     acl_groups=acls,
                     content="\n\n".join(sections),
                     metadata={
                         "platform": request.platform,
                         "table_fqn": fqn,
                         "table_type": tbl.table_type,
+                        "resource": resource_uri,
                         "tags": tbl.tags,
+                        "zero_model_parsed": True,
+                        "structured_entities": [
+                            {
+                                "name": fqn,
+                                "class_name": "DataTable",
+                                "confidence": 1.0,
+                                "summary": (
+                                    tbl.comment
+                                    or f"{request.platform.title()} {tbl.table_type} table {fqn}."
+                                ),
+                                "attributes": {
+                                    "resource": resource_uri,
+                                    "platform": request.platform,
+                                    "table_type": tbl.table_type,
+                                },
+                            }
+                        ],
                         "structured_triples": triples,
                     },
                 )
@@ -718,6 +782,12 @@ class DataPlatformCatalogIngestor:
                 if props.get("acl_groups")
                 else list(default_acl_groups or ["public"])
             )
+            prop_upstreams = [
+                u.strip()
+                for u in str(props.get("upstream_tables") or "").split(",")
+                if u.strip() and u.strip() != fqn
+            ]
+            merged_upstreams = list(dict.fromkeys([*upstream_map.get(fqn, []), *prop_upstreams]))
             specs.append(
                 CatalogTableSpec(
                     catalog_name=cat,
@@ -730,7 +800,7 @@ class DataPlatformCatalogIngestor:
                     tags={str(k): str(v) for k, v in props.items()},
                     columns=cols,
                     foreign_keys=fks,
-                    upstream_tables=upstream_map.get(fqn, []),
+                    upstream_tables=merged_upstreams,
                     business_terms=terms,
                     metrics=metrics,
                     source_services=src_svcs,
@@ -1153,6 +1223,7 @@ class DataPlatformCatalogIngestor:
                         "platform": request.platform,
                         "table_fqn": tbl_fqn,
                         "discovered_from": "sql_query_history",
+                        "zero_model_parsed": True,
                         "structured_triples": tbl_triples,
                     },
                 )
@@ -1168,12 +1239,16 @@ class DataPlatformCatalogIngestor:
     # Enterprise Warehouse Auth Helpers & Live Read-Only Remote Fetchers
     # -------------------------------------------------------------------------
 
-    @staticmethod
+    @classmethod
     async def exchange_databricks_oauth_m2m_token(
+        cls,
         host: str,
         client_id: str,
         client_secret: str,
         scope: str = "all-apis",
+        *,
+        http_transport: Any | None = None,
+        allow_loopback_http: bool | None = None,
     ) -> str:
         """
         Exchanges Databricks Service Principal OAuth 2.0 M2M credentials (`client_credentials`)
@@ -1181,10 +1256,15 @@ class DataPlatformCatalogIngestor:
         """
         import httpx
 
-        base = host.strip().rstrip("/")
-        if not base.startswith("https://"):
-            raise ValueError("Databricks host URL must use https://")
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        base = cls._validate_databricks_base_url(
+            host,
+            allow_loopback_http=allow_loopback_http,
+            has_custom_transport=http_transport is not None,
+        )
+        client_kwargs: dict[str, Any] = {"timeout": 20.0}
+        if http_transport is not None:
+            client_kwargs["transport"] = http_transport
+        async with httpx.AsyncClient(**client_kwargs) as client:
             resp = await client.post(
                 f"{base}/oidc/v1/token",
                 data={"grant_type": "client_credentials", "scope": scope},
@@ -1242,6 +1322,9 @@ class DataPlatformCatalogIngestor:
         schema_names: Sequence[str] | None = None,
         updated_since_ms: int | None = None,
         default_acl_groups: list[str] | None = None,
+        *,
+        http_transport: Any | None = None,
+        allow_loopback_http: bool | None = None,
     ) -> list[CatalogTableSpec]:
         """
         Read-only HTTPS client crawling Databricks Unity Catalog schemas & tables.
@@ -1250,21 +1333,30 @@ class DataPlatformCatalogIngestor:
         """
         import httpx
 
-        base = host.strip().rstrip("/")
-        if not base.startswith("https://"):
-            raise ValueError("Databricks host URL must use https://")
+        base = cls._validate_databricks_base_url(
+            host,
+            allow_loopback_http=allow_loopback_http,
+            has_custom_transport=http_transport is not None,
+        )
         bearer = (token or "").strip()
         if not bearer:
             if client_id and client_secret:
                 bearer = await cls.exchange_databricks_oauth_m2m_token(
-                    host=base, client_id=client_id, client_secret=client_secret
+                    host=base,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    http_transport=http_transport,
+                    allow_loopback_http=allow_loopback_http,
                 )
             else:
                 raise ValueError("Provide either Databricks `token` or OAuth M2M (`client_id`, `client_secret`).")
 
         headers = {"Authorization": f"Bearer {bearer}"}
         tables_raw: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(headers=headers, timeout=30.0) as client:
+        client_kwargs: dict[str, Any] = {"headers": headers, "timeout": 30.0}
+        if http_transport is not None:
+            client_kwargs["transport"] = http_transport
+        async with httpx.AsyncClient(**client_kwargs) as client:
 
             async def _list_all(path: str, key: str, params: dict[str, str]) -> list[dict[str, Any]]:
                 # Unity Catalog list APIs are paginated: keep following `next_page_token`

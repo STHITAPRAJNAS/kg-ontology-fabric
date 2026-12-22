@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from .catalog_ingestor import (
     CatalogForeignKeySpec,
     CatalogTableSpec,
+    DataPlatformCatalogIngestor,
 )
 from .models import (
     EnterpriseCompiledTBox,
@@ -38,6 +39,7 @@ from .models import (
     OntologyStatus,
     RawDocumentInput,
     UpperOntologyCategory,
+    normalize_domain_path,
 )
 
 
@@ -74,6 +76,7 @@ class SchemaOntologyInductionRequest(BaseModel):
     infer_implicit_foreign_keys: bool = True
     quarantine_novel_concepts: bool = False
     auto_build_graph: bool = True
+    domain_path: str = ""
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
 
 
@@ -679,12 +682,18 @@ class RelationalSchemaOntologyInducer:
                 syns.add(raw_norm)
             syns.add(tbl.table_name)
 
+            eff_dom = normalize_domain_path(request.domain_path) if request.domain_path else ""
             new_classes[canon_cls] = OntologyClassDef(
                 class_name=canon_cls,
                 upper_category=(
                     existing_cls_def.upper_category
                     if existing_cls_def is not None and canon_cls in existing_tbox.classes
                     else cls.infer_upper_category(canon_cls, archetype)
+                ),
+                domain_path=(
+                    existing_cls_def.domain_path
+                    if existing_cls_def and existing_cls_def.domain_path
+                    else eff_dom
                 ),
                 description=(
                     existing_cls_def.description
@@ -799,14 +808,16 @@ class RelationalSchemaOntologyInducer:
                 )
 
             acls = list(tbl.acl_groups or request.default_acl_groups or ["public"])
+            res_scheme = DataPlatformCatalogIngestor.platform_to_resource_scheme(request.platform)
+            res_uri = f"{res_scheme}://{tbl.fqn}"
             docs.append(
                 RawDocumentInput(
                     doc_id=f"schema_onto_{request.platform}_{tbl.fqn.replace('.', '_')}",
                     kb_id=request.kb_id,
                     tenant_id=request.tenant_id,
-                    domain_tag="schema_ontology",
+                    domain_tag=eff_dom or "schema_ontology",
                     title=f"Domain Concept {canon_cls} ({tbl.fqn})",
-                    source_uri=f"{request.platform}://ontology/{tbl.fqn}",
+                    source_uri=res_uri,
                     acl_groups=acls,
                     content=(
                         f"# Domain Class `{canon_cls}` ({archetype.value})\n"
@@ -820,6 +831,24 @@ class RelationalSchemaOntologyInducer:
                         "table_fqn": tbl.fqn,
                         "induced_class": canon_cls,
                         "archetype": archetype.value,
+                        "resource": res_uri,
+                        "zero_model_parsed": True,
+                        "structured_entities": [
+                            {
+                                "name": canon_cls,
+                                "class_name": canon_cls,
+                                "confidence": 0.96,
+                                "summary": (
+                                    f"Domain {archetype.value} '{canon_cls}' backed by "
+                                    f"{request.platform} table {tbl.fqn}. {tbl.comment}".strip()
+                                ),
+                                "attributes": {
+                                    "resource": res_uri,
+                                    "platform": request.platform,
+                                    "archetype": archetype.value,
+                                },
+                            }
+                        ],
                         "structured_triples": triples,
                     },
                 )

@@ -477,3 +477,397 @@ async def test_universal_graph_exports_abac_and_stateless_cli_extract(tmp_path: 
     cli_payload = json.loads(out_json.read_text(encoding="utf-8"))
     node_labels = {n["label"] for n in cli_payload["nodes"]}
     assert {"InvoiceProcessor", "billing-api", "aurora-billing-01"}.issubset(node_labels)
+
+
+@pytest.mark.asyncio
+async def test_databricks_warehouse_adapter_pattern_benchmark_schemas_and_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Tests `WarehouseCatalogAdapterPort` + `DatabricksUnityCatalogBenchmarkAdapter`:
+      1. Non-loopback plain `http://` URLs remain blocked even when loopback HTTP is enabled.
+      2. OAuth 2.0 M2M (`/oidc/v1/token`) + paginated Unity Catalog v2.1 (`/schemas`, `/tables`)
+         crawl unmodified BIRD `bird_finance` + `chinook_erp` Delta tables via adapter injection.
+      3. Schema-drift detection (`tables_added`, `tables_dropped`, `retracted_dropped_table_docs`)
+         works across consecutive `/v1/catalog/connectors/{id}/sync` runs.
+      4. `mine_sql_query_history` parses multi-table Spark SQL CTAS + 5-way BIRD joins.
+    """
+    import httpx
+
+    from enterprise_kg_fabric import (
+        DataPlatformCatalogIngestor,
+        DatabricksUnityCatalogBenchmarkAdapter,
+        SqlQueryMiningRequest,
+        WarehouseConnectorConfig,
+        get_benchmark_warehouse_sql_history,
+    )
+
+    monkeypatch.setenv("KG_FABRIC_ALLOW_LOOPBACK_WAREHOUSE_HTTP", "true")
+    with pytest.raises(ValueError, match="https://"):
+        DataPlatformCatalogIngestor._validate_databricks_base_url(
+            "http://remote-lakehouse.example.com"
+        )
+
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_HOST", "https://simulated-unity-catalog.databricks.local")
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_CID", "dbx-sp-client")
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_CSEC", "dbx-sp-secret")
+
+    bench_adapter = DatabricksUnityCatalogBenchmarkAdapter(
+        catalog_name="lakehouse_prod",
+        client_id="dbx-sp-client",
+        client_secret="dbx-sp-secret",
+        page_size=3,
+    )
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=32)
+    svc.register_warehouse_adapter("databricks", bench_adapter)
+
+    await svc.register_warehouse_connector(
+        WarehouseConnectorConfig(
+            connector_id="conn_dbx_lakehouse",
+            tenant_id="t_dbx",
+            kb_id="kb_dbx_uc",
+            platform="databricks",
+            host_or_dsn_env="KG_FABRIC_CONN_DBX_HOST",
+            client_id_env="KG_FABRIC_CONN_DBX_CID",
+            client_secret_env="KG_FABRIC_CONN_DBX_CSEC",
+            catalog_name="lakehouse_prod",
+            induce_domain_ontology=True,
+        )
+    )
+    sync1 = await svc.sync_warehouse_connector("t_dbx", "conn_dbx_lakehouse")
+    assert sync1.tables_crawled == 15  # 8 BIRD financial + 7 Chinook ERP tables
+    assert sync1.domain_classes_induced >= 10
+    assert sync1.domain_relations_induced >= 8
+    metrics = bench_adapter.asgi_app.state.metrics
+    assert metrics["oidc_token_exchanges"] >= 1
+    assert metrics["schema_page_requests"] >= 1
+    assert metrics["table_page_requests"] >= 4  # page_size=3 across 8 + 7 tables
+
+    all_ents = await svc.graph_store.get_all_entities("t_dbx")
+    loan_tbl = next(
+        e for e in all_ents.values() if e.canonical_name == "lakehouse_prod.bird_finance.loan"
+    )
+    assert loan_tbl.properties.get("resource") == "databricks://lakehouse_prod.bird_finance.loan"
+
+    # Simulate live Unity Catalog schema drift: add `credit_scorecard` table & drop `Artist`
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=bench_adapter.asgi_app),
+        base_url="http://test",
+    ) as ctrl:
+        r_add = await ctrl.post(
+            "/test-control/tables",
+            json={
+                "name": "credit_scorecard",
+                "catalog_name": "lakehouse_prod",
+                "schema_name": "bird_finance",
+                "table_type": "MANAGED",
+                "data_source_format": "DELTA",
+                "columns": [
+                    {"name": "scorecard_id", "type_text": "BIGINT", "nullable": False},
+                    {"name": "loan_id", "type_text": "BIGINT", "nullable": False},
+                    {"name": "pd_bps", "type_text": "DECIMAL(18,2)", "nullable": False},
+                ],
+                "table_constraints": [
+                    {"primary_key_constraint": {"name": "pk_sc", "child_columns": ["scorecard_id"]}},
+                    {
+                        "foreign_key_constraint": {
+                            "name": "fk_sc_loan",
+                            "child_columns": ["loan_id"],
+                            "parent_table": "lakehouse_prod.bird_finance.loan",
+                            "parent_columns": ["loan_id"],
+                        }
+                    },
+                ],
+            },
+        )
+        assert r_add.status_code == 200
+        r_drop = await ctrl.delete("/test-control/tables/chinook_erp/Artist")
+        assert r_drop.status_code == 200
+
+    sync2 = await svc.sync_warehouse_connector("t_dbx", "conn_dbx_lakehouse")
+    assert sync2.tables_added == ["lakehouse_prod.bird_finance.credit_scorecard"]
+    assert sync2.tables_dropped == ["lakehouse_prod.chinook_erp.Artist"]
+    assert sync2.retracted_dropped_table_docs >= 1
+
+    sql_rep = await svc.ingest_sql_query_history(
+        SqlQueryMiningRequest(
+            tenant_id="t_dbx",
+            kb_id="kb_dbx_uc",
+            platform="databricks",
+            queries=get_benchmark_warehouse_sql_history("lakehouse_prod"),
+            min_observed_count=10,
+            auto_build_graph=True,
+        )
+    )
+    assert sql_rep.queries_analyzed == 2
+    assert sql_rep.implicit_joins_discovered >= 6
+    assert sql_rep.lineage_edges_discovered >= 4
+
+
+@pytest.mark.asyncio
+async def test_bidirectional_okf_generation_from_kbs_docs_and_databricks_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    End-to-end verification of `Raw Docs + Input OKF + Simulated Databricks Warehouse ->
+    Auto-Ontology + Quote-Verified KG -> Exported OKF .zip -> Lossless Round-Trip Re-Import`:
+      - Preserves `resource: databricks://...` physical table bindings (`DESCRIBES_ASSET` bridges).
+      - Preserves verified quote & `SourceLocator` provenance in Markdown `Source Evidence Passages`.
+      - Round-trips into a fresh tenant with `0` unresolved links.
+    """
+    import base64
+
+    from enterprise_kg_fabric import (
+        DatabricksUnityCatalogBenchmarkAdapter,
+        OKFBundleIngestionRequest,
+        WarehouseConnectorConfig,
+    )
+
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_HOST", "https://simulated-unity-catalog.databricks.local")
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_CID", "dbx-sp-client")
+    monkeypatch.setenv("KG_FABRIC_CONN_DBX_CSEC", "dbx-sp-secret")
+
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=32)
+    svc.register_warehouse_adapter(
+        "databricks",
+        DatabricksUnityCatalogBenchmarkAdapter(catalog_name="lakehouse_prod", page_size=4),
+    )
+
+    # 1. Input OKF bundle (`enterprise_finance`)
+    in_okf = await svc.ingest_okf_bundle(
+        OKFBundleIngestionRequest(
+            tenant_id="t_okf_bi",
+            kb_id="kb_fin_seed_okf",
+            builtin_bundle="enterprise_finance",
+            stage_as_proposal=False,
+            auto_build_graph=True,
+        )
+    )
+    assert in_okf.unresolved_links == []
+    assert in_okf.documents_ingested >= 5
+
+    # 2. Simulated Databricks Unity Catalog warehouse (`bird_finance`)
+    await svc.register_vector_kb(
+        VectorKBRegistration(
+            kb_id="kb_dbx_fin",
+            tenant_id="t_okf_bi",
+            domain_tag="finance/lakehouse",
+            source_type=KBSourceType.MANAGED_RAW_DOC_KB,
+            table_name="pgvec_dbx_fin",
+            embedding_dim=32,
+        )
+    )
+    await svc.register_warehouse_connector(
+        WarehouseConnectorConfig(
+            connector_id="conn_fin_uc",
+            tenant_id="t_okf_bi",
+            kb_id="kb_dbx_fin",
+            platform="databricks",
+            host_or_dsn_env="KG_FABRIC_CONN_DBX_HOST",
+            client_id_env="KG_FABRIC_CONN_DBX_CID",
+            client_secret_env="KG_FABRIC_CONN_DBX_CSEC",
+            catalog_name="lakehouse_prod",
+            schema_names=["bird_finance"],
+            induce_domain_ontology=True,
+        )
+    )
+    await svc.sync_warehouse_connector("t_okf_bi", "conn_fin_uc")
+
+    # 3. Raw operational governance document
+    await svc.register_vector_kb(
+        VectorKBRegistration(
+            kb_id="kb_fin_docs",
+            tenant_id="t_okf_bi",
+            domain_tag="finance/operations",
+            source_type=KBSourceType.MANAGED_RAW_DOC_KB,
+            table_name="pgvec_fin_docs",
+            embedding_dim=32,
+        )
+    )
+    await svc.ingest_raw_documents(
+        [
+            RawDocumentInput(
+                doc_id="doc_credit_sop",
+                kb_id="kb_fin_docs",
+                tenant_id="t_okf_bi",
+                domain_tag="finance/operations",
+                title="Credit Origination & Ledger Runbook",
+                content=(
+                    "credit-origination-svc depends on ledger-db-01 and is deployed in primary us-east-1.\n"
+                    "ledger-db-01 is governed by SOC2.\n"
+                ),
+            )
+        ],
+        native_kb_dim=32,
+    )
+    await svc.induce_and_align_ontology(tenant_id="t_okf_bi")
+    await svc.build_or_update_knowledge_graph(
+        tenant_id="t_okf_bi", incremental=True, verifier_mode="exact"
+    )
+
+    # 4. Export unified multi-domain estate via BOTH `/v1/graph/export?format=okf_zip` & `export_ontology_okf_zip`
+    okf_zip_bytes, media_type = await svc.export_knowledge_graph(
+        tenant_id="t_okf_bi", fmt="okf_zip"
+    )
+    assert media_type == "application/zip" and isinstance(okf_zip_bytes, bytes)
+
+    with zipfile.ZipFile(io.BytesIO(okf_zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert "index.md" in names and "log.md" in names
+        assert any(n.startswith("domains/finance/") and n.endswith("/index.md") for n in names)
+        all_md = "\n".join(zf.read(n).decode("utf-8") for n in names)
+        assert "databricks://lakehouse_prod.bird_finance.loan" in all_md
+        assert "Source Evidence Passages" in all_md
+
+    # 5. Lossless Round-Trip Re-Ingest into a clean service/tenant (`0` unresolved links!)
+    svc_dest = EnterpriseKGOntologyService(canonical_embedding_dim=32)
+    rt_rep = await svc_dest.ingest_okf_bundle(
+        OKFBundleIngestionRequest(
+            tenant_id="t_roundtrip",
+            kb_id="kb_reimported_okf",
+            zip_base64=base64.b64encode(okf_zip_bytes).decode("ascii"),
+            stage_as_proposal=False,
+            auto_build_graph=True,
+        )
+    )
+    assert rt_rep.unresolved_links == [], f"Unexpected unresolved OKF links: {rt_rep.unresolved_links}"
+    assert rt_rep.concept_files_parsed >= 15
+    assert rt_rep.documents_ingested >= 15
+    assert rt_rep.cross_plane_resource_bridges >= 8  # `resource: databricks://...` -> `DESCRIBES_ASSET` DataTable!
+
+
+@pytest.mark.asyncio
+async def test_zero_model_sql_ddl_html_tables_and_cli_okf_in_out(tmp_path: Path) -> None:
+    """
+    Verifies:
+      1. Zero-model `.sql` DDL parsing (`CREATE TABLE` + PK/FK + exact line/char locators, 0 LLM calls).
+      2. `.html` parsing (`<h1>` + `<table>` -> `R2C2` cell coordinates).
+      3. `kg-fabric extract` bidirectional OKF CLI (`Raw Dir -> Unpacked OKF Dir & .okf.zip -> Property Graph & Turtle`).
+    """
+    in_dir = tmp_path / "raw_inputs"
+    in_dir.mkdir()
+
+    sql_text = (
+        "-- Credit warehouse DDL\n"
+        "CREATE TABLE customer_accounts (\n"
+        "    account_id INTEGER PRIMARY KEY,\n"
+        "    iban_code TEXT NOT NULL\n"
+        ");\n\n"
+        "CREATE TABLE loan_contracts (\n"
+        "    loan_id INTEGER PRIMARY KEY,\n"
+        "    account_id INTEGER NOT NULL,\n"
+        "    principal_amount NUMERIC NOT NULL,\n"
+        "    FOREIGN KEY (account_id) REFERENCES customer_accounts(account_id)\n"
+        ");\n"
+    )
+    sql_path = in_dir / "credit_schema.sql"
+    sql_path.write_text(sql_text, encoding="utf-8")
+
+    html_path = in_dir / "service_matrix.html"
+    html_path.write_text(
+        "<html><body><h1>Treasury Service Matrix</h1>"
+        "<table><tr><th>service</th><th>database</th><th>compliance</th></tr>"
+        "<tr><td>loan-pricing-api</td><td>aurora-credit-01</td><td>SOC2</td></tr>"
+        "</table></body></html>",
+        encoding="utf-8",
+    )
+
+    sql_doc = MultimodalDocumentIngestor.parse_file_to_raw_document(
+        sql_path, doc_id="d_sql", kb_id="kb_1"
+    )
+    assert sql_doc.metadata.get("zero_model_parsed") is True
+    sql_trs = sql_doc.metadata["structured_triples"]
+    assert any(t["predicate"] == "JOINS_WITH" for t in sql_trs)
+    loan_loc = next(
+        t["source_locator"]
+        for t in sql_trs
+        if "loan_contracts" in str(t.get("subject", "")) and t.get("source_locator")
+    )
+    assert loan_loc["line_start"] == 7
+    assert "CREATE TABLE loan_contracts" in sql_text[loan_loc["char_start"] : loan_loc["char_end"]]
+
+    html_doc = MultimodalDocumentIngestor.parse_file_to_raw_document(
+        html_path, doc_id="d_html", kb_id="kb_1"
+    )
+    html_trs = html_doc.metadata["structured_triples"]
+    assert any(
+        t["subject"] == "loan-pricing-api"
+        and t["object"] == "aurora-credit-01"
+        and t["source_locator"]["cell_ref"] == "R2C2"
+        for t in html_trs
+    )
+
+    # CLI Output 1: Raw mixed directory (.sql + .html) -> unpacked OKF directory on disk!
+    okf_dir = tmp_path / "generated_okf_bundle"
+    rc_dir = cli_main(
+        [
+            "extract",
+            str(in_dir),
+            "--offline",
+            "--domain",
+            "finance/credit",
+            "--format",
+            "okf",
+            "--output",
+            str(okf_dir),
+        ]
+    )
+    assert rc_dir == 0
+    assert (okf_dir / "index.md").is_file()
+    assert (okf_dir / "domains" / "finance" / "credit" / "index.md").is_file()
+
+    # CLI Output 2: Raw mixed directory -> `.okf.zip` archive!
+    okf_zip = tmp_path / "generated_bundle.okf.zip"
+    rc_zip = cli_main(
+        [
+            "extract",
+            str(in_dir),
+            "--offline",
+            "--domain",
+            "finance/credit",
+            "--format",
+            "okf_zip",
+            "--output",
+            str(okf_zip),
+        ]
+    )
+    assert rc_zip == 0 and okf_zip.is_file()
+
+    # CLI Input 1 & 2: Feed both the generated OKF directory AND `.okf.zip` back into `kg-fabric extract`!
+    rt_pg = tmp_path / "from_okf_dir.json"
+    assert (
+        cli_main(
+            [
+                "extract",
+                str(okf_dir),
+                "--offline",
+                "--format",
+                "property_graph",
+                "--output",
+                str(rt_pg),
+            ]
+        )
+        == 0
+    )
+    pg_data = json.loads(rt_pg.read_text(encoding="utf-8"))
+    labels = {n["label"] for n in pg_data["nodes"]}
+    assert {"loan-pricing-api", "aurora-credit-01"}.issubset(labels)
+
+    rt_ttl = tmp_path / "from_okf_zip.ttl"
+    assert (
+        cli_main(
+            [
+                "extract",
+                str(okf_zip),
+                "--offline",
+                "--format",
+                "turtle",
+                "--output",
+                str(rt_ttl),
+            ]
+        )
+        == 0
+    )
+    ttl_text = rt_ttl.read_text(encoding="utf-8")
+    assert "@prefix owl:" in ttl_text and "loan-pricing-api" in ttl_text
+

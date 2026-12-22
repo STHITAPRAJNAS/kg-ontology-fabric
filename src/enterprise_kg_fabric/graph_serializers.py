@@ -24,6 +24,8 @@ SUPPORTED_GRAPH_EXPORT_FORMATS = (
     "graphml",
     "neo4j_csv",
     "mermaid",
+    "okf",
+    "okf_zip",
 )
 
 
@@ -444,6 +446,30 @@ def serialize_knowledge_graph(
         return (serialize_neo4j_csv_zip_bytes(entities=entities, edges=edges), "application/zip")
     if norm_fmt == "mermaid":
         return (serialize_mermaid(entities=entities, edges=edges), "text/plain; charset=utf-8")
+    if norm_fmt in {"okf", "okf_zip"}:
+        from .okf_bundles import export_okf_bundle_files, pack_okf_bundle_zip_bytes
+
+        files = export_okf_bundle_files(
+            tbox=tbox,
+            entities={e.entity_id: e for e in entities},
+            active_edges=list(edges),
+            tenant_id=tbox.tenant_id,
+        )
+        if norm_fmt == "okf_zip":
+            return (pack_okf_bundle_zip_bytes(files), "application/zip")
+        return (
+            json.dumps(
+                {
+                    "format": "okf",
+                    "tenant_id": tbox.tenant_id,
+                    "tbox_version": tbox.version,
+                    "file_count": len(files),
+                    "files": files,
+                },
+                indent=2,
+            ),
+            "application/json",
+        )
     raise ValueError(
         f"Unsupported export format '{fmt}'. Expected one of {list(SUPPORTED_GRAPH_EXPORT_FORMATS)}."
     )

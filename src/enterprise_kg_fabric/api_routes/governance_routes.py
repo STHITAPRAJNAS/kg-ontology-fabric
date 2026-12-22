@@ -122,7 +122,8 @@ def register_governance_routes(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         headers: dict[str, str] = {}
         if isinstance(payload, bytes):
-            headers["Content-Disposition"] = f'attachment; filename="neo4j_csv_{tenant}.zip"'
+            prefix = "okf" if format.strip().lower() == "okf_zip" else "neo4j_csv"
+            headers["Content-Disposition"] = f'attachment; filename="{prefix}_{tenant}.zip"'
         return Response(content=payload, media_type=media_type, headers=headers)
 
     @app.get("/v1/ontology/export.osi.yaml", response_class=PlainTextResponse)

@@ -12,6 +12,20 @@ from .pgvector_store import (
     get_rls_app_role_ddl,
     validate_legacy_table_access,
 )
+from .warehouse_adapters import (
+    DatabricksUnityCatalogAdapter,
+    DatabricksUnityCatalogBenchmarkAdapter,
+    PostgresCatalogAdapter,
+    SnowflakeCatalogAdapter,
+    SqliteCatalogAdapter,
+    WarehouseCatalogAdapterPort,
+    build_default_warehouse_adapters,
+    build_unity_catalog_benchmark_asgi_app,
+    ddl_to_unity_catalog_tables,
+    get_benchmark_warehouse_sql_history,
+    introspect_sqlite_to_unity_catalog_tables,
+    load_benchmark_unity_catalog_schemas,
+)
 
 __all__ = [
     "PgVectorStorePort",
@@ -24,4 +38,16 @@ __all__ = [
     "InMemoryOpenCypherGraphEmulator",
     "Neo4jOpenCypherGraphAdapter",
     "NeptuneOpenCypherGraphAdapter",
+    "WarehouseCatalogAdapterPort",
+    "DatabricksUnityCatalogAdapter",
+    "DatabricksUnityCatalogBenchmarkAdapter",
+    "SnowflakeCatalogAdapter",
+    "PostgresCatalogAdapter",
+    "SqliteCatalogAdapter",
+    "build_default_warehouse_adapters",
+    "build_unity_catalog_benchmark_asgi_app",
+    "introspect_sqlite_to_unity_catalog_tables",
+    "ddl_to_unity_catalog_tables",
+    "load_benchmark_unity_catalog_schemas",
+    "get_benchmark_warehouse_sql_history",
 ]

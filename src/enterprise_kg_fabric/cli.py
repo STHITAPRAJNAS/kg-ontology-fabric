@@ -128,9 +128,18 @@ def build_parser() -> argparse.ArgumentParser:
         "-f",
         "--format",
         dest="output_format",
-        choices=["property_graph", "jsonld", "turtle", "graphml", "neo4j_csv", "mermaid"],
+        choices=[
+            "property_graph",
+            "jsonld",
+            "turtle",
+            "graphml",
+            "neo4j_csv",
+            "mermaid",
+            "okf",
+            "okf_zip",
+        ],
         default="property_graph",
-        help="Output graph serialization format (default: property_graph)",
+        help="Output graph/ontology serialization format (default: property_graph; use okf/okf_zip for OKF bundles)",
     )
     p_ext.add_argument(
         "--offline",
@@ -236,10 +245,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "extract":
+        import base64
+        import json as _json
         from pathlib import Path
 
         from .models import KBSourceType, VectorKBRegistration
         from .multimodal_ingestor import MultimodalDocumentIngestor
+        from .okf_bundles import OKFBundleIngestionRequest
         from .service import EnterpriseKGOntologyService
 
         target_path = Path(args.target)
@@ -247,14 +259,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ERROR: Target path does not exist: {target_path}", file=sys.stderr)
             return 1
 
-        files = (
-            [target_path]
-            if target_path.is_file()
-            else sorted(p for p in target_path.rglob("*") if p.is_file())
-        )
-        if not files:
-            print(f"ERROR: No files found under: {target_path}", file=sys.stderr)
-            return 1
+        is_okf_zip_input = target_path.is_file() and target_path.suffix.lower() == ".zip"
+        is_okf_dir_input = target_path.is_dir() and (target_path / "index.md").is_file()
+        files: list[Path] = []
+        if not (is_okf_zip_input or is_okf_dir_input):
+            files = (
+                [target_path]
+                if target_path.is_file()
+                else sorted(p for p in target_path.rglob("*") if p.is_file())
+            )
+            if not files:
+                print(f"ERROR: No files found under: {target_path}", file=sys.stderr)
+                return 1
 
         if args.offline:
             os.environ["KG_FABRIC_USE_LIVE_LLM"] = "false"
@@ -275,32 +291,63 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         async def _run_extract() -> tuple[str | bytes, str]:
             kb_id = "kb_cli_extract"
-            await svc.register_vector_kb(
-                VectorKBRegistration(
-                    kb_id=kb_id,
-                    tenant_id="cli_extract",
-                    domain_tag=args.domain,
-                    source_type=KBSourceType.MANAGED_RAW_DOC_KB,
-                    table_name="pgvec_cli_extract",
-                    embedding_dim=svc.canonical_dim,
+            if is_okf_zip_input:
+                b64 = base64.b64encode(target_path.read_bytes()).decode("ascii")
+                await svc.ingest_okf_bundle(
+                    OKFBundleIngestionRequest(
+                        tenant_id="cli_extract",
+                        kb_id=kb_id,
+                        domain_path="" if args.domain == "general" else args.domain,
+                        zip_base64=b64,
+                        stage_as_proposal=False,
+                        auto_build_graph=True,
+                    )
                 )
-            )
-            docs = [
-                MultimodalDocumentIngestor.parse_file_to_raw_document(
-                    file_path=fp,
-                    doc_id=f"doc_{idx}_{fp.stem}",
-                    kb_id=kb_id,
-                    tenant_id="cli_extract",
-                    domain_tag=args.domain,
+            elif is_okf_dir_input:
+                md_files = {
+                    p.relative_to(target_path).as_posix(): p.read_text(encoding="utf-8")
+                    for p in sorted(target_path.rglob("*.md"))
+                    if p.is_file()
+                }
+                await svc.ingest_okf_bundle(
+                    OKFBundleIngestionRequest(
+                        tenant_id="cli_extract",
+                        kb_id=kb_id,
+                        domain_path="" if args.domain == "general" else args.domain,
+                        files=md_files,
+                        stage_as_proposal=False,
+                        auto_build_graph=True,
+                    )
                 )
-                for idx, fp in enumerate(files)
-            ]
-            await svc.ingest_raw_documents(docs, native_kb_dim=svc.canonical_dim)
-            await svc.build_or_update_knowledge_graph(
-                tenant_id="cli_extract",
-                incremental=False,
-                verifier_mode=args.verifier,
-            )
+            else:
+                await svc.register_vector_kb(
+                    VectorKBRegistration(
+                        kb_id=kb_id,
+                        tenant_id="cli_extract",
+                        domain_tag=args.domain,
+                        source_type=KBSourceType.MANAGED_RAW_DOC_KB,
+                        table_name="pgvec_cli_extract",
+                        embedding_dim=svc.canonical_dim,
+                    )
+                )
+                docs = [
+                    MultimodalDocumentIngestor.parse_file_to_raw_document(
+                        file_path=fp,
+                        doc_id=f"doc_{idx}_{fp.stem}",
+                        kb_id=kb_id,
+                        tenant_id="cli_extract",
+                        domain_tag=args.domain,
+                    )
+                    for idx, fp in enumerate(files)
+                ]
+                await svc.ingest_raw_documents(docs, native_kb_dim=svc.canonical_dim)
+                if args.output_format in {"okf", "okf_zip"}:
+                    await svc.induce_and_align_ontology(tenant_id="cli_extract")
+                await svc.build_or_update_knowledge_graph(
+                    tenant_id="cli_extract",
+                    incremental=False,
+                    verifier_mode=args.verifier,
+                )
             out_data, media_type = await svc.export_knowledge_graph(
                 tenant_id="cli_extract",
                 fmt=args.output_format,
@@ -323,11 +370,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload, _ = asyncio.run(_run_extract())
         if args.output:
             out_file = Path(args.output)
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(payload, bytes):
-                out_file.write_bytes(payload)
+            if (
+                args.output_format == "okf"
+                and isinstance(payload, str)
+                and (out_file.is_dir() or not out_file.suffix)
+            ):
+                parsed_okf = _json.loads(payload)
+                for rel_p, md_body in (parsed_okf.get("files") or {}).items():
+                    dest = out_file / rel_p
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(str(md_body), encoding="utf-8")
             else:
-                out_file.write_text(payload, encoding="utf-8")
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(payload, bytes):
+                    out_file.write_bytes(payload)
+                else:
+                    out_file.write_text(payload, encoding="utf-8")
         else:
             if isinstance(payload, bytes):
                 sys.stdout.buffer.write(payload)

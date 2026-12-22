@@ -169,6 +169,14 @@ class OKFBundleIngestionRequest(BaseModel):
     )
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
+    extract_prose_with_llm: bool = Field(
+        default=False,
+        description=(
+            "When False (default), compiles structured OKF YAML frontmatter, relations, sources, "
+            "resource URIs, and Markdown links deterministically with 0 LLM calls. Set True to "
+            "additionally run live LLM open-domain extraction over Markdown prose bodies."
+        ),
+    )
 
     def model_post_init(self, __context: Any) -> None:
         if self.domain_path:
@@ -1044,6 +1052,7 @@ def compile_okf_bundle(
     default_acl_groups: Sequence[str] = ("public",),
     quarantine_unverified_generated: bool = True,
     existing_entities: dict[str, KGEntityNode] | None = None,
+    extract_prose_with_llm: bool = False,
 ) -> tuple[
     EnterpriseCompiledTBox,
     list[RawDocumentInput],
@@ -1728,6 +1737,7 @@ def compile_okf_bundle(
                     "okf_path": rel_path,
                     "okf_type": subj_cls,
                     "domain_path": c_dom,
+                    "zero_model_parsed": not extract_prose_with_llm,
                     "structured_entities": [
                         {
                             "name": subj_name,
@@ -1757,6 +1767,7 @@ def compile_okf_bundle(
                         "okf_version": okf_version,
                         "okf_path": rel_path,
                         "domain_path": c_dom,
+                        "zero_model_parsed": not extract_prose_with_llm,
                         "structured_triples": narrow_triples,
                     },
                 )
@@ -1977,7 +1988,34 @@ def export_okf_bundle_files(
 
         if evidence_chunks_by_id:
             ev_lines: list[str] = []
+            for edge in out_edges:
+                raw_loc = edge.qualifiers.get("source_locator") if isinstance(edge.qualifiers, dict) else None
+                loc_parts: list[str] = []
+                if isinstance(raw_loc, dict):
+                    if raw_loc.get("line_start") is not None:
+                        loc_parts.append(f"L{raw_loc['line_start']}")
+                    if raw_loc.get("char_start") is not None and raw_loc.get("char_end") is not None:
+                        loc_parts.append(f"char {raw_loc['char_start']}..{raw_loc['char_end']}")
+                    if raw_loc.get("cell_ref"):
+                        loc_parts.append(f"cell {raw_loc['cell_ref']}")
+                    if raw_loc.get("media_t_start_ms") is not None:
+                        loc_parts.append(f"t={raw_loc['media_t_start_ms']}ms")
+                if edge.evidence_snippets:
+                    snip = _scrub_hidden_fqns(
+                        _MD_LINK_RE.sub(r"\1", " ".join(edge.evidence_snippets[0].strip().split()))[:280],
+                        hidden_names,
+                    )
+                    if snip:
+                        loc_badge = f" ({', '.join(loc_parts)})" if loc_parts else ""
+                        tgt_lbl = visible_entities[edge.target_entity_id].canonical_name
+                        ev_lines.append(
+                            f"> **[Verified `{edge.predicate}` -> `{tgt_lbl}`{loc_badge}]**: {snip}"
+                        )
+                if len(ev_lines) >= 3:
+                    break
             for cid in ent.source_chunk_ids:
+                if len(ev_lines) >= 4:
+                    break
                 chk = evidence_chunks_by_id.get(cid)
                 if chk is None or not chk.text.strip():
                     continue
@@ -1987,8 +2025,6 @@ def export_okf_bundle_files(
                 passage = _scrub_hidden_fqns(raw_flat, hidden_names)
                 if passage:
                     ev_lines.append(f"> **[{chk.kb_id} | {chk.doc_id}]**: {passage}")
-                if len(ev_lines) >= 3:
-                    break
             if ev_lines:
                 body_sections.extend(["", "## Source Evidence Passages", "", *ev_lines])
 

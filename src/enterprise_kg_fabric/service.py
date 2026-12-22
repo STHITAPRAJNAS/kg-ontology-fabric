@@ -17,6 +17,7 @@ from .adapters.pgvector_store import (
     PgVectorStorePort,
     PostgresPgVectorStoreAdapter,
 )
+from .adapters.warehouse_adapters import WarehouseCatalogAdapterPort
 from .adaptive_router import PluggableCrossEncoderReranker
 from .catalog_ingestor import (
     CatalogIngestionReport,
@@ -191,6 +192,7 @@ class EnterpriseKGOntologyService:
         job_heartbeat_interval_sec: float = 2.0,
         job_stale_timeout_sec: float = 45.0,
         extraction_version: str | None = None,
+        warehouse_adapters: dict[str, WarehouseCatalogAdapterPort] | None = None,
     ) -> None:
         self.canonical_dim = canonical_embedding_dim
         self.domain_pack = resolve_domain_pack(domain_pack)
@@ -299,10 +301,20 @@ class EnterpriseKGOntologyService:
             job_heartbeat_interval_sec=job_heartbeat_interval_sec,
             job_stale_timeout_sec=job_stale_timeout_sec,
             extraction_version=extraction_version,
+            warehouse_adapters=warehouse_adapters,
         )
         bridge = _FacadeIngestionBridge(self)
         self.governance.bind_ingestion_contract(bridge)
         self.query.bind_ingestion_contract(bridge)
+
+    @property
+    def warehouse_adapters(self) -> dict[str, WarehouseCatalogAdapterPort]:
+        return self.ingestion.warehouse_adapters
+
+    def register_warehouse_adapter(
+        self, platform: str, adapter: WarehouseCatalogAdapterPort
+    ) -> None:
+        self.ingestion.register_warehouse_adapter(platform, adapter)
 
     # -------------------------------------------------------------------------
     # Backwards-Compatible Tunable Properties & Internal Hooks

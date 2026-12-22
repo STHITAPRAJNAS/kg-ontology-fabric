@@ -358,7 +358,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
         model_name: str = "nomic-embed-text",
         base_url: str | None = None,
         timeout_sec: float = 60.0,
-        batch_size: int = 64,
+        batch_size: int = 16,
         fallback_on_error: bool = False,
     ):
         self.default_dim = default_dim
@@ -422,20 +422,32 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
             import httpx
 
             raw_rows: list[list[float]] = []
-            for start in range(0, len(texts), self.batch_size):
-                part = [t if (t and t.strip()) else " " for t in texts[start : start + self.batch_size]]
+
+            def _post_part(items: list[str]) -> list[list[float]]:
                 resp = httpx.post(
                     f"{self.base_url}/api/embed",
                     timeout=self.timeout_sec,
-                    json={"model": self.model_name, "input": part, "truncate": True},
+                    json={"model": self.model_name, "input": items, "truncate": True},
                 )
+                if resp.status_code == 400 and len(items) > 1:
+                    # llama.cpp / Ollama /api/embed can return 400 when combined batch tokens exceed n_ctx;
+                    # bisect sub-batches so real Ollama embeddings succeed without falling back.
+                    mid = max(1, len(items) // 2)
+                    return [*_post_part(items[:mid]), *_post_part(items[mid:])]
                 resp.raise_for_status()
                 embs = resp.json().get("embeddings") or []
-                if len(embs) != len(part):
+                if len(embs) != len(items):
                     raise RuntimeError(
-                        f"Ollama /api/embed expected {len(part)} vectors, got {len(embs)}."
+                        f"Ollama /api/embed expected {len(items)} vectors, got {len(embs)}."
                     )
-                raw_rows.extend([float(x) for x in row] for row in embs)
+                return [[float(x) for x in row] for row in embs]
+
+            for start in range(0, len(texts), self.batch_size):
+                part = [
+                    t.strip()[:6000] if (t and t.strip()) else "empty"
+                    for t in texts[start : start + self.batch_size]
+                ]
+                raw_rows.extend(_post_part(part))
             with self._lock:
                 self._last_batch_cache = (batch_sig, raw_rows)
             return [_fit_vector_dim(r, target_dim) for r in raw_rows]
