@@ -14,6 +14,21 @@ GOVERNANCE_UI_HTML = """<!doctype html>
     input, button { padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
     button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
     pre { background: #020617; padding: 12px; border-radius: 6px; overflow: auto; max-height: 320px; font-size: 12px; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tabs button { background: #0f172a; border-color: #475569; }
+    .tabs button[aria-selected="true"] { background: #0284c7; border-color: #0284c7; }
+    .item { border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #0f172a; }
+    .item h4 { margin: 0 0 4px; font-size: 15px; }
+    .item p { margin: 6px 0; line-height: 1.45; }
+    .item blockquote { margin: 4px 0 8px; padding: 4px 10px; border-left: 3px solid #38bdf8; color: #cbd5e1; }
+    .item .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .item .row input { flex: 1; min-width: 180px; }
+    .item a { color: #7dd3fc; }
+    .muted { color: #94a3b8; font-size: 13px; }
+    .said { color: #fcd34d; font-size: 13px; }
+    button.no { background: #b91c1c; border-color: #b91c1c; }
+    button:disabled { opacity: .5; cursor: default; }
+    :focus-visible { outline: 2px solid #f8fafc; outline-offset: 2px; }
   </style>
 </head>
 <body>
@@ -23,6 +38,11 @@ GOVERNANCE_UI_HTML = """<!doctype html>
     <input id="tenant" value="enterprise_default" placeholder="tenant_id" />
     <input id="token" type="password" placeholder="Optional Bearer JWT or X-API-Key" style="width:280px;" />
     <button onclick="refreshAll()">Refresh Dashboard</button>
+  </div>
+  <div class="card" style="margin-bottom:16px;">
+    <h3 style="margin-top:0;">Waiting for a decision</h3>
+    <div class="tabs" role="tablist" id="workTabs"></div>
+    <div id="workList" role="tabpanel" aria-live="polite" class="muted">Enter your tenant and token, then press Refresh.</div>
   </div>
   <div class="grid">
     <div class="card"><h3>Health &amp; Worker</h3><pre id="health">Loading...</pre></div>
@@ -260,7 +280,161 @@ GOVERNANCE_UI_HTML = """<!doctype html>
         refreshAll();
       } catch (e) { document.getElementById('revResult').textContent = String(e); }
     }
+    // ---- Waiting for a decision. Texts come from documents, so they are only ever set as text. ----
+    const tenantId = () => document.getElementById('tenant').value || 'enterprise_default';
+    function el(tag, text, cls) {
+      const e = document.createElement(tag);
+      if (text !== undefined && text !== null) e.textContent = text;
+      if (cls) e.className = cls;
+      return e;
+    }
+    async function call(url, body, method) {
+      const res = await fetch(url, {
+        method: method || (body ? 'POST' : 'GET'),
+        headers: {...(body ? {'Content-Type': 'application/json'} : {}), ...authHeaders()},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(typeof out.detail === 'string' ? out.detail : 'The server answered ' + res.status);
+      return out;
+    }
+    function link(url, text) {
+      const web = /^https?:[/][/]/i.test(url || '');
+      const e = el(web ? 'a' : 'span', text || url || '');
+      if (web) { e.href = url; e.target = '_blank'; e.rel = 'noopener noreferrer'; }
+      return e;
+    }
+    // `choices`: [label, css class, (note) => request]
+    function decision(box, choices, notePlaceholder) {
+      const row = el('div', null, 'row'), said = el('div', '', 'said');
+      const note = el('input');
+      note.placeholder = notePlaceholder || 'Reason (kept in the audit trail)';
+      note.setAttribute('aria-label', 'Reason');
+      row.appendChild(note);
+      for (const [label, cls, send] of choices) {
+        const b = el('button', label, cls);
+        b.onclick = async () => {
+          const all = [...row.querySelectorAll('button')];
+          all.forEach(x => { x.disabled = true; });
+          said.textContent = 'Saving...';
+          try { const m = await send(note.value.trim()); said.textContent = m || label + ': saved.'; }
+          catch (e) { said.textContent = e.message; all.forEach(x => { x.disabled = false; }); }
+        };
+        row.appendChild(b);
+      }
+      box.append(row, said);
+    }
+    function conceptItem(c) {
+      const d = el('div', null, 'item');
+      d.append(el('h4', c.title), el('div', `${c.kind} in ${c.domain_path}` + (c.draft_reason ? ` · ${c.draft_reason}` : ''), 'muted'), el('p', c.description));
+      const from = Object.fromEntries((c.sources || []).map(x => [x.source_id, x]));
+      for (const sec of c.sections || []) {
+        d.appendChild(el('strong', sec.heading));
+        for (const cl of sec.claims || []) {
+          const q = el('blockquote', '"' + cl.quote + '" ');
+          const src = from[cl.source_id];
+          if (src) q.appendChild(link(src.url, src.title || src.page_id));
+          d.append(el('p', cl.text), q);
+        }
+      }
+      const send = action => note => call('/v1/concepts/' + c.concept_id.split('/').map(encodeURIComponent).join('/') + '/review', {tenant_id: tenantId(), action, note}).then(() => '');
+      decision(d, [['Approve', '', send('approve')], ['Reject', 'no', send('reject')]]);
+      return d;
+    }
+    function conflictItem(c) {
+      const d = el('div', null, 'item');
+      d.appendChild(el('h4', c.summary));
+      for (const [who, quote] of Object.entries(c.quotes || {})) d.append(el('div', who, 'muted'), el('blockquote', quote));
+      if ((c.agreed_domains || []).length) d.appendChild(el('div', 'Agreed so far: ' + c.agreed_domains.join(', '), 'muted'));
+      const send = action => async note => {
+        const out = await call(`/v1/concept-conflicts/${encodeURIComponent(c.conflict_id)}/resolve`, {tenant_id: tenantId(), action, note});
+        return out.status === 'open' ? 'Saved. It stays open until the other domains agree.' : 'Closed.';
+      };
+      decision(d, [['Settled', '', send('resolve')], ['Both are right', '', send('accept')]]);
+      return d;
+    }
+    function heldItem(h) {
+      const d = el('div', null, 'item');
+      d.append(el('h4', `${h.subject_name} — ${h.predicate} — ${h.object_name}`), el('div', `${h.kb_id} · ${h.doc_id}`, 'muted'), el('p', 'Held because: ' + h.hold_reason));
+      if (h.evidence_quote) d.appendChild(el('blockquote', h.evidence_quote));
+      const send = action => note => call(`/v1/graph/held-facts/${encodeURIComponent(h.held_id)}/resolve`, {tenant_id: tenantId(), action, review_note: note}).then(() => '');
+      decision(d, [['Add to graph', '', send('approve')], ['Reject', 'no', send('reject')]]);
+      return d;
+    }
+    function fileItem([path, text]) {
+      const d = el('div', null, 'item');
+      d.append(el('h4', path), el('pre', text));
+      const row = el('div', null, 'row'), b = el('button', 'Download');
+      b.onclick = () => {
+        const a = el('a');
+        a.href = URL.createObjectURL(new Blob([text], {type: 'text/markdown'}));
+        a.download = path.split('/').pop();
+        a.click();
+        URL.revokeObjectURL(a.href);
+      };
+      row.appendChild(b);
+      d.appendChild(row);
+      return d;
+    }
+    function sourceItem(x) {
+      const d = el('div', null, 'item'), s = x.last_sync;
+      d.append(el('h4', x.source_id), el('div', `${x.kind} into ${x.kb_id}` + (x.enabled ? '' : ' · turned off'), 'muted'));
+      if (x.last_error) d.appendChild(el('p', 'Last sync failed: ' + x.last_error, 'said'));
+      d.appendChild(el('p', s ? `Last sync ${s.at}: ${s.added} added, ${s.updated} updated, ${s.removed} removed, ${s.readable_by_nobody} readable by nobody, ${s.failed_count} failed.` : 'Never synced.'));
+      for (const w of (s && s.warnings) || []) d.appendChild(el('p', w, 'said'));
+      const row = el('div', null, 'row'), b = el('button', 'Sync now'), said = el('div', '', 'said');
+      b.onclick = async () => {
+        b.disabled = true;
+        try { said.textContent = 'Queued as ' + (await call(`/v1/sources/${encodeURIComponent(x.source_id)}/sync?tenant_id=${encodeURIComponent(tenantId())}`, null, 'POST')).job_id; }
+        catch (e) { said.textContent = e.message; b.disabled = false; }
+      };
+      row.appendChild(b);
+      d.append(row, said);
+      return d;
+    }
+    const WORK = {
+      concepts: ['Concepts', t => call(`/v1/concepts?status=draft&tenant_id=${t}`), conceptItem],
+      conflicts: ['Disagreements', t => call(`/v1/concept-conflicts?status=open&tenant_id=${t}`), conflictItem],
+      held: ['Held facts', t => call(`/v1/graph/held-facts?status=HELD&tenant_id=${t}`), heldItem],
+      files: ['Ontology files', async () => Object.entries((await call('/v1/ontology/files/propose', {tenant_id: tenantId(), files: {}})).files), fileItem],
+      sources: ['Sources', async t => (await call(`/v1/sources?tenant_id=${t}`)).sources, sourceItem],
+    };
+    const work = {open: 'concepts', rows: {}, limit: 25};
+    function drawWork() {
+      const tabs = document.getElementById('workTabs'), list = document.getElementById('workList');
+      tabs.replaceChildren();
+      for (const [key, [name]] of Object.entries(WORK)) {
+        const got = work.rows[key];
+        const b = el('button', name + (Array.isArray(got) ? ` (${got.length})` : got ? ' (!)' : ''));
+        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-selected', String(key === work.open));
+        b.onclick = () => { work.open = key; work.limit = 25; drawWork(); };
+        tabs.appendChild(b);
+      }
+      const rows = work.rows[work.open];
+      list.replaceChildren();
+      if (!rows) { list.textContent = 'Loading...'; return; }
+      if (!Array.isArray(rows)) { list.appendChild(el('div', rows.message, 'said')); return; }
+      if (!rows.length) { list.textContent = 'Nothing here.'; return; }
+      if (work.open === 'files') list.appendChild(el('p', 'Drafts for classes and relations that builds found. Complete them, and send them to your ontology repository as a pull request.', 'muted'));
+      for (const r of rows.slice(0, work.limit)) list.appendChild(WORK[work.open][2](r));
+      if (rows.length > work.limit) {
+        const more = el('button', `Show more (${rows.length - work.limit} left)`);
+        more.onclick = () => { work.limit += 25; drawWork(); };
+        list.appendChild(more);
+      }
+    }
+    async function loadWork() {
+      const t = encodeURIComponent(tenantId());
+      work.rows = {};
+      drawWork();
+      await Promise.all(Object.entries(WORK).map(async ([key, [, load]]) => {
+        try { work.rows[key] = await load(t); } catch (e) { work.rows[key] = e; }
+      }));
+      drawWork();
+    }
     function refreshAll() {
+      loadWork();
       const tid = encodeURIComponent(document.getElementById('tenant').value || 'enterprise_default');
       loadJson('/health', 'health');
       loadJson('/v1/quality/report?tenant_id=' + tid, 'quality');

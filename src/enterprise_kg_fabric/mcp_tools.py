@@ -233,7 +233,8 @@ async def _check_files(svc: Any, a: FilesArgs) -> dict[str, Any]:
 async def _propose_files(svc: Any, a: FilesArgs) -> dict[str, Any]:
     from .okf_bundles import OKFBundleIngestionRequest, load_okf_bundle_files
 
-    return await svc.propose_ontology_files(a.tenant_id, load_okf_bundle_files(OKFBundleIngestionRequest(files=a.files)))
+    files = load_okf_bundle_files(OKFBundleIngestionRequest(files=a.files)) if a.files else {}
+    return await svc.propose_ontology_files(a.tenant_id, files)
 
 
 async def _comment(svc: Any, a: CommentArgs) -> dict[str, Any]:

@@ -1,11 +1,13 @@
 """get_context, and the promise that REST and MCP offer the same."""
 from __future__ import annotations
 
+import httpx
 import pytest
 from test_concept_data_pointers import _built
 from test_concept_first_flow import PAY_TEXT, RISK_TEXT, T, _service
 from test_unfinished_work import T as T2
 
+from enterprise_kg_fabric.service import EnterpriseKGOntologyService
 from enterprise_kg_fabric.api import create_kg_fabric_app
 from enterprise_kg_fabric.auth import AuthPrincipal, reset_current_principal, set_current_principal
 from enterprise_kg_fabric.mcp_server import KGFabricMcpServer, create_fastmcp_server
@@ -210,3 +212,28 @@ async def test_stdio_and_http_offer_the_same_tools_with_the_same_arguments() -> 
         assert set(schema.get("required", [])) == set(http[name]["inputSchema"].get("required", []))
     out = await server.call_tool("get_context", {"query": "What is settled volume?", "tenant_id": T})
     assert "excludes reversals" in str(out)
+
+
+def test_the_steward_screen_calls_only_routes_that_exist_and_never_builds_html_from_text() -> None:
+    import re
+
+    from starlette.routing import Match
+
+    from enterprise_kg_fabric.api_ui import GOVERNANCE_UI_HTML as ui
+
+    app = create_kg_fabric_app(service=EnterpriseKGOntologyService(canonical_embedding_dim=64))
+    urls = {re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", "x", u).split("?")[0] for u in re.findall(r"[`'](/(?:v1|health)[^`']*)[`']", ui)}
+    assert {"/v1/concepts", "/v1/concept-conflicts", "/v1/graph/held-facts", "/v1/ontology/files/propose", "/v1/sources"} <= urls
+    for url in urls:
+        scope = {"type": "http", "method": "GET", "path": url.rstrip("/") or "/", "headers": []}
+        assert any(r.matches(scope)[0] != Match.NONE for r in app.routes) or url == "/v1/concepts/", url
+    assert "innerHTML" not in ui and "insertAdjacentHTML" not in ui and "document.write" not in ui
+
+
+@pytest.mark.asyncio
+async def test_a_team_without_ontology_files_gets_drafts_for_everything() -> None:
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=64)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_kg_fabric_app(service=svc)), base_url="http://t") as c:
+        r = await c.post("/v1/ontology/files/propose", json={"tenant_id": "a", "files": {}})
+        assert r.status_code == 200 and r.json()["files"] == {}
+        assert (await c.post("/v1/ontology/files/propose", json={"tenant_id": "a"})).status_code == 400

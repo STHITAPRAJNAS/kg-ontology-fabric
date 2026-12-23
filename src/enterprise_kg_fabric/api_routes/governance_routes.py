@@ -443,7 +443,9 @@ def register_governance_routes(
         from ..okf_bundles import load_okf_bundle_files
 
         try:
-            return await svc.propose_ontology_files(tenant, load_okf_bundle_files(req))
+            # A team without files yet gets drafts for everything
+            files = {} if req.files == {} else load_okf_bundle_files(req)
+            return await svc.propose_ontology_files(tenant, files)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
