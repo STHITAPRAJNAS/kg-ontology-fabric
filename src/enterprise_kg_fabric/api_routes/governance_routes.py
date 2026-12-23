@@ -10,6 +10,8 @@ from ..api_models import (
     CloseOntologyProposalRequest,
     InduceOntologyRequest,
     PromoteOntologyRequest,
+    ResolveConceptConflictRequest,
+    ReviewConceptRequest,
     SeedOntologyRequest,
     unwrap_principal,
 )
@@ -424,6 +426,107 @@ def register_governance_routes(
         req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
         try:
             return await svc.ingest_okf_bundle(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/concepts")
+    async def list_okf_concepts(
+        tenant_id: str = "enterprise_default",
+        domain_prefix: str | None = None,
+        status: str | None = None,
+        include_drafts: bool = True,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[dict[str, Any]]:
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        recs = await svc.list_concepts(
+            tenant_id=tenant,
+            domain_prefix=domain_prefix,
+            status=status,
+            include_drafts=include_drafts,
+            caller_acl_groups=acls,
+        )
+        return [r.model_dump() for r in recs]
+
+    @app.post("/v1/concepts/{concept_id:path}/review")
+    async def review_okf_concept(
+        concept_id: str,
+        req: ReviewConceptRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            rec = await svc.review_concept(
+                tenant_id=tenant,
+                concept_id=concept_id,
+                action=req.action,
+                note=req.note,
+                edited_sections=req.edited_sections,
+            )
+            return rec.model_dump()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/v1/concepts/{concept_id:path}")
+    async def get_okf_concept(
+        concept_id: str,
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        rec = await svc.get_concept(
+            tenant_id=tenant,
+            concept_id=concept_id,
+            caller_acl_groups=acls,
+        )
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Concept not found: {concept_id}")
+        return rec.model_dump()
+
+    @app.get("/v1/concept-conflicts")
+    async def list_okf_concept_conflicts(
+        tenant_id: str = "enterprise_default",
+        status: str | None = None,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[dict[str, Any]]:
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        acls = enforcer.enforce_acl_groups(p, None)
+        confs = await svc.list_concept_conflicts(
+            tenant_id=tenant,
+            status=status,
+            caller_acl_groups=acls,
+        )
+        return [c.model_dump() for c in confs]
+
+    @app.post("/v1/concept-conflicts/{conflict_id}/resolve")
+    async def resolve_okf_concept_conflict(
+        conflict_id: str,
+        req: ResolveConceptConflictRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        try:
+            resolved = await svc.resolve_concept_conflict(
+                tenant_id=tenant,
+                conflict_id=conflict_id,
+                action=req.action,
+                note=req.note,
+            )
+            return resolved.model_dump()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

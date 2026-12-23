@@ -31,14 +31,55 @@ class AuthPrincipal:
     acl_groups: list[str] = field(default_factory=list)
     roles: set[str] = field(default_factory=lambda: {"reader"})
     is_admin: bool = False
+    steward_domains: list[str] = field(default_factory=list)
+    is_service_account: bool = False
 
     @property
     def is_platform_admin(self) -> bool:
         """True ONLY for global platform admins (admin role NOT bound to a single tenant)."""
         return self.is_admin and (not self.tenant_id or self.tenant_id == "*")
 
+    @property
+    def is_human_principal(self) -> bool:
+        """True only for human principals (excludes service/process accounts)."""
+        if self.is_service_account:
+            return False
+        sub_low = (self.subject or "").strip().lower()
+        if sub_low.startswith(("service:", "process:", "sa:", "svc-", "svc_", "bot:")):
+            return False
+        role_low = {str(r).strip().lower() for r in self.roles}
+        if role_low & {"service", "service_account", "process", "machine"}:
+            return False
+        return bool(sub_low)
+
     def has_role(self, role: str) -> bool:
         return self.is_admin or role in self.roles
+
+
+def principal_is_domain_steward(principal: AuthPrincipal | None, domain_path: str) -> bool:
+    """
+    Verifies Task 15 domain-steward eligibility:
+      - Must be a signed-in human principal (service accounts cannot be stewards).
+      - Must hold `"steward" in principal.roles` directly (being `admin` alone is NOT sufficient).
+      - Must hold at least one `steward_domains` entry covering `domain_path` (exact or subdomain).
+    """
+    from .models import normalize_domain_path
+
+    if principal is None or not principal.is_human_principal:
+        return False
+    if "steward" not in principal.roles:
+        return False
+    norm_target = normalize_domain_path(domain_path or "")
+    if not norm_target:
+        return False
+    norm_allowed = [
+        normalize_domain_path(d)
+        for d in principal.steward_domains
+        if d and normalize_domain_path(d)
+    ]
+    if not norm_allowed:
+        return False
+    return any(norm_target == sd or norm_target.startswith(f"{sd}/") for sd in norm_allowed)
 
 
 # Service-layer AuthPrincipal propagation via contextvars (closes direct SDK / MCP stdio bypasses)
@@ -392,12 +433,24 @@ class AuthEnforcer:
             roles = set(str(r) for r in matched_meta.get("roles", ["reader"]))
             is_admin = bool(matched_meta.get("is_admin", False)) or ("admin" in roles)
             acl_groups = [str(g) for g in matched_meta.get("acl_groups", [])]
+            raw_sd = matched_meta.get("steward_domains", [])
+            steward_domains = [
+                str(d).strip()
+                for d in (raw_sd if isinstance(raw_sd, list) else [raw_sd])
+                if str(d).strip()
+            ]
+            is_sa = bool(matched_meta.get("is_service_account", False)) or (
+                str(matched_meta.get("principal_type", "")).strip().lower()
+                in {"service", "service_account", "process"}
+            )
             return AuthPrincipal(
                 subject=str(matched_meta.get("subject", "api-key-principal")),
                 tenant_id=matched_meta.get("tenant_id"),
                 acl_groups=acl_groups,
                 roles=roles,
                 is_admin=is_admin,
+                steward_domains=steward_domains,
+                is_service_account=is_sa,
             )
 
         if self.config.mode == AuthMode.JWT:
@@ -417,12 +470,24 @@ class AuthEnforcer:
                 )
             raw_acls = claims.get("acl_groups", claims.get("groups", []))
             acl_groups = [str(g) for g in (raw_acls if isinstance(raw_acls, list) else [])]
+            raw_sd = claims.get("steward_domains", [])
+            steward_domains = [
+                str(d).strip()
+                for d in (raw_sd if isinstance(raw_sd, list) else [raw_sd])
+                if str(d).strip()
+            ]
+            is_sa = bool(claims.get("is_service_account", False)) or (
+                str(claims.get("principal_type", "")).strip().lower()
+                in {"service", "service_account", "process"}
+            )
             return AuthPrincipal(
                 subject=str(claims.get("sub", "jwt-principal")),
                 tenant_id=str(tenant_id) if tenant_id else None,
                 acl_groups=acl_groups,
                 roles=roles,
                 is_admin=is_admin,
+                steward_domains=steward_domains,
+                is_service_account=is_sa,
             )
 
         return None

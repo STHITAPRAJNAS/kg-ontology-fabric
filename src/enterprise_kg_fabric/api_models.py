@@ -156,5 +156,18 @@ class CloseOntologyProposalRequest(BaseModel):
     reason: str = ""
 
 
+class ReviewConceptRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    action: Literal["approve", "reject", "edit"]
+    note: str = ""
+    edited_sections: list[dict[str, Any]] | None = None
+
+
+class ResolveConceptConflictRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    action: Literal["resolve", "accept"] = "resolve"
+    note: str = ""
+
+
 def unwrap_principal(value: Any) -> AuthPrincipal | None:
     return value if isinstance(value, AuthPrincipal) else None

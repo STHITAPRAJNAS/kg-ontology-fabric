@@ -306,6 +306,17 @@ class EnterpriseKGOntologyService:
         bridge = _FacadeIngestionBridge(self)
         self.governance.bind_ingestion_contract(bridge)
         self.query.bind_ingestion_contract(bridge)
+        from .services.concept_service import ConceptService
+
+        self.concepts = ConceptService(
+            vector_store=self.vector_store,
+            embedding_provider=self.embedding_provider,
+            governance=self.governance,
+            security=self.security,
+            llm_extractor=self.kg_extractor,
+            promotion_policy=self.ingestion.promotion_policy,
+        )
+        self.ingestion.bind_concept_service(self.concepts)
 
     @property
     def warehouse_adapters(self) -> dict[str, WarehouseCatalogAdapterPort]:
@@ -1020,6 +1031,86 @@ class EnterpriseKGOntologyService:
         self, request: OKFBundleIngestionRequest
     ) -> OKFBundleIngestionReport:
         return await self.governance.ingest_okf_bundle(request)
+
+    async def list_concepts(
+        self,
+        tenant_id: str = "enterprise_default",
+        *,
+        domain_prefix: str | None = None,
+        status: str | None = None,
+        include_drafts: bool = True,
+        caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        return await self.concepts.list_concepts(
+            tenant_id=tenant_id,
+            domain_prefix=domain_prefix,
+            status=status,
+            include_drafts=include_drafts,
+            caller_acl_groups=caller_acl_groups,
+            include_shared=include_shared,
+        )
+
+    async def get_concept(
+        self,
+        tenant_id: str,
+        concept_id: str,
+        *,
+        caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
+    ) -> Any | None:
+        return await self.concepts.get_concept(
+            tenant_id=tenant_id,
+            concept_id=concept_id,
+            caller_acl_groups=caller_acl_groups,
+            include_shared=include_shared,
+        )
+
+    async def review_concept(
+        self,
+        tenant_id: str,
+        concept_id: str,
+        action: Any,
+        note: str = "",
+        edited_sections: Sequence[Any] | None = None,
+    ) -> Any:
+        return await self.concepts.review_concept(
+            tenant_id=tenant_id,
+            concept_id=concept_id,
+            action=action,
+            note=note,
+            edited_sections=edited_sections,
+        )
+
+    async def list_concept_conflicts(
+        self,
+        tenant_id: str = "enterprise_default",
+        *,
+        status: str | None = None,
+        caller_acl_groups: list[str] | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        return await self.concepts.list_conflicts(
+            tenant_id=tenant_id,
+            status=status,
+            caller_acl_groups=caller_acl_groups,
+            include_shared=include_shared,
+        )
+
+    async def resolve_concept_conflict(
+        self,
+        tenant_id: str,
+        conflict_id: str,
+        *,
+        action: Any = "resolve",
+        note: str = "",
+    ) -> Any:
+        return await self.concepts.resolve_conflict(
+            tenant_id=tenant_id,
+            conflict_id=conflict_id,
+            action=action,
+            note=note,
+        )
 
     async def export_ontology_okf_bundle(
         self,

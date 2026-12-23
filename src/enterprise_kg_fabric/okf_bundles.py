@@ -2304,6 +2304,8 @@ def export_okf_bundle_files(
     kb_domain_by_id: dict[str, str] | None = None,
     evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None,
     topic_clusters: Sequence[Any] | None = None,
+    concepts: Sequence[Any] | None = None,
+    concept_conflicts: Sequence[Any] | None = None,
     include_column_pages: bool = False,
     include_columns_as_files: bool = False,
     include_deprecated: bool = False,
@@ -2334,12 +2336,44 @@ def export_okf_bundle_files(
     acl_visible_entities = {
         eid: ent for eid, ent in entities.items() if _is_exportable_entity(ent)
     }
-    # Only scrub names hidden by ABAC (never scrub public entities merely outside a domain/KB filter)
+    # Only scrub names hidden by ABAC that do NOT also belong to an entity/concept visible to the caller
+    visible_surface_low: set[str] = set()
+    for v_ent in acl_visible_entities.values():
+        if v_ent.canonical_name:
+            visible_surface_low.add(v_ent.canonical_name.lower())
+        for v_al in v_ent.aliases:
+            if v_al:
+                visible_surface_low.add(v_al.lower())
+
+    all_concepts_list = list(concepts or [])
+    all_caller_visible_cids: set[str] = set()
+    for c_item in all_concepts_list:
+        if _is_acl_visible(c_item.acl_groups, caller_acl_groups):
+            all_caller_visible_cids.add(c_item.concept_id)
+            if c_item.title:
+                visible_surface_low.add(c_item.title.lower())
+            if c_item.concept_id:
+                visible_surface_low.add(c_item.concept_id.lower())
+            for al in getattr(c_item, "aliases", ()) or ():
+                if al:
+                    visible_surface_low.add(al.lower())
+
     hidden_names = {
         ent.canonical_name
         for eid, ent in entities.items()
-        if not _is_acl_visible(ent.acl_groups, caller_acl_groups) and ent.canonical_name
+        if not _is_acl_visible(ent.acl_groups, caller_acl_groups)
+        and ent.canonical_name
+        and ent.canonical_name.lower() not in visible_surface_low
     }
+    for c_item in all_concepts_list:
+        if not _is_acl_visible(c_item.acl_groups, caller_acl_groups):
+            if c_item.title and c_item.title.lower() not in visible_surface_low:
+                hidden_names.add(c_item.title)
+            if c_item.concept_id and c_item.concept_id.lower() not in visible_surface_low:
+                hidden_names.add(c_item.concept_id)
+            for al in getattr(c_item, "aliases", ()) or ():
+                if al and al.lower() not in visible_surface_low:
+                    hidden_names.add(al)
 
     kb_map = kb_domain_by_id or {}
     kb_allow = {str(k).strip() for k in kb_ids if str(k).strip()} if kb_ids else None
@@ -2435,6 +2469,76 @@ def export_okf_bundle_files(
         used_paths.add(candidate)
         path_by_eid[eid] = candidate
 
+    # Match visible `ConceptRecord`s to graph entities sharing `concept_id` (or domain + title slug),
+    # replacing auto-generated entity stubs while keeping related graph links, and stage standalone concepts.
+    from .concept_models import build_concept_id, slugify_concept_title
+
+    export_concepts: list[Any] = []
+    for c_item in sorted(all_concepts_list, key=lambda x: x.concept_id):
+        if c_item.concept_id not in all_caller_visible_cids:
+            continue
+        if c_item.status == "deprecated" and not (
+            include_deprecated or bool(getattr(c_item, "superseded_by", None))
+        ):
+            continue
+        if kb_allow is not None and not any(s.kb_id in kb_allow for s in c_item.sources):
+            continue
+        if norm_dom_prefix and not domain_matches_filter(c_item.domain_path, [norm_dom_prefix]):
+            continue
+        export_concepts.append(c_item)
+
+    visible_conflicts_by_cid: dict[str, list[Any]] = {}
+    for conf in concept_conflicts or ():
+        if getattr(conf, "status", "open") == "resolved":
+            continue
+        cids_in_conf = list(getattr(conf, "concept_ids", ()) or ())
+        if len(cids_in_conf) >= 2 and all(cid in all_caller_visible_cids for cid in cids_in_conf):
+            for cid in cids_in_conf:
+                visible_conflicts_by_cid.setdefault(cid, []).append(conf)
+
+    eid_by_concept_match: dict[str, str] = {}
+    eid_by_dom_slug: dict[tuple[str, str], str] = {}
+    for v_eid, v_ent in visible_entities.items():
+        v_edom = eff_domain_by_eid[v_eid]
+        prop_cid = str(v_ent.properties.get("concept_id") or "").strip()
+        if prop_cid:
+            eid_by_concept_match.setdefault(prop_cid, v_eid)
+        derived_cid = build_concept_id(v_edom or "general", v_ent.ontology_class, v_ent.canonical_name)
+        eid_by_concept_match.setdefault(derived_cid, v_eid)
+        eid_by_dom_slug.setdefault((v_edom or "general", slugify_concept_title(v_ent.canonical_name)), v_eid)
+
+    concept_by_eid: dict[str, Any] = {}
+    standalone_concepts: list[tuple[Any, str]] = []
+    concept_path_by_cid: dict[str, str] = {}
+    for c_item in export_concepts:
+        c_path = f"domains/{c_item.concept_id}.md"
+        matched_eid = eid_by_concept_match.get(c_item.concept_id) or eid_by_dom_slug.get(
+            (c_item.domain_path, slugify_concept_title(c_item.title))
+        )
+        if matched_eid is not None and matched_eid not in concept_by_eid:
+            old_p = path_by_eid[matched_eid]
+            used_paths.discard(old_p)
+            if c_path in used_paths:
+                suf = 2
+                base_no_ext = c_path[:-3]
+                while f"{base_no_ext}-{suf}.md" in used_paths:
+                    suf += 1
+                c_path = f"{base_no_ext}-{suf}.md"
+            used_paths.add(c_path)
+            path_by_eid[matched_eid] = c_path
+            concept_by_eid[matched_eid] = c_item
+            concept_path_by_cid[c_item.concept_id] = c_path
+        else:
+            if c_path in used_paths:
+                suf = 2
+                base_no_ext = c_path[:-3]
+                while f"{base_no_ext}-{suf}.md" in used_paths:
+                    suf += 1
+                c_path = f"{base_no_ext}-{suf}.md"
+            used_paths.add(c_path)
+            standalone_concepts.append((c_item, c_path))
+            concept_path_by_cid[c_item.concept_id] = c_path
+
     visible_eid_by_lookup: dict[str, str] = {}
     for v_eid, v_ent in visible_entities.items():
         visible_eid_by_lookup.setdefault(v_eid.lower(), v_eid)
@@ -2467,6 +2571,114 @@ def export_okf_bundle_files(
         "steward_verified_by",
         "steward_verified_at",
     }
+
+    def _render_synthesized_concept_file(
+        c_rec: Any,
+        rel_path: str,
+        type_name: str,
+        fm_relations: list[dict[str, Any]],
+        prose_rel_lines: list[str],
+    ) -> tuple[str, str]:
+        src_dir = posixpath.dirname(rel_path)
+        clean_title = _scrub_hidden_fqns(c_rec.title, hidden_names) or c_rec.concept_id.rsplit("/", 1)[-1]
+        clean_desc = _scrub_hidden_fqns(c_rec.description, hidden_names) or f"{type_name} concept '{clean_title}'."
+
+        used_sids: list[str] = []
+        seen_s: set[str] = set()
+        for sec in c_rec.sections:
+            for clm in sec.claims:
+                if clm.source_id not in seen_s:
+                    seen_s.add(clm.source_id)
+                    used_sids.append(clm.source_id)
+        src_by_id = {s.source_id: s for s in c_rec.sources}
+        act_sources = [src_by_id[sid] for sid in used_sids if sid in src_by_id] or list(c_rec.sources)
+
+        fm_c: dict[str, Any] = {
+            "type": type_name,
+            "domain": c_rec.domain_path,
+            "title": clean_title,
+            "description": clean_desc,
+            "status": c_rec.status,
+        }
+        safe_als = [
+            a for a in c_rec.aliases if a != clean_title and not any(h in a for h in hidden_names)
+        ]
+        if safe_als:
+            fm_c["aliases"] = safe_als
+        if c_rec.status == "deprecated" and c_rec.superseded_by:
+            sup_target = concept_path_by_cid.get(c_rec.superseded_by)
+            if sup_target and sup_target != rel_path:
+                fm_c["superseded_by"] = posixpath.relpath(sup_target, src_dir)
+        if c_rec.stale_after and (_OKF_DATETIME_RE.match(c_rec.stale_after) or _OKF_DATE_RE.match(c_rec.stale_after)):
+            fm_c["stale_after"] = c_rec.stale_after
+
+        from . import __version__
+
+        gen_by = c_rec.generated_by if _OKF_ACTOR_RE.match(str(c_rec.generated_by or "")) else f"enterprise-kg-ontology-fabric/{__version__}"
+        gen_at = c_rec.generated_at if _OKF_DATETIME_RE.match(str(c_rec.generated_at or "")) else utc_now_iso()
+        fm_c["generated"] = {"by": gen_by, "at": gen_at}
+
+        if act_sources:
+            src_items: list[dict[str, Any]] = []
+            for s in act_sources:
+                res_u = s.url if (s.url and _OKF_SCHEME_RE.match(s.url) and not s.url.lower().startswith("okf://")) else f"kg-fabric://{tenant_id}/{s.kb_id}/{s.page_id}"
+                s_item: dict[str, Any] = {
+                    "id": s.source_id,
+                    "resource": res_u,
+                    "title": _scrub_hidden_fqns(s.title or s.page_id, hidden_names) or s.page_id,
+                }
+                if s.last_modified and (_OKF_DATETIME_RE.match(s.last_modified) or _OKF_DATE_RE.match(s.last_modified)):
+                    s_item["last_modified"] = s.last_modified
+                src_items.append(s_item)
+            fm_c["sources"] = src_items
+
+        ver_items = [
+            {"by": v.by.strip(), "at": v.at.strip()}
+            for v in c_rec.verified
+            if _OKF_ACTOR_RE.match(str(v.by or "").strip())
+            and (_OKF_DATETIME_RE.match(str(v.at or "").strip()) or _OKF_DATE_RE.match(str(v.at or "").strip()))
+            and not any(h in str(v.by or "") for h in hidden_names)
+        ]
+        if ver_items:
+            fm_c["verified"] = ver_items
+        if fm_relations:
+            fm_c["relations"] = fm_relations
+
+        fm_yaml_c = yaml.safe_dump(fm_c, sort_keys=False, allow_unicode=True).strip()
+        b_lines: list[str] = [f"# {clean_title}", "", clean_desc]
+        for sec in c_rec.sections:
+            if not sec.claims:
+                continue
+            b_lines.extend(["", f"## {_scrub_hidden_fqns(sec.heading, hidden_names) or 'Details'}", ""])
+            for idx_c, clm in enumerate(sec.claims, 1):
+                prefix_b = f"{idx_c}." if sec.ordered else "-"
+                c_txt = _scrub_hidden_fqns(clm.text.strip(), hidden_names)
+                fn_tag = f" [^{clm.source_id}]" if clm.source_id in {s.source_id for s in act_sources} else ""
+                b_lines.append(f"{prefix_b} {c_txt}{fn_tag}")
+
+        if prose_rel_lines:
+            b_lines.extend(["", "## Relationships", "", *prose_rel_lines])
+
+        vis_confs = visible_conflicts_by_cid.get(c_rec.concept_id, [])
+        if vis_confs:
+            b_lines.extend(["", "# Known differences", ""])
+            for conf in vis_confs:
+                b_lines.append(f"- **{_scrub_hidden_fqns(conf.summary, hidden_names)}**")
+                for other_cid, qt in sorted(conf.quotes.items()):
+                    other_path = concept_path_by_cid.get(other_cid)
+                    if other_path and other_path != rel_path:
+                        rel_h = posixpath.relpath(other_path, src_dir)
+                        b_lines.append(f'  - [`{other_cid}`]({rel_h}): "{_scrub_hidden_fqns(qt, hidden_names)}"')
+                    else:
+                        b_lines.append(f'  - `{other_cid}`: "{_scrub_hidden_fqns(qt, hidden_names)}"')
+
+        if act_sources:
+            b_lines.append("")
+            for s in act_sources:
+                res_u = s.url if (s.url and _OKF_SCHEME_RE.match(s.url) and not s.url.lower().startswith("okf://")) else f"kg-fabric://{tenant_id}/{s.kb_id}/{s.page_id}"
+                b_lines.append(f"[^{s.source_id}]: {_scrub_hidden_fqns(s.title or s.page_id, hidden_names) or s.page_id} ({res_u})")
+
+        return f"---\n{fm_yaml_c}\n---\n\n" + "\n".join(b_lines).strip() + "\n", clean_desc
 
     for eid, ent in sorted(
         visible_entities.items(), key=lambda kv: (kv[1].ontology_class, kv[1].canonical_name)
@@ -2510,6 +2722,22 @@ def export_okf_bundle_files(
             prose_line = f"- **{edge.predicate}**: [{link_label}]({tgt_rel_href})"
             if prose_line not in prose_rel_lines:
                 prose_rel_lines.append(prose_line)
+
+        if eid in concept_by_eid:
+            c_rep = concept_by_eid[eid]
+            rendered_md, c_clean_desc = _render_synthesized_concept_file(
+                c_rep, rel_path, ent.ontology_class, fm_relations, prose_rel_lines
+            )
+            files[rel_path] = rendered_md
+            entries_by_class.setdefault(ent.ontology_class, []).append(
+                (c_rep.title, rel_path, c_clean_desc)
+            )
+            c_dom = c_rep.domain_path or edom
+            if c_dom:
+                entries_by_domain.setdefault(c_dom, {}).setdefault(ent.ontology_class, []).append(
+                    (c_rep.title, rel_path, c_clean_desc)
+                )
+            continue
 
         raw_superseded = str(ent.properties.get("superseded_by") or "").strip()
         is_deprecated = (
@@ -2702,6 +2930,21 @@ def export_okf_bundle_files(
                 (ent.canonical_name, rel_path, clean_desc)
             )
 
+    # Standalone cited `ConceptRecord`s (definitions, policies, metrics, runbooks without a graph entity stub)
+    standalone_concept_types: set[str] = set()
+    for c_rec, c_rel_path in standalone_concepts:
+        c_type = c_rec.kind.value.capitalize() if hasattr(c_rec.kind, "value") else str(c_rec.kind).capitalize()
+        standalone_concept_types.add(c_type)
+        rendered_md, c_clean_desc = _render_synthesized_concept_file(
+            c_rec, c_rel_path, c_type, [], []
+        )
+        files[c_rel_path] = rendered_md
+        entries_by_class.setdefault(c_type, []).append((c_rec.title, c_rel_path, c_clean_desc))
+        if c_rec.domain_path:
+            entries_by_domain.setdefault(c_rec.domain_path, {}).setdefault(c_type, []).append(
+                (c_rec.title, c_rel_path, c_clean_desc)
+            )
+
     # Optional TopicCluster Markdown pages from `ChunkClusterRecord`s (`KB -> OKF` rich distillation)
     if topic_clusters:
         entities_by_chunk: dict[str, list[str]] = {}
@@ -2811,6 +3054,18 @@ def export_okf_bundle_files(
         if cdef.parent_class and not any(h in cdef.parent_class for h in hidden_names):
             t_entry["extends"] = cdef.parent_class
         types_export[cname] = t_entry
+
+    for st_type in sorted(standalone_concept_types):
+        if st_type not in types_export:
+            types_export[st_type] = {
+                "upper_category": "p:PolicyOrStandard" if st_type in {"Policy", "Runbook"} else (
+                    "p:MetricOrFinancial" if st_type == "Metric" else "p:DataOrArtifact"
+                ),
+                "description": f"Governed OKF {st_type.lower()} concept.",
+                "synonyms": [],
+                "required_properties": [],
+                "status": "stable",
+            }
 
     used_preds = {e.predicate for e, _, _ in visible_edges}
     exported_class_set = set(types_export.keys()) | CORE_META_CLASSES

@@ -2047,6 +2047,12 @@ class OntologyGovernanceService:
                 kb_ids=scoped_cluster_kbs,
             )
 
+        all_concepts = await self.vector_store.list_concepts(
+            safe_tenant, caller_acl_groups=None, include_shared=include_shared
+        )
+        all_conflicts = await self.vector_store.list_concept_conflicts(
+            safe_tenant, include_shared=include_shared
+        )
         files = export_okf_bundle_files(
             tenant_id=safe_tenant,
             tbox=tbox,
@@ -2058,6 +2064,8 @@ class OntologyGovernanceService:
             kb_domain_by_id=kb_domain_by_id,
             evidence_chunks_by_id=evidence_chunks_by_id,
             topic_clusters=topic_clusters,
+            concepts=all_concepts,
+            concept_conflicts=all_conflicts,
         )
         domain_paths = sorted(
             p[len("domains/") : -len("/index.md")]

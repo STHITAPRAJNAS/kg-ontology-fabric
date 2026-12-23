@@ -209,6 +209,7 @@ class GraphIngestionAndBuildService:
         self._schema_induce_fn = schema_induce_fn
         self._build_dispatch_fn = build_dispatch_fn
         self.promotion_policy = PromotionPolicy.load()
+        self._concepts_service: Any | None = None
         self.warehouse_adapters: dict[str, WarehouseCatalogAdapterPort] = {
             **build_default_warehouse_adapters(),
             **(warehouse_adapters or {}),
@@ -229,6 +230,9 @@ class GraphIngestionAndBuildService:
 
     def bind_cluster_contract(self, contract: ClusterIndexSyncContract) -> None:
         self._clusters = contract
+
+    def bind_concept_service(self, concept_service: Any) -> None:
+        self._concepts_service = concept_service
 
     def bind_governance_contract(
         self,
@@ -1678,6 +1682,21 @@ class GraphIngestionAndBuildService:
                         tenant_id=safe_tenant, kb_ids=kb_ids
                     )
                     schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
+
+                # Synthesize cited OKF concepts & conflicts from selected pages within `active_budget`
+                selected_page_records = [
+                    pages_by_key[(kid, pid)]
+                    for kid, pid in sorted(selected_keys)
+                    if (kid, pid) in pages_by_key
+                ]
+                if selected_page_records and self._concepts_service is not None:
+                    await self._concepts_service.build_concepts_from_pages(
+                        safe_tenant,
+                        selected_page_records,
+                        scores,
+                        texts,
+                        active_budget,
+                    )
 
                 # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
                 for kid, zm_docs in sorted(zero_model_kb_doc_ids.items()):
