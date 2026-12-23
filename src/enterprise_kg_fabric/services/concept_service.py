@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -24,7 +24,7 @@ from ..concept_models import (
 )
 from ..concept_writer import ConceptWriter, _has_polarity_flip, missing_runbook_steps
 from ..llm_budget import LLMBudget
-from ..models import OntologyAuditEntry, normalize_domain_path, utc_now_iso
+from ..models import OntologyAuditEntry, RawDocumentInput, normalize_domain_path, utc_now_iso
 from ..okf_bundles import _is_acl_visible
 from ..page_assembler import PageRecord, assemble_pages, page_text
 from ..page_kind_resolver import ResolvedKind, resolve_unclear_kinds
@@ -94,6 +94,44 @@ class ConceptService:
         self.writer = concept_writer or ConceptWriter(llm_extractor=llm_extractor)
         self.queued_splits: dict[str, set[str]] = {}
 
+    async def _written_here(self, tenant_id: str) -> list[ConceptRecord]:
+        """All concepts that builds wrote. Those of a team's own OKF bundle change only with the bundle."""
+        found = await self.vector_store.list_concepts(
+            tenant_id, caller_acl_groups=None, include_shared=False, include_hidden_internal=True
+        )
+        return [c for c in found if not c.origin]
+
+    async def save_bundle_concepts(self, docs: Sequence[RawDocumentInput]) -> int:
+        """
+        Stores the concepts of an imported OKF bundle. One that a build already wrote under the same
+        title and domain, as when the service reads back its own export, is left as it is.
+        """
+        by_tenant: dict[str, list[RawDocumentInput]] = {}
+        for d in docs:
+            if d.metadata.get("okf_bundle_id"):
+                by_tenant.setdefault(d.tenant_id, []).append(d)
+        saved = 0
+        for tenant, group in by_tenant.items():
+            taken = {(c.domain_path, c.title.strip().lower()) for c in await self._written_here(tenant) if c.status != "deprecated"}
+            new = [ConceptRecord.model_validate(d.okf_concept) for d in group if d.okf_concept]
+            new = [c for c in new if (c.domain_path, c.title.strip().lower()) not in taken]
+            keep = {c.concept_id for c in new}
+            pages = {(d.kb_id, d.doc_id) for d in group}
+            await self.delete_bundle_concepts(tenant, lambda c: c.concept_id not in keep and bool(pages & {(s.kb_id, s.page_id) for s in c.sources}))
+            if new:
+                await self.vector_store.save_concepts(new)
+            saved += len(new)
+        return saved
+
+    async def delete_bundle_concepts(self, tenant_id: str, gone: Callable[[ConceptRecord], bool]) -> int:
+        found = await self.vector_store.list_concepts(
+            tenant_id, caller_acl_groups=None, include_shared=False, include_hidden_internal=True
+        )
+        out = [c.concept_id for c in found if c.origin and gone(c)]
+        for cid in out:
+            await self.vector_store.delete_concept(tenant_id, cid)
+        return len(out)
+
     async def reconcile_concept_sources_and_acls(
         self,
         tenant_id: str,
@@ -131,12 +169,7 @@ class ConceptService:
         else:
             pages_map = dict(current_pages)
 
-        existing = await self.vector_store.list_concepts(
-            tenant_id,
-            caller_acl_groups=None,
-            include_shared=False,
-            include_hidden_internal=True,
-        )
+        existing = await self._written_here(tenant_id)
         if not existing:
             return {"updated": 0, "hidden_for_split": 0, "deprecated": 0}
 
@@ -350,12 +383,7 @@ class ConceptService:
         if not page_list:
             return {"concepts_written": 0, "concepts_skipped_unchanged": 0, "conflicts_found": 0}
 
-        existing_list = await self.vector_store.list_concepts(
-            tenant_id,
-            caller_acl_groups=None,
-            include_shared=False,
-            include_hidden_internal=True,
-        )
+        existing_list = await self._written_here(tenant_id)
         existing_by_id: dict[str, ConceptRecord] = {c.concept_id: c for c in existing_list}
 
         kinds: dict[tuple[str, str], ResolvedKind] = dict(known_kinds or {})

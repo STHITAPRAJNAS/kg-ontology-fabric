@@ -133,6 +133,8 @@ class ConceptRecord(BaseModel):
     # Names of tables that the source pages mention, such as "gold.refunds". An export turns a name into
     # a pointer only when it fits exactly one table the caller may see.
     data_refs: list[str] = Field(default_factory=list)
+    # "okf:<bundle>" for a concept that a team wrote in its own bundle. Builds do not rewrite it.
+    origin: str = ""
     content_sha256: str = ""
 
     def model_post_init(self, __context: object) -> None:

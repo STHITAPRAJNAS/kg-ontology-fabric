@@ -443,3 +443,20 @@ async def test_a_large_batch_is_written_in_parallel_and_the_index_can_wait() -> 
             await conn.close()
         with pytest.raises(RuntimeError, match="already holds"):
             await st.suspend_vector_index()
+
+
+async def test_concepts_of_an_okf_bundle_on_postgres() -> None:
+    from enterprise_kg_fabric.okf_bundles import OKFBundleIngestionRequest
+
+    files = {
+        "index.md": '---\nokf_version: "0.3"\n---\n# Team\n',
+        "gross.md": "---\ntype: Metric\ntitle: Gross Takings\nstatus: deprecated\nsuperseded_by: net.md\n---\nGross takings count every sale.\n",
+        "net.md": "---\ntype: Metric\ntitle: Net Settled Sales\nverified:\n  by: human:ana\n  at: 2026-12-02T00:00:00Z\n---\nNet settled sales leave out refunds.\n",
+    }
+    async with _Db() as db:
+        s = EnterpriseKGOntologyService(vector_store=await db.app_store(), canonical_embedding_dim=64)
+        await s.ingest_okf_bundle(OKFBundleIngestionRequest(tenant_id="t", kb_id="b", bundle_id="b", files=files, stage_as_proposal=False))
+        card = (await s.search_concepts("t", "What are Gross Takings?"))[0]
+        assert (card.title, card.trust) == ("Net Settled Sales", "human-reviewed")
+        await s.delete_document("t", "b", next(c for c in await s.list_concepts("t") if c.title == "Net Settled Sales").sources[0].page_id)
+        assert not await s.search_concepts("t", "Net Settled Sales")

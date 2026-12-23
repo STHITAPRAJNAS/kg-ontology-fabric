@@ -26,6 +26,14 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 
 - **Confluence Cloud, Confluence Data Center and SharePoint sources** with edits, removals and page permissions, including inherited restrictions. Tested against simulated servers only.
 - **`get_context`** (REST `POST /v1/context`, MCP): cited context within a token limit, with disagreements, table pointers and ontology terms. It calls no LLM.
+- **`/mcp/context` for agents at run time**: eight read-only tools, with tenant and groups taken from the caller's token instead of from the model. Tested with Google ADK 2.17 over Streamable HTTP, with a scripted model. A tool call that fails on its input now returns a result the model can read; refused access stays an error.
+- **Concepts of an imported OKF bundle are served by `search_concepts`, `get_concept` and `get_context`**, with the status, reviews and expiry date of the file. They used to reach only the graph and the passages. Import a bundle again to get its concepts. A build never rewrites them.
+- A question that names a deprecated concept gets the one that `superseded_by` names, if the caller may see it. `list_concepts` filters by `kind`.
+- **Fixed:** an OKF file with an unquoted YAML date could not be imported on PostgreSQL.
+- **A folder source** (`kind: folder`) and `register_adapter` for your own sources.
+- **Keyword search is real BM25** in plain PostgreSQL. It used to rank common and rare words alike. Run `kg-fabric migrate-db` for the two new tables.
+- **An embedding model that fails is an error.** The `gemini`, `openai`, `bedrock` and `sentence_transformers` providers used to store stand-in vectors without a word.
+- `KG_FABRIC_CHUNK_CHARS` (default 650) sets the length of a passage, `KG_FABRIC_WRITE_PARALLEL` (default 4) the connections for large writes.
 - **18 more MCP tools**, 47 in total. A test keeps REST and MCP equal.
 - **A job queue in PostgreSQL** for builds, clusters and syncs, with `kg-fabric worker`, takeover of lost jobs, retries and priorities.
 - **`/ui` shows what waits for a decision:** draft concepts, disagreements, held facts, draft ontology files, and sources.

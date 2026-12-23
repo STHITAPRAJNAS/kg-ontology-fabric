@@ -282,6 +282,7 @@ class RawDocumentInput(BaseModel):
     content: str
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     metadata: dict[str, Any] = Field(default_factory=dict)
+    okf_concept: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None, description="Set by an OKF import.")
 
     def model_post_init(self, __context: Any) -> None:
         self.domain_tag = normalize_domain_path(self.domain_tag) or "general"

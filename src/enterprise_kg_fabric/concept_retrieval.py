@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from .adapters.pgvector_store import PgVectorStorePort
 from .concept_models import ConceptConflict, ConceptRecord, slugify_concept_title
-from .models import ConceptCard
+from .models import ConceptCard, domain_matches_filter
 from .vector_clustering import (
     EmbeddingProvider,
     SemanticFeatureHashEmbeddingProvider,
@@ -331,6 +331,26 @@ async def search_concepts(
         limit=candidate_Limit,
         include_shared=include_shared,
     )
+    norm_q, core_q = extract_query_concept_target(clean_q)
+    # A question that names a retired concept gets its replacement (OKF v0.3 5.4)
+    renamed: dict[str, int] = {}
+    for row in await vector_store.search_concept_records(
+        tenant_id=tenant_id, query_text=clean_q, query_embedding=q_vec, caller_acl_groups=caller_acl_groups,
+        domain_filter=domain_filter, statuses=["deprecated"], limit=10, include_shared=include_shared,
+    ):
+        old: ConceptRecord = row["concept"]
+        tier = match_concept_tier(old, norm_q, core_q)
+        if tier == 0:
+            continue
+        rec, seen = old, {old.concept_id}
+        while rec is not None and rec.status == "deprecated" and rec.superseded_by and rec.superseded_by not in seen:
+            seen.add(rec.superseded_by)
+            rec = await vector_store.get_concept(tenant_id, rec.superseded_by, caller_acl_groups=caller_acl_groups, include_shared=include_shared)
+        if rec is None or rec.status not in statuses or not domain_matches_filter(rec.domain_path, domain_filter):
+            continue
+        renamed[rec.concept_id] = max(tier, renamed.get(rec.concept_id, 0))
+        if rec.concept_id not in {r["concept"].concept_id for r in scored_rows}:
+            scored_rows = [*scored_rows, {**row, "concept": rec}]
     if not scored_rows:
         return []
 
@@ -345,7 +365,6 @@ async def search_concepts(
     )
     visible_conflicted_cids = {cid for conf in visible_confs for cid in conf.concept_ids}
 
-    norm_q, core_q = extract_query_concept_target(clean_q)
     q_tokens = query_content_tokens(clean_q)
 
     # Compute exact tier, lexical rank, and vector rank across SQL-filtered candidates
@@ -356,7 +375,7 @@ async def search_concepts(
         vec_sim = max(0.0, float(item.get("vector_score") or 0.0))
         field_lex = compute_lexical_concept_score(rec, q_tokens)
         comb_lex = max(sql_lex, field_lex)
-        tier = match_concept_tier(rec, norm_q, core_q)
+        tier = max(match_concept_tier(rec, norm_q, core_q), renamed.get(rec.concept_id, 0))
 
         # Reject irrelevant concepts so trust tie-breaking can never promote noise
         if tier == 0 and comb_lex <= 0.0 and vec_sim < 0.25:

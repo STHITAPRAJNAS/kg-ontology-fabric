@@ -303,6 +303,8 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
             from sentence_transformers import SentenceTransformer  # type: ignore
 
             self._model = SentenceTransformer(self.model_name)
+            if str(getattr(self._model, "device", "")).startswith("cuda"):
+                self._model.half()  # over twice as fast on a graphics card, with practically the same vectors
         return self._model
 
     def embed_text(self, text: str, dim: int | None = None) -> list[float]:

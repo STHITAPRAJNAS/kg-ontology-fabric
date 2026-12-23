@@ -85,6 +85,7 @@ class KGFabricMcpServer:
         "get_context",
         "search_concepts",
         "get_concept",
+        "list_concepts",
         "search_vector_chunks",
         "get_entity",
         "traverse_entity_subgraph",

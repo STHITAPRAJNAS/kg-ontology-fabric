@@ -65,6 +65,7 @@ class KBDocsArgs(_Read):
 class ListConceptsArgs(_Read):
     domain_prefix: str | None = None
     status: Literal["draft", "stable", "deprecated"] | None = None
+    kind: str | None = Field(default=None, description="The OKF `type` of the concept, such as Metric or Policy.")
     limit: int = Field(default=50, ge=1, le=200)
 
 
@@ -202,6 +203,8 @@ async def _list_concepts(svc: Any, a: ListConceptsArgs) -> dict[str, Any]:
     from .concept_flow import concept_card
 
     recs = await svc.list_concepts(tenant_id=a.tenant_id, domain_prefix=a.domain_prefix, status=a.status, caller_acl_groups=a.caller_acl_groups)
+    if a.kind:
+        recs = [r for r in recs if r.kind.value.lower() == a.kind.strip().lower()]
     return {"total": len(recs), "concepts": [concept_card(r, conflict=bool(r.conflict_ids)).model_dump(exclude={"score"}) for r in recs[: a.limit]]}
 
 

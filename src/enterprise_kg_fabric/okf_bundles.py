@@ -36,6 +36,7 @@ from .models import (
     normalize_domain_path,
     utc_now_iso,
 )
+from .okf_concepts import concept_from_okf
 from .ontology_governance import CORE_META_CLASSES, _is_acl_visible, _NoAliasSafeLoader
 from .schema_ontology_inducer import RelationalSchemaOntologyInducer, TableArchetype
 
@@ -1041,13 +1042,23 @@ def _strip_common_root_dir(files: dict[str, str]) -> dict[str, str]:
     return normed
 
 
+class _OkfLoader(_NoAliasSafeLoader):
+    """Dates stay the text that the author wrote: they are stored as JSON and exported again."""
+
+
+_OkfLoader.yaml_implicit_resolvers = {
+    ch: [r for r in rules if r[0] != "tag:yaml.org,2002:timestamp"]
+    for ch, rules in _NoAliasSafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 def _split_frontmatter(md_text: str, file_path: str) -> tuple[dict[str, Any] | None, str]:
     m = _FRONTMATTER_RE.match(md_text)
     if not m:
         return None, md_text
     yaml_block, body = m.group(1), m.group(2)
     try:
-        loaded = yaml.load(yaml_block, Loader=_NoAliasSafeLoader)  # noqa: S506 - SafeLoader subclass
+        loaded = yaml.load(yaml_block, Loader=_OkfLoader)  # noqa: S506 - SafeLoader subclass
     except (yaml.YAMLError, RecursionError, ValueError) as exc:
         raise ValueError(f"Invalid YAML frontmatter in '{file_path}': {str(exc)[:200]}") from exc
     if loaded is None:
@@ -2032,8 +2043,18 @@ def compile_okf_bundle(
 
         doc_domain_tag = c_dom or norm_domain_override or "okf_bundle"
         doc_slug = re.sub(r"[^A-Za-z0-9_]+", "_", f"{bundle_id}_{ckey}").strip("_")
+        successor = _resolve_relative_okf_target(rel_path, str(fm.get("superseded_by") or ""), concepts_by_key, name_to_key)
+        concept = concept_from_okf(
+            bundle_id=bundle_id, concept_key=ckey, frontmatter=fm, body=cinfo["body"], title=subj_name,
+            domain_path=doc_domain_tag, acl_groups=cinfo["acl_groups"],
+            status={OntologyStatus.APPROVED: "stable", OntologyStatus.DEPRECATED: "deprecated"}.get(cinfo["status"], "draft")
+            if str(fm.get("status") or "stable").strip().lower() in {"stable", "draft", "deprecated"} else "draft",
+            superseded_by_key=successor["concept_key"] if successor else None,
+            tenant_id=tenant_id, kb_id=kb_id, doc_id=f"okf_{doc_slug}"[:120], source_uri=f"okf://{bundle_id}/{rel_path}",
+        )
         docs.append(
             RawDocumentInput(
+                okf_concept=concept.model_dump(mode="json") if concept is not None else None,
                 doc_id=f"okf_{doc_slug}"[:120],
                 kb_id=kb_id,
                 tenant_id=tenant_id,
@@ -2537,6 +2558,8 @@ def export_okf_bundle_files(
     for c_item in sorted(all_concepts_list, key=lambda x: x.concept_id):
         if c_item.concept_id not in all_caller_visible_cids:
             continue
+        if getattr(c_item, "origin", ""):
+            continue  # its file is written from the graph entity of the same bundle
         if c_item.status == "deprecated" and not (
             include_deprecated or bool(getattr(c_item, "superseded_by", None))
         ):

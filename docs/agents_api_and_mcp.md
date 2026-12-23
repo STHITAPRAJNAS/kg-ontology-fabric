@@ -23,6 +23,32 @@ The reply holds, for this caller's permissions only:
 
 `depth: "wide"` adds related facts and passages. `include_drafts: false` leaves out concepts that no steward approved. No LLM is called.
 
+## Connect an agent
+
+Agents that answer questions should use **`/mcp/context`**, not `/mcp`. It offers eight tools, all read-only: `get_context`, `search_concepts`, `get_concept`, `list_concepts`, `search_vector_chunks`, `get_entity`, `traverse_entity_subgraph` and `list_knowledge_bases`. The tenant and groups come from the token, so a model cannot choose them. `/mcp` has all tools, for administration.
+
+Google ADK:
+
+```python
+from google.adk.agents import LlmAgent
+from google.adk.tools.mcp_tool import McpToolset, StreamableHTTPConnectionParams
+
+knowledge = McpToolset(
+    connection_params=StreamableHTTPConnectionParams(url="https://kg.example.com/mcp/context"),
+    header_provider=lambda ctx: {"Authorization": f"Bearer {ctx.state['user_token']}"},
+)
+agent = LlmAgent(
+    name="helper",
+    model="<your model>",
+    instruction="Call get_context first. Cite its sources. If `answerable` is false, say so.",
+    tools=[knowledge],
+)
+```
+
+Send the token of the person who asks, not one service token for everyone. Otherwise every user sees what the service may see.
+
+[`tests/test_agent_frameworks.py`](../tests/test_agent_frameworks.py) runs an ADK agent against a live server with two users and different permissions. Its model is scripted, so the test covers the connection and the permissions, not how well a model picks tools. Other frameworks with an MCP client should connect the same way; they are not tested.
+
 ## API and MCP
 
 Every REST route is on the MCP side too, or [`surface.py`](../src/enterprise_kg_fabric/surface.py) says why not. A test fails when a route is missing there. REST only: deleting data, changing permissions, connecting sources, and monitoring.

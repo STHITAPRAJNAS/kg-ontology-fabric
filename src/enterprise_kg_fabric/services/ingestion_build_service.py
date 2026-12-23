@@ -523,6 +523,7 @@ class GraphIngestionAndBuildService:
         if self._clusters is not None:
             self._clusters.invalidate_cluster_cache(safe_tenant)
         if self._concepts_service is not None:
+            await self._concepts_service.delete_bundle_concepts(safe_tenant, lambda c: any(s.kb_id == kb_id for s in c.sources))
             await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
         return {
             "tenant_id": safe_tenant,
@@ -543,6 +544,7 @@ class GraphIngestionAndBuildService:
             safe_tenant, deleted_chunk_ids
         )
         if self._concepts_service is not None:
+            await self._concepts_service.delete_bundle_concepts(safe_tenant, lambda c: any((s.kb_id, s.page_id) == (kb_id, doc_id) for s in c.sources))
             await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
         return {
             "tenant_id": safe_tenant,
@@ -1047,6 +1049,8 @@ class GraphIngestionAndBuildService:
 
         for kb_id, kb_chunks in by_kb.items():
             await self.vector_store.upsert_kb_chunks(kb_id, kb_chunks)
+        if self._concepts_service is not None:
+            await self._concepts_service.save_bundle_concepts(documents)
 
         return all_chunks
 
