@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -29,6 +30,7 @@ from ..catalog_ingestor import (
     SqlQueryMiningRequest,
     WarehouseConnectorConfig,
 )
+from ..connectors import ContentSourceConfig, SourceError
 from ..models import (
     DLQFailedChunkRecord,
     GraphBuildSagaRecord,
@@ -38,8 +40,23 @@ from ..models import (
     VectorKBRegistration,
 )
 from ..service import EnterpriseKGOntologyService
+from ..services.job_service import JobBusyError
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _source_errors() -> Iterator[None]:
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc.args[0])) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except JobBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SourceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def register_ingestion_and_build_routes(
@@ -280,6 +297,55 @@ def register_ingestion_and_build_routes(
         if not removed:
             raise HTTPException(status_code=404, detail=f"Connector '{connector_id}' not found.")
         return {"deleted": True, "connector_id": connector_id, "tenant_id": tenant}
+
+    @app.post("/v1/sources", response_model=ContentSourceConfig)
+    async def register_source(
+        req: ContentSourceConfig, principal: AuthPrincipal | None = Depends(get_principal)
+    ) -> ContentSourceConfig:
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        with _source_errors():
+            return await svc.sources.register(req)
+
+    @app.get("/v1/sources")
+    async def list_sources(
+        tenant_id: str = "enterprise_default", principal: AuthPrincipal | None = Depends(get_principal)
+    ) -> dict[str, Any]:
+        return {"sources": await svc.sources.list(enforcer.enforce_tenant(unwrap_principal(principal), tenant_id))}
+
+    @app.post("/v1/sources/{source_id}/check")
+    async def check_source(
+        source_id: str, tenant_id: str = "enterprise_default", principal: AuthPrincipal | None = Depends(get_principal)
+    ) -> dict[str, Any]:
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        with _source_errors():
+            return await svc.sources.check(enforcer.enforce_tenant(p, tenant_id), source_id)
+
+    @app.post("/v1/sources/{source_id}/sync", response_model=SyncJobRecord, status_code=202)
+    async def sync_source(
+        source_id: str,
+        tenant_id: str = "enterprise_default",
+        build: bool = True,
+        allow_large_delete: bool = False,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> SyncJobRecord:
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        with _source_errors():
+            return await svc.sources.submit(
+                enforcer.enforce_tenant(p, tenant_id), source_id, build=build, allow_large_delete=allow_large_delete
+            )
+
+    @app.delete("/v1/sources/{source_id}")
+    async def delete_source(
+        source_id: str, tenant_id: str = "enterprise_default", principal: AuthPrincipal | None = Depends(get_principal)
+    ) -> dict[str, Any]:
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        with _source_errors():
+            return await svc.sources.delete(enforcer.enforce_tenant(p, tenant_id), source_id)
 
     @app.post("/v1/catalog/mine-sql-history", response_model=SqlQueryMiningReport)
     async def mine_sql_query_history(

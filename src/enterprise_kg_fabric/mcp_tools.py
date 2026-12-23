@@ -46,6 +46,11 @@ class JobArgs(_Args):
     job_id: str
 
 
+class SyncSourceArgs(_Args):
+    source_id: str
+    build: bool = Field(default=True, description="Also queue a build when something changed.")
+
+
 class PageArgs(_Args):
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
@@ -170,6 +175,14 @@ async def _list_jobs(svc: Any, a: PageArgs) -> dict[str, Any]:
     return {"jobs": [j.model_dump(mode="json", exclude={"report"}) for j in jobs]}
 
 
+async def _sources(svc: Any, a: _Args) -> dict[str, Any]:
+    return {"sources": await svc.sources.list(a.tenant_id)}
+
+
+async def _sync_source(svc: Any, a: SyncSourceArgs) -> dict[str, Any]:
+    return (await svc.sources.submit(a.tenant_id, a.source_id, build=a.build)).model_dump(mode="json", exclude={"report"})
+
+
 async def _failed_chunks(svc: Any, a: PageArgs) -> dict[str, Any]:
     rows = await svc.list_dlq_records_async(tenant_id=a.tenant_id)
     return {"total": len(rows), "failed_chunks": [r.model_dump() for r in rows[a.offset : a.offset + a.limit]]}
@@ -261,6 +274,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool("get_job", "Follow a Background Job", "Status, progress, error and report of one job.", JobArgs, _get_job),
     Tool("list_jobs", "List Background Jobs", "Jobs of the tenant, newest first.", PageArgs, _list_jobs),
     Tool("cancel_job", "Cancel a Background Job", "Stops a waiting or running job. Finished work is kept.", JobArgs, _cancel_job, "writer"),
+    Tool("list_content_sources", "List Confluence and SharePoint Sources", "The connected sources, with the result of their last sync.", _Args, _sources),
+    Tool("sync_content_source", "Sync a Source Now", "Queues a sync of one Confluence or SharePoint source: new, changed and removed pages, and who may read them. Returns a job id for get_job.", SyncSourceArgs, _sync_source, "writer"),
     Tool("list_failed_chunks", "List Text the LLM Could Not Read", "Pieces of text whose extraction failed. The next build reads them again.", PageArgs, _failed_chunks),
     Tool("list_knowledge_bases", "List Knowledge Bases", "The sources this tenant can search.", PageArgs, _kbs),
     Tool("list_kb_documents", "List Documents of a Knowledge Base", "Documents the caller may read.", KBDocsArgs, _kb_docs),

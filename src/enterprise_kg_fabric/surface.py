@@ -36,6 +36,8 @@ MCP_FOR_ROUTE: dict[str, tuple[str, ...]] = {
     "GET /v1/jobs/{job_id}": ("get_job",),
     "POST /v1/jobs/{job_id}/cancel": ("cancel_job",),
     "GET /v1/jobs/dlq": ("list_failed_chunks",),
+    "GET /v1/sources": ("list_content_sources",),
+    "POST /v1/sources/{source_id}/sync": ("sync_content_source",),
     "POST /v1/kbs/register": ("register_vector_kbs",),
     "POST /v1/kbs/register-batch": ("register_vector_kbs",),
     "POST /v1/kbs/sync-legacy": ("register_vector_kbs",),
@@ -85,12 +87,13 @@ REST_ONLY: dict[str, str] = {
         for r in (
             "DELETE /v1/tenants/{tenant_id}", "DELETE /v1/kbs/{kb_id}", "DELETE /v1/documents/{kb_id}/{doc_id}",
             "DELETE /v1/catalog/connectors/{connector_id}", "POST /v1/acls/sync", "POST /v1/ontology/seed",
+            "DELETE /v1/sources/{source_id}",
         )
     },
     **{
         r: _SETUP
         for r in (
-            "POST /v1/kbs/{kb_id}/hydrate", "POST /v1/catalog/dbt-manifest", "POST /v1/catalog/connectors",
+            "POST /v1/sources", "POST /v1/sources/{source_id}/check", "POST /v1/kbs/{kb_id}/hydrate", "POST /v1/catalog/dbt-manifest", "POST /v1/catalog/connectors",
             "GET /v1/catalog/connectors", "POST /v1/catalog/connectors/{connector_id}/sync", "POST /v1/catalog/mine-sql-history",
         )
     },

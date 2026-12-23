@@ -344,3 +344,42 @@ async def test_a_lost_job_and_the_old_index_in_postgres(monkeypatch: pytest.Monk
         second = await store.claim_sync_job("new", ["build"], job_id=job.job_id)
         assert second.attempts == 2 and not await store.finish_sync_job(first, 1) and await store.beat_sync_job(second)
         await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_a_confluence_source_on_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from test_content_sources import T, Cloud, _acl, _cfg, _search, _texts
+
+    for k, v in {"URL": "https://acme.atlassian.net", "USER": "bot@acme.com", "TOKEN": "s3cret"}.items():
+        monkeypatch.setenv(f"KG_FABRIC_CONN_{k}", v)
+    async with _Db() as db:
+        st = await db.app_store()
+        w = Cloud()
+        w.page("1", "<p>open page</p>")
+        w.page("2", "<p>limited page</p>")
+        w.page("3", "<p>page that goes away</p>")
+        w.limits["2"] = ("VIEW_RESTRICTED", [("read", "user", "ann")])
+        s = EnterpriseKGOntologyService(vector_store=st, canonical_embedding_dim=64)
+        s.sources.transport = httpx.MockTransport(w)
+        await s.sources.register(_cfg())
+        await s.sources.sync(T, "wiki")
+        assert await _search(s, ["group:staff"]) == {"1", "3"} and await _search(s, ["user:ann"]) == {"2"}
+        # A new process knows what the last one read
+        s = EnterpriseKGOntologyService(vector_store=st, canonical_embedding_dim=64)
+        s.sources.transport = httpx.MockTransport(w)
+        w.calls.clear()
+        del w.pages["3"]
+        w.limits["1"] = ("VIEW_RESTRICTED", [("read", "user", "bob")])
+        rep = await s.sources.sync(T, "wiki")
+        assert (rep["updated"], rep["removed"], rep["permissions_changed"]) == (0, 1, 1)
+        assert "/wiki/api/v2/pages/2" not in w.calls and "goes away" not in await _texts(s)
+        assert await _search(s, ["group:staff"]) == set() and await _search(s, ["user:bob"]) == {"1"}
+        async with st._scoped_conn("other") as conn:
+            for table in ("kg_content_sources", "kg_source_items"):
+                assert await conn.fetchval(f"SELECT count(*) FROM {table}") == 0
+        # Registering again keeps what is known
+        await s.sources.register(_cfg(sync_every_minutes=30))
+        assert (await s.sources.sync(T, "wiki"))["added"] == 0
+        await s.purge_tenant(T)
+        assert await st.list_content_sources(T) == [] and await st.load_source_items(T, "wiki") == {} and await _acl(s) == {}

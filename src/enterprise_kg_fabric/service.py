@@ -98,6 +98,7 @@ from .services import (
     OntologyGovernanceService,
     ServiceSecurityGuard,
 )
+from .services.source_service import SourceService
 from .services.context_service import ContextPack, ContextRequest, ContextService
 from .vector_clustering import (
     EmbeddingProvider,
@@ -647,6 +648,10 @@ class EnterpriseKGOntologyService:
             auto_build_graph=auto_build_graph,
             induce_domain_ontology=induce_domain_ontology,
         )
+
+    @property
+    def sources(self) -> SourceService:
+        return self.ingestion.sources
 
     async def register_warehouse_connector(
         self, config: WarehouseConnectorConfig

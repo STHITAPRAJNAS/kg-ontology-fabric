@@ -70,6 +70,7 @@ from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
 from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider
 from .job_service import JobService
+from .source_service import SourceService
 from .contracts import (
     ClusterIndexSyncContract,
     OntologyGovernanceContract,
@@ -229,6 +230,7 @@ class GraphIngestionAndBuildService:
         }
 
         self.jobs = JobService(self)
+        self.sources = SourceService(self)
         self._cancelled_job_ids: set[str] = set()
         self._cumulative_sibling_collisions_prevented: dict[str, int] = {}
         self.pii_redaction_audit_counts: dict[str, int] = {}
@@ -305,7 +307,8 @@ class GraphIngestionAndBuildService:
                 conn_tenants = {
                     c.tenant_id for c in await self.vector_store.list_warehouse_connectors()
                 }
-                target_tenants = sorted({kb.tenant_id for kb in kbs} | conn_tenants)
+                source_tenants = {c.tenant_id for c, _ in await self.vector_store.list_content_sources()}
+                target_tenants = sorted({kb.tenant_id for kb in kbs} | conn_tenants | source_tenants)
 
             synced: dict[str, Any] = {}
             failed: dict[str, str] = {}
@@ -352,6 +355,7 @@ class GraphIngestionAndBuildService:
                 "tables_added": crep.tables_added,
                 "tables_dropped": crep.tables_dropped,
             }
+        source_reports = await self.sources.sync_due(tid)
         persisted_tbox = await self.vector_store.load_tbox(tid)
         mem_tbox = self.governance.get_tbox(tid)
         if persisted_tbox is None and not mem_tbox.classes and not mem_tbox.relations:
@@ -363,6 +367,7 @@ class GraphIngestionAndBuildService:
             "delta_chunks": job.report.delta_chunks_extracted if job.report else 0,
             "dlq_count": job.dlq_count,
             "connectors_synced": connector_reports,
+            "sources_synced": source_reports,
             "sagas_reconciled": reconciled["sagas_reconciled"],
         }
 
@@ -2756,6 +2761,13 @@ class GraphIngestionAndBuildService:
     ) -> dict[str, Any]:
         with otel_span("kg_fabric.sync_acl_grants"):
             safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="admin")
+            return await self._apply_acl_grants(safe_tenant, grants, refresh_communities)
+
+    async def _apply_acl_grants(
+        self, safe_tenant: str, grants: Sequence[dict[str, Any]], refresh_communities: bool = False
+    ) -> dict[str, Any]:
+        """Without a role check: also used for permissions that a source connector read."""
+        with otel_span("kg_fabric.apply_acl_grants"):
             all_affected_chunks: list[str] = []
             for g in grants:
                 kb_id = str(g.get("kb_id") or "").strip()

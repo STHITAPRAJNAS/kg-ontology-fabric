@@ -138,6 +138,26 @@ class BoundedApiRateLimiter:
         return True, max(0, self.requests_per_minute - len(bucket))
 
 
+def principal_tokens(claims: Mapping[str, Any]) -> list[str]:
+    """
+    Tokens that match the permissions of Confluence and SharePoint pages, made from the claims that
+    `KG_FABRIC_JWT_PRINCIPAL_CLAIMS` names, such as `group=groups,user=oid,user=email`. Off by default:
+    only name claims that your identity provider verifies and users cannot edit.
+    """
+    out: list[str] = []
+    for part in os.getenv("KG_FABRIC_JWT_PRINCIPAL_CLAIMS", "").split(","):
+        if not part.strip():
+            continue
+        prefix, _, claim = (x.strip() for x in part.partition("="))
+        if prefix not in {"group", "user"} or not claim:
+            raise ValueError("KG_FABRIC_JWT_PRINCIPAL_CLAIMS must look like 'group=groups,user=oid'.")
+        raw = claims.get(claim)
+        for v in raw if isinstance(raw, list) else [raw]:
+            if isinstance(v, str) and v.strip():
+                out.append(f"{prefix}:{v.strip().lower()}")
+    return out
+
+
 @dataclass
 class AuthConfig:
     """
@@ -470,6 +490,7 @@ class AuthEnforcer:
                 )
             raw_acls = claims.get("acl_groups", claims.get("groups", []))
             acl_groups = [str(g) for g in (raw_acls if isinstance(raw_acls, list) else [])]
+            acl_groups += [t for t in principal_tokens(claims) if t not in acl_groups]
             raw_sd = claims.get("steward_domains", [])
             steward_domains = [
                 str(d).strip()

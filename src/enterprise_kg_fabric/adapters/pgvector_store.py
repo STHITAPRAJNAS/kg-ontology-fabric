@@ -53,6 +53,8 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_dlq_chunks",
     "kg_community_summaries",
     "kg_warehouse_connectors",
+    "kg_content_sources",
+    "kg_source_items",
     "kg_ontology_proposals",
     "kg_build_sagas",
     "kg_held_facts",
@@ -426,6 +428,24 @@ CREATE TABLE IF NOT EXISTS kg_warehouse_connectors (
     PRIMARY KEY (tenant_id, connector_id)
 );
 
+-- Confluence and SharePoint sources, and every page or file that came from them
+CREATE TABLE IF NOT EXISTS kg_content_sources (
+    tenant_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    config_json JSONB NOT NULL,
+    state_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, source_id)
+);
+
+CREATE TABLE IF NOT EXISTS kg_source_items (
+    tenant_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    item_json JSONB NOT NULL,
+    PRIMARY KEY (tenant_id, source_id, item_id)
+);
+
 CREATE TABLE IF NOT EXISTS kg_community_summaries (
     tenant_id TEXT NOT NULL,
     community_id TEXT NOT NULL,
@@ -595,6 +615,10 @@ ALTER TABLE kg_sync_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_content_sources ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_content_sources FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_source_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_source_items FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_ontology_proposals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_build_sagas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_held_facts ENABLE ROW LEVEL SECURITY;
@@ -722,6 +746,28 @@ CREATE POLICY rls_community_summaries_shared_read ON kg_community_summaries
 
 DROP POLICY IF EXISTS rls_warehouse_connectors_tenant ON kg_warehouse_connectors;
 CREATE POLICY rls_warehouse_connectors_tenant ON kg_warehouse_connectors
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_content_sources_tenant ON kg_content_sources;
+CREATE POLICY rls_content_sources_tenant ON kg_content_sources
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_source_items_tenant ON kg_source_items;
+CREATE POLICY rls_source_items_tenant ON kg_source_items
     USING (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -975,6 +1021,25 @@ class PgVectorStorePort(ABC):
 
     async def set_legacy_sync_cursor(self, kb_id: str, cursor_iso: str) -> None:
         return None
+
+    async def save_content_source(self, config: Any, state: dict[str, Any] | None = None) -> None:
+        """`state=None` keeps what is stored."""
+        raise NotImplementedError
+
+    async def list_content_sources(self, tenant_id: str | None = None) -> list[tuple[Any, dict[str, Any]]]:
+        raise NotImplementedError
+
+    async def delete_content_source(self, tenant_id: str, source_id: str) -> bool:
+        raise NotImplementedError
+
+    async def load_source_items(self, tenant_id: str, source_id: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def save_source_items(self, items: Sequence[Any]) -> None:
+        raise NotImplementedError
+
+    async def delete_source_items(self, tenant_id: str, source_id: str, item_ids: Sequence[str]) -> None:
+        raise NotImplementedError
 
     async def save_warehouse_connector(self, config: Any) -> None:
         raise NotImplementedError
@@ -1384,6 +1449,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._legacy_cursors: dict[str, str] = {}
         self._advisory_locks: set[int] = set()
         self._connectors: dict[tuple[str, str], Any] = {}
+        self._sources: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
+        self._source_items: dict[tuple[str, str], dict[str, Any]] = {}
         self._proposals: dict[tuple[str, str], Any] = {}
         self._build_sagas: dict[tuple[str, str], GraphBuildSagaRecord] = {}
         self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
@@ -2029,6 +2096,34 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 updated += 1
         return updated
 
+    async def save_content_source(self, config: Any, state: dict[str, Any] | None = None) -> None:
+        key = (config.tenant_id, config.source_id)
+        old = self._sources.get(key)
+        kept = state if state is not None else (old[1] if old else {})
+        self._sources[key] = (config.model_copy(deep=True), json.loads(json.dumps(kept)))
+
+    async def list_content_sources(self, tenant_id: str | None = None) -> list[tuple[Any, dict[str, Any]]]:
+        return [
+            (c.model_copy(deep=True), json.loads(json.dumps(st)))
+            for (tid, _), (c, st) in sorted(self._sources.items())
+            if tenant_id is None or tid == tenant_id
+        ]
+
+    async def delete_content_source(self, tenant_id: str, source_id: str) -> bool:
+        self._source_items.pop((tenant_id, source_id), None)
+        return self._sources.pop((tenant_id, source_id), None) is not None
+
+    async def load_source_items(self, tenant_id: str, source_id: str) -> dict[str, Any]:
+        return {k: v.model_copy(deep=True) for k, v in self._source_items.get((tenant_id, source_id), {}).items()}
+
+    async def save_source_items(self, items: Sequence[Any]) -> None:
+        for it in items:
+            self._source_items.setdefault((it.tenant_id, it.source_id), {})[it.item_id] = it.model_copy(deep=True)
+
+    async def delete_source_items(self, tenant_id: str, source_id: str, item_ids: Sequence[str]) -> None:
+        for i in item_ids:
+            self._source_items.get((tenant_id, source_id), {}).pop(i, None)
+
     async def save_warehouse_connector(self, config: Any) -> None:
         self._connectors[(config.tenant_id, config.connector_id)] = config.model_copy(deep=True)
 
@@ -2327,6 +2422,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             ent_removed += 1
         tbox_removed = 1 if self._tboxes.pop(tenant_id, None) is not None else 0
         self._connectors = {k: v for k, v in self._connectors.items() if k[0] != tenant_id}
+        self._sources = {k: v for k, v in self._sources.items() if k[0] != tenant_id}
+        self._source_items = {k: v for k, v in self._source_items.items() if k[0] != tenant_id}
         self._proposals = {k: v for k, v in self._proposals.items() if k[0] != tenant_id}
         self._build_sagas = {k: v for k, v in self._build_sagas.items() if k[0] != tenant_id}
         self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
@@ -2998,6 +3095,69 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             return chunk_ids
 
+    async def save_content_source(self, config: Any, state: dict[str, Any] | None = None) -> None:
+        async with self._scoped_conn(config.tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO kg_content_sources (tenant_id, source_id, config_json, state_json)
+                VALUES ($1, $2, $3::jsonb, COALESCE($4::jsonb, '{}'::jsonb))
+                ON CONFLICT (tenant_id, source_id) DO UPDATE SET
+                    config_json = EXCLUDED.config_json,
+                    state_json = COALESCE($4::jsonb, kg_content_sources.state_json),
+                    updated_at = NOW()
+                """,
+                config.tenant_id, config.source_id, config.model_dump_json(),
+                json.dumps(state) if state is not None else None,
+            )
+
+    async def list_content_sources(self, tenant_id: str | None = None) -> list[tuple[Any, dict[str, Any]]]:
+        from ..connectors.base import ContentSourceConfig
+
+        async with self._scoped_conn(tenant_id or "*") as conn:
+            rows = await conn.fetch(
+                "SELECT config_json, state_json FROM kg_content_sources "
+                "WHERE ($1::text IS NULL OR tenant_id = $1) ORDER BY tenant_id, source_id",
+                tenant_id,
+            )
+        return [
+            (ContentSourceConfig.model_validate(self._parse_json_safe(r["config_json"])), self._parse_json_safe(r["state_json"]) or {})
+            for r in rows
+        ]
+
+    async def delete_content_source(self, tenant_id: str, source_id: str) -> bool:
+        async with self._scoped_conn(tenant_id) as conn:
+            await conn.execute("DELETE FROM kg_source_items WHERE tenant_id = $1 AND source_id = $2", tenant_id, source_id)
+            res = await conn.execute("DELETE FROM kg_content_sources WHERE tenant_id = $1 AND source_id = $2", tenant_id, source_id)
+        return res.endswith(" 1")
+
+    async def load_source_items(self, tenant_id: str, source_id: str) -> dict[str, Any]:
+        from ..connectors.base import SourceItem
+
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT item_id, item_json FROM kg_source_items WHERE tenant_id = $1 AND source_id = $2", tenant_id, source_id
+            )
+        return {r["item_id"]: SourceItem.model_validate(self._parse_json_safe(r["item_json"])) for r in rows}
+
+    async def save_source_items(self, items: Sequence[Any]) -> None:
+        if not items:
+            return
+        async with self._scoped_conn(items[0].tenant_id) as conn:
+            await conn.executemany(
+                """
+                INSERT INTO kg_source_items (tenant_id, source_id, item_id, item_json) VALUES ($1, $2, $3, $4::jsonb)
+                ON CONFLICT (tenant_id, source_id, item_id) DO UPDATE SET item_json = EXCLUDED.item_json
+                """,
+                [(i.tenant_id, i.source_id, i.item_id, i.model_dump_json()) for i in items],
+            )
+
+    async def delete_source_items(self, tenant_id: str, source_id: str, item_ids: Sequence[str]) -> None:
+        async with self._scoped_conn(tenant_id) as conn:
+            await conn.execute(
+                "DELETE FROM kg_source_items WHERE tenant_id = $1 AND source_id = $2 AND item_id = ANY($3::text[])",
+                tenant_id, source_id, list(item_ids),
+            )
+
     async def save_warehouse_connector(self, config: Any) -> None:
         async with self._scoped_conn(config.tenant_id) as conn:
             await conn.execute(
@@ -3349,6 +3509,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenant_id,
             )
             await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_source_items WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_content_sources WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_ontology_proposals WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_build_sagas WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)

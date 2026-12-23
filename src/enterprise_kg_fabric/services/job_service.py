@@ -324,9 +324,9 @@ class JobService:
             await self.ing.refresh_tenant_communities(job.tenant_id)
         return report.model_copy(update={"delta_chunks_extracted": job.chunks_done})
 
-    async def run_and_wait(self, tenant_id: str, params: dict[str, Any] | None = None) -> SyncJobRecord:
-        """Queues a build and returns when it has ended, whoever ran it."""
-        job = await self.submit(tenant_id, "build", params, if_busy="queue", priority=5, retry=False, run_here=False)
+    async def run_and_wait(self, tenant_id: str, params: dict[str, Any] | None = None, kind: str = "build") -> SyncJobRecord:
+        """Queues a job and returns when it has ended, whoever ran it."""
+        job = await self.submit(tenant_id, kind, params, if_busy="queue", priority=5, retry=False, run_here=False)
         while True:
             # In this task, so that the caller's own locks and context apply to the build
             await self.run_next(job.job_id)
