@@ -1442,6 +1442,7 @@ class GraphQueryAndRetrievalService:
         )
         return {
             **self._metrics,
+            "source_search_failures_total": getattr(self.vector_store, "source_search_failures_total", 0),
             "builds_total": ing_counts["builds_total"],
             "dlq_total": ing_counts["dlq_records_cached"],
             "sync_jobs_cached": ing_counts["sync_jobs_cached"],
@@ -1477,6 +1478,9 @@ class GraphQueryAndRetrievalService:
             "# HELP kg_fabric_unanswerable_total Questions refused for lack of evidence",
             "# TYPE kg_fabric_unanswerable_total counter",
             f"kg_fabric_unanswerable_total {snap['unanswerable_total']}",
+            "# HELP kg_fabric_source_search_failures_total Source tables that could not be searched",
+            "# TYPE kg_fabric_source_search_failures_total counter",
+            f"kg_fabric_source_search_failures_total {snap['source_search_failures_total']}",
             "# HELP kg_fabric_query_miss_log_failures_total Concept misses that could not be stored",
             "# TYPE kg_fabric_query_miss_log_failures_total counter",
             f"kg_fabric_query_miss_log_failures_total {snap['query_miss_log_failures_total']}",

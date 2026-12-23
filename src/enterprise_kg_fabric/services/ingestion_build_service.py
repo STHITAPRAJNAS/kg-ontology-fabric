@@ -1574,6 +1574,7 @@ class GraphIngestionAndBuildService:
 
             if eff_page_selection == "scored":
                 from ..page_assembler import PageRecord, assemble_pages, page_text
+                from ..page_kind_resolver import ResolvedKind
                 from ..page_scorer import PageKind, score_pages
                 from ..query_demand import demanded_pages, miss_retention_days
                 from ..page_selection import SelectionStatus, select_pages
@@ -1669,6 +1670,15 @@ class GraphIngestionAndBuildService:
                         safe_tenant, current_pages=pages_by_key
                     )
 
+                # Answers about unclear pages stay valid until the page text changes
+                known_kinds: dict[tuple[str, str], ResolvedKind] = {}
+                prior_by_key = {(ps.kb_id, ps.page_id): ps for ps in prior_selections}
+                for sel in selections:
+                    before = prior_by_key.get((sel.kb_id, sel.page_id))
+                    saved = before.score_json.get("resolved") if before is not None else None
+                    if saved and before is not None and before.content_sha256 == sel.content_sha256:
+                        sel.score_json["resolved"] = saved
+                        known_kinds[(sel.kb_id, sel.page_id)] = ResolvedKind.model_validate(saved)
                 if selections:
                     await self.vector_store.save_page_selections(selections)
 
@@ -1726,7 +1736,7 @@ class GraphIngestionAndBuildService:
                     if (kid, pid) in pages_by_key
                 ]
                 if selected_page_records and self._concepts_service is not None:
-                    await self._concepts_service.build_concepts_from_pages(
+                    concept_result = await self._concepts_service.build_concepts_from_pages(
                         safe_tenant,
                         selected_page_records,
                         scores,
@@ -1734,7 +1744,16 @@ class GraphIngestionAndBuildService:
                         active_budget,
                         prior_page_signatures=prior_selected_sigs,
                         all_tenant_pages=pages_by_key,
+                        known_kinds=known_kinds,
                     )
+                    newly_resolved = concept_result.get("resolved_kinds") or {}
+                    updated_sels = [s for s in selections if (s.kb_id, s.page_id) in newly_resolved]
+                    for sel in updated_sels:
+                        sel.score_json["resolved"] = newly_resolved[
+                            (sel.kb_id, sel.page_id)
+                        ].model_dump(mode="json")
+                    if updated_sels:
+                        await self.vector_store.save_page_selections(updated_sels)
 
                 # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
                 for kid, zm_docs in sorted(zero_model_kb_doc_ids.items()):

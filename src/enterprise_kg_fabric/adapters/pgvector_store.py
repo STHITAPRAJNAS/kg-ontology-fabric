@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
+import logging
 import os
 import re
 from abc import ABC, abstractmethod
@@ -60,6 +61,16 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_concepts",
     "kg_concept_conflicts",
 }
+
+
+logger = logging.getLogger(__name__)
+
+
+def _citation_fields(metadata: Any) -> dict[str, Any]:
+    """The part of a chunk's metadata that a search result needs to be cited."""
+    if not isinstance(metadata, dict):
+        return {}
+    return {k: metadata[k] for k in ("page_id", "title", "url") if metadata.get(k)}
 
 
 def _extract_legacy_doc_and_page_id(
@@ -2511,6 +2522,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 text=chunk_lookup[cid].text,
                 rrf_score=round(rrf_scores[cid], 5),
                 retrieval_channels=channels.get(cid, []),
+                metadata=_citation_fields(chunk_lookup[cid].metadata),
             )
             for cid in ranked_ids
         ]
@@ -2608,6 +2620,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._advisory_lock_conns: dict[int, Any] = {}
         self._source_id_types: dict[str, str] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
+        self.source_search_failures_total = 0
         # async (tenant_id, query_text, existing_kbs) -> the existing KBs worth searching; set by the service
         self.kb_router: Any = None
         self.fanout_concurrency = max(1, int(os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "8")))
@@ -5122,6 +5135,37 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     rows,
                 )
 
+    async def _search_permitted_rows(
+        self, kb: VectorKBRegistration, query_vector: str, caller_acls: set[str], top_k: int
+    ) -> list[Any]:
+        """Exact nearest rows of one source table among those the caller may read."""
+        cm = kb.column_mapping
+        did = f'src."{cm.doc_id_column}"::text' if cm.doc_id_column else "NULL::text"
+        async with self._scoped_conn(kb.tenant_id) as conn:
+            return list(
+                await conn.fetch(
+                    f"""
+                    SELECT src."{cm.id_column}"::text AS cid, {did} AS did,
+                           (src."{cm.embedding_column}" <=> $1::vector) AS dist,
+                           p.acl_groups, p.doc_id, p.metadata->>'page_id' AS page_id,
+                           p.metadata->>'title' AS title, p.metadata->>'url' AS url
+                    FROM unified_rag_chunks p
+                    JOIN "{kb.schema_name}"."{kb.table_name}" src
+                      ON p.chunk_id = $2 || src."{cm.id_column}"::text
+                    WHERE p.tenant_id = $3 AND p.kb_id = $4
+                      AND (p.acl_groups ? 'public' OR p.acl_groups ?| $5::text[])
+                    ORDER BY (src."{cm.embedding_column}" <=> $1::vector) + 0
+                    LIMIT $6
+                    """,
+                    query_vector,
+                    f"{kb.tenant_id}::{kb.kb_id}::",
+                    kb.tenant_id,
+                    kb.kb_id,
+                    sorted(caller_acls),
+                    top_k,
+                )
+            )
+
     async def hybrid_search_chunks(
         self,
         tenant_id: str,
@@ -5237,6 +5281,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         rrf_score=round(float(r["rrf_score"]), 5),
                         retrieval_channels=chans,
                         acl_groups=[str(g) for g in chk_acls],
+                        metadata=_citation_fields(meta),
                     )
                 )
                 if len(results) >= top_k:
@@ -5269,6 +5314,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     for k, vec in group_vecs.items()
                 }
                 sem = asyncio.Semaphore(self.fanout_concurrency)
+                # Source tables do not hold the fabric's permissions, so hits are filtered after this
+                # read. Fetch more for a restricted caller, or hidden rows would crowd out visible ones.
+                fetch_k = top_k if caller_acl_groups is None else top_k * 10
 
                 def _legacy_select(kb: VectorKBRegistration, k: int) -> str:
                     cm = kb.column_mapping
@@ -5277,15 +5325,17 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         table_name=kb.table_name,
                         column_names=[
                             cm.id_column,
-                            cm.doc_id_column,
+                            *([cm.doc_id_column] if cm.doc_id_column else []),
                             cm.embedding_column,
                         ],
                         allowed_patterns=self.allowed_legacy_tables,
                         enforce_allowlist=True,
                     )
                     # ids and distances only: text is read later, for the final results
+                    # LlamaIndex tables have no document column; the synced pointer row knows it
+                    did = f'"{cm.doc_id_column}"::text' if cm.doc_id_column else "NULL::text"
                     return (
-                        f'(SELECT {k} AS k, "{cm.id_column}"::text AS cid, "{cm.doc_id_column}"::text AS did, '
+                        f'(SELECT {k} AS k, "{cm.id_column}"::text AS cid, {did} AS did, '
                         f'"{cm.embedding_column}" <=> $1::vector AS dist '
                         f'FROM "{kb.schema_name}"."{kb.table_name}" '
                         # hits are merged by distance, so top_k per KB is sufficient
@@ -5304,10 +5354,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         try:
                             selects = [_legacy_select(kb, k) for k, kb in enumerate(batch)]
                             async with self._scoped_alias_conn(batch[0].postgres_dsn_alias, batch[0].tenant_id) as lconn:
-                                rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, top_k)
+                                await lconn.execute(f"SET LOCAL hnsw.ef_search = {min(1000, max(40, fetch_k))}")
+                                rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, fetch_k)
                             return [(kb, [r for r in rows if r["k"] == k]) for k, kb in enumerate(batch)]
                         except Exception as exc:
                             if len(batch) == 1:
+                                # Results still come from the other KBs, so say that this one is missing
+                                self.source_search_failures_total += 1
+                                logger.warning(
+                                    "Search of source table for KB '%s' failed: %s", batch[0].kb_id, exc
+                                )
                                 return [exc]
                     retried = await asyncio.gather(*[_query_legacy_batch([kb]) for kb in batch])
                     return [o for outs in retried for o in outs]
@@ -5336,15 +5392,54 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     for lr in o[1]
                 ]
                 async with self._scoped_conn(tenant_id) as pconn:
-                    pointer_acls = {
-                        r["chunk_id"]: self._parse_json_safe(r["acl_groups"]) or ["public"]
+                    pointers = {
+                        r["chunk_id"]: r
                         for r in await pconn.fetch(
-                            "SELECT chunk_id, acl_groups FROM unified_rag_chunks "
+                            "SELECT chunk_id, acl_groups, doc_id, metadata->>'page_id' AS page_id, "
+                            "metadata->>'title' AS title, metadata->>'url' AS url FROM unified_rag_chunks "
                             "WHERE tenant_id = ANY($1::text[]) AND chunk_id = ANY($2::text[])",
                             tids,
                             native_cids,
                         )
                     }
+                pointer_acls = {}
+                for cid, ptr in pointers.items():
+                    groups = self._parse_json_safe(ptr["acl_groups"]) or ["public"]
+                    held = {str(g).lower() for g in groups}
+                    if caller_acls is None or "public" in held or caller_acls & held:
+                        pointer_acls[cid] = groups
+                if caller_acls is not None:
+                    # So many near hits were hidden that visible ones may have been cut off:
+                    # search those KBs again exactly, among permitted rows only
+                    for pos, o in enumerate(leg_outcomes):
+                        if isinstance(o, BaseException) or len(o[1]) < fetch_k:
+                            continue
+                        kb = o[0]
+                        prefix = f"{kb.tenant_id}::{kb.kb_id}::"
+                        if sum(f"{prefix}{lr['cid']}" in pointer_acls for lr in o[1]) >= top_k:
+                            continue
+                        if (kb.postgres_dsn_alias or "primary") in self.dsn_aliases:
+                            continue  # pointers and source are in different databases
+                        extra = await self._search_permitted_rows(
+                            kb, group_vec_lits[(kb.embedding_model_id, kb.embedding_dim)], caller_acls, top_k
+                        )
+                        leg_outcomes[pos] = (kb, extra)
+                        for ptr in extra:
+                            cid = f"{prefix}{ptr['cid']}"
+                            pointers[cid] = ptr
+                            pointer_acls[cid] = self._parse_json_safe(ptr["acl_groups"]) or ["public"]
+                # Rank only what this caller may see: ranks must not reveal that hidden rows exist
+                leg_outcomes = [
+                    o
+                    if isinstance(o, BaseException)
+                    else (
+                        o[0],
+                        [lr for lr in o[1] if f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}" in pointer_acls][
+                            :top_k
+                        ],
+                    )
+                    for o in leg_outcomes
+                ]
                 # KBs sharing an embedding model have comparable distances: rank their hits together.
                 # Ranking each KB separately would give every KB's best hit the same score, so a
                 # 10-KB estate returned one passage per KB instead of the 10 closest passages.
@@ -5398,13 +5493,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         cid = f"{kb.tenant_id}::{kb.kb_id}::{lr['cid']}"
                         # Only rows the fabric has synced are served, under the fabric's own ACLs
                         # (so POST /v1/acls/sync also governs source-table hits).
-                        if cid not in pointer_acls:
-                            continue
                         l_acls = pointer_acls[cid]
-                        if caller_acls is not None:
-                            l_set = {str(g).lower() for g in l_acls}
-                            if "public" not in l_set and not caller_acls.intersection(l_set):
-                                continue
                         boost = 1.0 / (60.0 + model_rank[cid])
                         if cid in fused_map:
                             fused_map[cid].rrf_score = round(fused_map[cid].rrf_score + boost, 5)
@@ -5415,8 +5504,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 chunk_id=cid,
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,
-                                doc_id=str(lr["did"]),
+                                doc_id=str(lr["did"] or pointers[cid]["doc_id"]),
                                 text=common_text.get(cid, ""),
+                                metadata={
+                                    k: pointers[cid][k] for k in ("page_id", "title", "url") if pointers[cid][k]
+                                },
                                 rrf_score=round(boost, 5),
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],

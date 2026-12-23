@@ -192,3 +192,49 @@ async def test_concept_first_flow_on_postgres() -> None:
                 GraphRAGQueryRequest(tenant_id="t1", query="What is settled volume?", caller_acl_groups=acls)
             )
             assert (len(r.concepts), len(r.conflicts)) == (n_concepts, n_conflicts)
+
+
+@pytest.mark.asyncio
+async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_visible_ones() -> None:
+    """A stock LlamaIndex table has no document column, which used to make it silently unsearchable."""
+    import json
+
+    from enterprise_kg_fabric.models import (
+        ChunkSearchRequest,
+        KBSourceType,
+        VectorKBColumnMapping,
+        VectorKBRegistration,
+    )
+
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        adm = await db.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await adm.execute(
+            "CREATE TABLE data_wiki (id BIGSERIAL PRIMARY KEY, text VARCHAR NOT NULL, metadata_ JSONB, node_id VARCHAR, embedding vector(64))"
+        )
+        rows = [(f"Chargeback window memo {i}, restricted.", ["risk"], f"r{i}") for i in range(30)]
+        rows.append(("The chargeback window note that everyone may read says forty days.", ["public"], "open"))
+        for text, acl, pid in rows:
+            meta = {"page_id": pid, "title": f"T {pid}", "acl_groups": acl, "ref_doc_id": f"doc-{pid}"}
+            vec = "[" + ",".join(f"{x:.6f}" for x in emb.embed_text(text)) + "]"
+            await adm.execute("INSERT INTO data_wiki (text, metadata_, node_id, embedding) VALUES ($1, $2::jsonb, $3, $4::vector)", text, json.dumps(meta), f"n-{pid}", vec)
+        await adm.execute("CREATE INDEX ON data_wiki USING hnsw (embedding vector_cosine_ops)")
+        await adm.close()
+        store = await db.app_store(allowed_legacy_tables=["public.data_wiki"])
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        await svc.register_vector_kb(
+            VectorKBRegistration(kb_id="wiki", tenant_id="t1", domain_tag="finance", source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name="data_wiki", embedding_dim=64, embedding_model_id="hash", column_mapping=VectorKBColumnMapping(layout="llamaindex"))
+        )
+        await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+        hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback window memo", caller_acl_groups=["public"], top_k=3))
+        assert [h.metadata["page_id"] for h in hits] == ["open"]
+        assert "forty days" in hits[0].text and hits[0].doc_id == "doc-open"
+        hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback window memo", caller_acl_groups=["risk"], top_k=3))
+        assert len(hits) == 3
+        assert store.source_search_failures_total == 0
+        adm = await db.admin()
+        await adm.execute("DROP TABLE data_wiki")
+        await adm.close()
+        assert await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback")) == []
+        assert store.source_search_failures_total == 1

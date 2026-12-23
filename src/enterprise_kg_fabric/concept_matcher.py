@@ -64,14 +64,57 @@ def _extract_page_aliases(page: PageRecord) -> list[str]:
     return aliases
 
 
+# More would not fit a small model's context: each pair carries two 600-character excerpts
+_PAIRS_PER_CALL = 8
+# A page with many look-alikes is compared with its closest ones only
+_NEIGHBOURS_PER_PAGE = 5
+
+
+def _similar_pairs(vecs: Sequence[Sequence[float]], threshold: float) -> set[tuple[int, int]]:
+    """Index pairs with cosine >= `threshold`, keeping at most the closest few for each page."""
+    pairs: set[tuple[int, int]] = set()
+
+    def _keep(i: int, hits: list[tuple[float, int]]) -> None:
+        for _, j in sorted(hits, key=lambda h: (-h[0], h[1]))[:_NEIGHBOURS_PER_PAGE]:
+            pairs.add((min(i, j), max(i, j)))
+
+    try:
+        import numpy as np
+    except ImportError:
+        for i in range(len(vecs)):
+            sims = [(cosine_similarity(vecs[i], vecs[j]), j) for j in range(len(vecs)) if j != i]
+            _keep(i, [h for h in sims if h[0] >= threshold])
+        return pairs
+    mat = np.asarray(vecs, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    mat = mat / np.where(norms == 0, 1, norms)
+    for start in range(0, len(mat), 512):
+        block = mat[start : start + 512] @ mat.T
+        for row in range(block.shape[0]):
+            i = start + row
+            near = np.flatnonzero(block[row] >= threshold)
+            _keep(i, [(float(block[row, j]), int(j)) for j in near if j != i])
+    return pairs
+
+
 def _adjudicate_pairs_llm(
     pairs: Sequence[tuple[int, int, PageRecord, str, PageRecord, str]],
     llm_extractor: Any,
     budget: LLMBudget | None,
 ) -> dict[tuple[int, int], str]:
-    """
-    Confirms candidate concept pairs with ONE batched LLM call (`same` | `variant` | `different`).
-    """
+    """Confirms candidate pairs in small batches. Pairs without an answer are left out."""
+    out: dict[tuple[int, int], str] = {}
+    for start in range(0, len(pairs), _PAIRS_PER_CALL):
+        out.update(_adjudicate_batch_llm(pairs[start : start + _PAIRS_PER_CALL], llm_extractor, budget))
+    return out
+
+
+def _adjudicate_batch_llm(
+    pairs: Sequence[tuple[int, int, PageRecord, str, PageRecord, str]],
+    llm_extractor: Any,
+    budget: LLMBudget | None,
+) -> dict[tuple[int, int], str]:
+    """One LLM call for one batch of candidate pairs (`same` | `variant` | `different`)."""
     if not pairs or llm_extractor is None or not getattr(llm_extractor, "use_live_llm", False):
         return {}
     gen = getattr(llm_extractor, "generate_text_sync", None)
@@ -241,16 +284,17 @@ def match_concepts(
 
     candidate_pairs: list[tuple[int, int, PageRecord, str, PageRecord, str]] = []
     exact_slug_match: set[tuple[int, int]] = set()
-    for i in range(len(eligible)):
-        pi, _, ti, slugs_i = eligible[i]
-        for j in range(i + 1, len(eligible)):
-            pj, _, tj, slugs_j = eligible[j]
-            is_slug_hit = bool(slugs_i & slugs_j)
-            sim = cosine_similarity(vecs[i], vecs[j])
-            if is_slug_hit or sim >= similarity_threshold:
-                candidate_pairs.append((i, j, pi, ti, pj, tj))
-                if is_slug_hit:
-                    exact_slug_match.add((i, j))
+    by_name: dict[str, list[int]] = {}
+    for i, (_, _, _, slugs) in enumerate(eligible):
+        for slug in slugs:
+            by_name.setdefault(slug, []).append(i)
+    for members in by_name.values():
+        for a, i in enumerate(members):
+            exact_slug_match.update((i, j) for j in members[a + 1 :])
+    for i, j in sorted(exact_slug_match | _similar_pairs(vecs, similarity_threshold)):
+        pi, _, ti, _ = eligible[i]
+        pj, _, tj, _ = eligible[j]
+        candidate_pairs.append((i, j, pi, ti, pj, tj))
 
     llm_pairs_to_check = (
         [

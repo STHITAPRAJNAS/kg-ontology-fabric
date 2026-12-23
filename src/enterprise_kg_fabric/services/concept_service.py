@@ -24,6 +24,7 @@ from ..llm_budget import LLMBudget
 from ..models import OntologyAuditEntry, normalize_domain_path, utc_now_iso
 from ..okf_bundles import _is_acl_visible
 from ..page_assembler import PageRecord, assemble_pages, page_text
+from ..page_kind_resolver import ResolvedKind, resolve_unclear_kinds
 from ..page_scorer import PageKind, PageScore
 from ..promotion_policy import PromotionPolicy
 from ..provenance_verifier import _locate_verbatim_or_ws_normalized
@@ -289,11 +290,15 @@ class ConceptService:
         *,
         prior_page_signatures: Mapping[tuple[str, str], tuple[str, str]] | None = None,
         all_tenant_pages: Mapping[tuple[str, str], PageRecord] | None = None,
+        known_kinds: Mapping[tuple[str, str], ResolvedKind] | None = None,
     ) -> dict[str, Any]:
         """
         Matches selected pages into `ConceptGroup`s, filters via `PromotionPolicy.decide_okf`,
         synthesizes cited `ConceptRecord`s (regenerating ONLY concepts citing a changed/newly-selected
         page or queued ACL split), and saves both concepts and cross-space conflicts.
+
+        Pages the rules could not classify are sorted by the LLM once. `known_kinds` brings back
+        earlier answers, and new ones are returned as `resolved_kinds` for the caller to store.
         """
         # 1. Always apply ACL changes and source deletions FIRST with 0 LLM calls!
         await self.reconcile_concept_sources_and_acls(tenant_id, current_pages=all_tenant_pages)
@@ -310,6 +315,36 @@ class ConceptService:
         )
         existing_by_id: dict[str, ConceptRecord] = {c.concept_id: c for c in existing_list}
 
+        kinds: dict[tuple[str, str], ResolvedKind] = dict(known_kinds or {})
+        score_list = list(scores.values()) if isinstance(scores, Mapping) else list(scores)
+        by_page = {(s.kb_id, s.page_id): s for s in score_list}
+        unclear = [
+            p
+            for p in page_list
+            if (sc := by_page.get((p.kb_id, p.page_id))) is not None
+            and sc.kind == PageKind.OTHER
+            and not sc.duplicate_of
+            and (p.kb_id, p.page_id) not in kinds
+        ]
+        new_kinds = await run_blocking(
+            resolve_unclear_kinds, unclear, texts, self.llm_extractor, budget
+        )
+        kinds.update(new_kinds)
+        newly_eligible = {k for k, r in new_kinds.items() if r.kind != PageKind.OTHER}
+        scores = [
+            sc.model_copy(update={"kind": kinds[(sc.kb_id, sc.page_id)].kind})
+            if sc.kind == PageKind.OTHER and (sc.kb_id, sc.page_id) in kinds
+            else sc
+            for sc in score_list
+        ]
+        # Group under the term the page explains, not under a title like "Notes for newcomers"
+        named_pages = [
+            p.model_copy(update={"title": kinds[(p.kb_id, p.page_id)].term})
+            if (p.kb_id, p.page_id) in kinds and kinds[(p.kb_id, p.page_id)].term
+            else p
+            for p in page_list
+        ]
+
         # Determine which selected pages actually changed version or content_sha256 since the last build
         changed_page_keys: set[tuple[str, str]] | None = None
         queued_for_tenant = set(self.queued_splits.get(tenant_id, set()))
@@ -318,7 +353,7 @@ class ConceptService:
                 queued_for_tenant.add(ex_c.concept_id)
 
         if prior_page_signatures is not None and (existing_list or prior_page_signatures):
-            changed_keys: set[tuple[str, str]] = set()
+            changed_keys: set[tuple[str, str]] = set(newly_eligible)
             for p in page_list:
                 key = (p.kb_id, p.page_id)
                 prev_sig = prior_page_signatures.get(key)
@@ -335,6 +370,7 @@ class ConceptService:
                     "concepts_written": 0,
                     "concepts_skipped_unchanged": len(existing_list),
                     "conflicts_found": 0,
+                    "resolved_kinds": new_kinds,
                 }
             changed_page_keys = changed_keys
 
@@ -343,7 +379,7 @@ class ConceptService:
 
         def _match_and_write() -> tuple[list[ConceptRecord], list[ConceptConflict], int]:
             groups, conflicts = match_concepts(
-                page_list,
+                named_pages,
                 scores,
                 texts,
                 embedding_provider=self.embedding_provider,
@@ -466,6 +502,7 @@ class ConceptService:
             "concepts_written": len(written_concepts),
             "concepts_skipped_unchanged": skipped_cnt,
             "conflicts_found": len(detected_conflicts),
+            "resolved_kinds": new_kinds,
         }
 
     async def list_concepts(

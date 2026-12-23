@@ -35,13 +35,19 @@ _TRAILING_KIND_WORDS_RE = re.compile(
 )
 
 
+_LEADING_KIND_WORDS_RE = re.compile(
+    r"^(?:glossary|definition|metric|kpi|policy|standard|runbook|playbook|guide)\s*[:\u2013\u2014-]\s+",
+    re.IGNORECASE,
+)
+
+
 def slugify_concept_title(title: str) -> str:
     """
     Produces a stable kebab-case concept slug from a page title so `concept_id` stays fixed
     even when body wording or subtitle suffixes change.
     """
     raw = str(title or "").strip()
-    stripped = _TRAILING_KIND_WORDS_RE.sub("", raw).strip()
+    stripped = _LEADING_KIND_WORDS_RE.sub("", _TRAILING_KIND_WORDS_RE.sub("", raw).strip()).strip()
     base = stripped if len(re.sub(r"[^a-zA-Z0-9]+", "", stripped)) >= 3 else raw
     slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
     return slug or "concept"
