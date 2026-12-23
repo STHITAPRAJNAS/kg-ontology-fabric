@@ -3,6 +3,26 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Added: selective OKF pipeline and concept-first retrieval (2026-12-23)
+How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 4. Measured results, including misses: [`docs/scale_results.md`](docs/scale_results.md).
+
+- Pages are assembled from existing chunks, scored without an LLM, and picked within a call budget. The LLM reads only the picked pages. The rest stay in vector search.
+- Picked pages become cited OKF concepts. Definitions that disagree across domains are kept side by side as conflicts. People with the `steward` role for a domain approve its concepts; `admin` alone is not enough.
+- Questions look for a named concept first, check that there is enough evidence, fall back to vector search over the whole corpus, and say so when nothing answers. REST `POST /v1/search/concepts`, MCP `search_concepts` and `get_concept`.
+- Questions that no concept could answer raise the priority of the pages that did, once three different callers have asked.
+
+### Fixed (2026-12-23)
+- **Reversed facts.** qwen3:8b accepted "B depends on A" when the source said "A depends on B". A claim that passes is now asked about again without showing which way round it was. This adds LLM calls, and some correct facts now wait in the held list.
+- **Lost work.** When a call failed or the budget ran out while a concept was written or a fact was checked, the page counted as done until its next edit. The next build now continues it.
+- **Two builds of one tenant at the same time** added every fact again. They now wait for each other. See `KG_FABRIC_BUILD_LOCK_WAIT_SEC`.
+- **Ollama cut long prompts and answers without an error.** The default window is now 8,192 tokens (`KG_FABRIC_OLLAMA_NUM_CTX`), and a cut answer is refused, logged and counted. This uses more GPU memory.
+- **LlamaIndex tables returned no search results** and no error. Failed table searches are now logged and counted.
+- **Restricted callers** could get too few results, because rows they may not see took the places of rows they may see.
+- **Concept lookups named concepts the caller may not see.** The links are now removed.
+- **Deleting a restricted source** could widen who sees a concept built from it.
+
+**Upgrading:** the first build reads the newly picked pages with the LLM. Set a budget first (`KG_FABRIC_LLM_BUDGET_MAX_CALLS`). Run `kg-fabric migrate-db` for the new tables, and `kg-fabric repair-acls` without `--apply` to see which stored permissions are wrong.
+
 ### Added & Refactored — Three Bounded-Context Services, Durable Build Sagas, Hexagonal Warehouse Adapters (`Databricks` Emulator), Bidirectional OKF Bundles & Quote-Verified Extraction (2026-12-22)
 - **Domain-Boundary Service & FastAPI Decomposition + Role-Scoped Microservice Mounts (`services/*`, `service.py`, `api.py`, `api_routes/*`, `cli.py`)**:
   - Split the 4,750-line `EnterpriseKGOntologyService` god object into three independently instantiable bounded-context services communicating via `typing.Protocol` contracts (`services/contracts.py`): `OntologyGovernanceService` (`services/governance_service.py`), `GraphIngestionAndBuildService` (`services/ingestion_build_service.py`), and `GraphQueryAndRetrievalService` (`services/query_service.py`), leaving a ~580-line composition facade in `service.py`.

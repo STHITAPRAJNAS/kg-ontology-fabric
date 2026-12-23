@@ -162,7 +162,44 @@ When a user or agent calls `POST /v1/rag/query` (or MCP `query_hybrid_graph_rag`
 
 ---
 
-## 4. Minimal End-to-End Quickstart (Local Docker + Ollama)
+## 4. From Pages to Concepts: What the LLM Reads, and How Questions Are Answered
+
+A large wiki is mostly notes, news and old plans. Reading every chunk with an LLM is slow, and it fills the graph with noise. So the app chooses first.
+
+### Writing
+
+1. **Assemble.** Chunks are put back into pages from their metadata (page ID, chunk order, title, permissions). LlamaIndex tables work as they are.
+2. **Score, without an LLM.** Each page gets a kind (metric, definition, policy, runbook, system) and a score from its title, labels, structure, links and owner. Near-copies are dropped.
+3. **Pick within a budget.** About 10% of pages, with a minimum per space, a small fixed random sample, pages that people asked about, and the other team's page on a topic already picked. Everything else stays searchable as vectors.
+4. **Read the picked pages.** The LLM sorts pages the rules could not, writes concepts and extracts facts. Each claim needs an exact quote from its source and a second check. A fact that fails goes to the held list, not the graph.
+5. **Compare domains.** Two pages in one domain on one term become one concept. Two domains that define a term differently keep both, and the difference is recorded as a conflict.
+6. **Review.** New concepts are drafts. A person with the `steward` role for that domain approves them. OKF export marks a concept as human-reviewed only if a named person reviewed the current text.
+
+A later build reads only what changed. If a call fails, the budget runs out or the process dies, the next build continues the unfinished pages. A page that fails five times waits for its next edit.
+
+### Permissions
+
+A concept can be seen only by people who can see **all** of its sources. If two pages have no group in common, they are never merged. A page without permission data is not ingested. When a source is deleted or restricted, its text leaves the concept at once, and the concept stays restricted until it is rewritten. `kg-fabric repair-acls` lists stored rows that break this rule; it changes nothing without `--apply`.
+
+### Reading
+
+1. Keep only what the caller may see.
+2. Does the question name a concept? Then use its cited claims. If domains disagree, return every side and say so.
+3. Questions about relationships use the graph, starting from the named concept.
+4. Is there enough evidence? If not, search all chunks, including pages the LLM never read.
+5. If that is not enough either, answer that nothing was found. The question is logged, without the caller's name. When three different callers needed the same page, the next build picks it.
+
+`answerable`, `evidence`, `conflicts` and `fallback_reason` in the response show which of these happened.
+
+### Limits
+
+- The evidence threshold was set on generated questions. Set it again on about 30 real ones (`examples/scale/calibrate_threshold.py`, `policies/retrieval.yaml`).
+- Tables in reference mode have vector search only, no keyword search.
+- The concept step loads all page text of a tenant into memory. See [`scale_results.md`](./scale_results.md) for the largest size tested.
+
+---
+
+## 5. Minimal End-to-End Quickstart (Local Docker + Ollama)
 
 ```bash
 # 1. Start PostgreSQL 16 (pgvector) + Neo4j 5 and pull local Ollama models
@@ -191,7 +228,7 @@ Once running:
 
 ---
 
-## 5. Measured Multi-GB Enterprise Proof (`10.24 GB` / `2.12M` Passages / `251` KBs / `3` Models)
+## 6. Measured Multi-GB Enterprise Proof (`10.24 GB` / `2.12M` Passages / `251` KBs / `3` Models)
 
 To verify how the full system behaves when driven **100% externally through its CLI, REST API, and MCP surfaces** (zero internal Python SDK calls), [`../examples/live_docker_multigb_hotpotqa_federated_benchmark.py`](../examples/live_docker_multigb_hotpotqa_federated_benchmark.py) boots a standalone JWT-authenticated `kg-fabric serve` subprocess under `kg_app_user` (`NOBYPASSRLS`) over:
 - **`2,119,445` real public passages (`10.238 GB` indexed in PostgreSQL 16)** across **`251` KBs** and **`3` incompatible neural embedding models** (`nomic-embed-text` Managed KBs + `all-MiniLM-L6-v2` 384d HNSW Reference KBs + `bge-small-en-v1.5` 384d HNSW Reference KBs), `4` hierarchical OKF domain/subdomain bundles (`T_MGB` + `__shared__`), and a `6`-table SQLite warehouse.
@@ -203,7 +240,7 @@ To verify how the full system behaves when driven **100% externally through its 
 
 ---
 
-## 6. Known Operational Trade-Offs & Practical Limits
+## 7. Known Operational Trade-Offs & Practical Limits
 
 - **Per-Chunk Local 8B Extraction vs. Reference Mode + Topic Clusters**: Local `nomic-embed-text` embeds at `63–80 chunks/s`, zero-copy Reference Mode federates existing `pgvector` tables at `9,018 rows/s` (`92.8%` storage reduction), and `POST /v1/clusters/rebuild` clusters `2.12M` vectors in `476 s` (`4,449 vectors/s`). By contrast, per-chunk triple extraction on a single local `qwen3:8b` GPU runs at `~6.4 s` per dense Wikipedia paragraph (`~0.43` CoNLL04 F1 vs `0.60–0.63` on Claude Haiku). In multi-GB estates, keep million-row archival KBs in Reference Mode with `:ChunkCluster` routing, and run KG extraction selectively on active domain KBs (`kb_ids`, `max_chunks_per_kb`) or higher-throughput vLLM/hosted endpoints.
 - **Warmup, Readiness (`GET /readyz`) & Per-Route Latency Budgets on `20k+`-Cluster Tenants**: Rebuilding `21,201` clusters now primes `_cluster_cache` immediately in memory, and starting pods with `kg-fabric serve --role query --warmup` (`KG_FABRIC_WARMUP_TENANTS=...`) pre-warms neural encoders and Neo4j `:ChunkCluster` centroids before `GET /readyz` returns `HTTP 200` (eliminating the `40.3 s` cold first-query penalty seen on unwarmed pods). Per-route `p50`/`p95` latencies and budget breaches are exported continuously to `/v1/metrics` and Prometheus `/metrics`.

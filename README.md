@@ -102,6 +102,10 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
                                                                         +---------------------------------+
 ```
 
+### What the LLM Reads
+
+Not every chunk. Pages are scored without an LLM, about 10% are picked within a call budget, and only those are turned into cited OKF concepts and graph facts. All other pages stay in vector search, and questions fall back to them. Domains that define a term differently keep both definitions. [How this works](./docs/how_the_app_works.md) (section 4) and [measured results, including misses](./docs/scale_results.md).
+
 ### Bounded-Context Service Roles (`kg-fabric serve --role ...`)
 
 | Service Class | Role Flag | Primary Responsibilities |
@@ -144,6 +148,8 @@ Every storage, model, warehouse, verification, and serialization boundary is def
 | **Live `qwen3:8b` End-to-End Answer Token `F1`** | `33.11%` | **`56.43%`** | **`+23.32 pp`**, `+21W / 5L`, **sign $p = 0.0025$** |
 | **Warm Steady-State MCP Latency (`p50` / `p95`)** | `1,856 ms` / `2,304 ms` | **`1,802 ms` / `2,264 ms`** | Zero net latency penalty (`--warmup` eliminates cold first-query load) |
 
+> **Read this table with care.** The graph covered only the 591 candidate articles for the test questions, while vector search covered all 2.12M passages. That gives the graph a head start, so the gain may not carry over to a corpus where nobody knows the relevant pages in advance.
+
 ### 2. Additional Public & Deterministic Benchmarks
 
 | Benchmark & Dataset | Scope | Measured Result |
@@ -157,7 +163,7 @@ Every storage, model, warehouse, verification, and serialization boundary is def
 
 ### Reproduce Locally (Workstation-Throttled: 2 CPU Threads, Single-Stream GPU, Below-Normal Priority)
 ```bash
-# 1. Offline lint & 67-test adversarial unit suite (no Docker or GPU needed, ~17s)
+# 1. Lint and test suite (no Docker or GPU needed; live PostgreSQL tests are skipped)
 ruff check src tests examples
 pytest tests/ -q
 
@@ -176,6 +182,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 ## Documentation
 
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
+* **[Scale, Failure and Accuracy Results](./docs/scale_results.md)** and **[Comparison With Other Tools](./docs/competitor_results.md)** — Targets, results, misses, and what is not proven yet.
 * **[Data Warehouses (`Databricks`), Bidirectional OKF Bundles & Verified Extraction Guide](./docs/databricks_okf_and_verified_extraction_guide.md)** — `WarehouseCatalogAdapterPort`, local Databricks Unity Catalog benchmark emulation, bidirectional `KBs/Docs/Warehouses <-> OKF` workflows, `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, and universal exports.
 * **[Usage, Readiness (`/readyz`), Per-Route Latency Budgets & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — Role-split EKS deployments (`--role query|ingestion|governance`), `--warmup`, environment variables, Presidio PII, and multi-model federation.
 * **[`10.24 GB` / `2.12M`-Passage Black-Box `HotpotQA` Benchmark Report](./docs/multigb_hotpotqa_benchmark_results.md)** — Full methodology, throughput breakdown, statistical tests, and verbatim root-cause accounting of every answer loss.
