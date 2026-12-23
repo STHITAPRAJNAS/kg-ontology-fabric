@@ -93,6 +93,22 @@ Tier XS (200 pages, seed 23) with qwen3:8b on an RTX 3080, graph in memory. 131 
 
 The counts are small. They show that the parts work with a real model, not how accurate it is.
 
+## From a source to an answer, with real parts
+
+A simulated Confluence site with four pages, and real PostgreSQL, Neo4j and qwen3:8b. The build ran in a separate worker process. `examples/live_source_to_context.py`, 2026-12-23.
+
+| Check | Result |
+|---|---|
+| Questions whose answer was in the context | 4 of 4 |
+| Said "not enough here" when that was right | 2 of 2 |
+| A restricted page, and the concept made from it, stay hidden from others | Pass |
+| After an edit: the new value is served and the old one is gone | Pass |
+| After a page was locked or removed: it is gone for those who may not see it | Pass |
+
+Six questions on four made-up pages show that the parts fit together, not how good the answers are.
+
+The first run failed and found a serious defect: no document loaded through this service could become a concept. The second run passed. It also showed that `get_context` asked a model to plan counting questions, which it no longer does.
+
 ## Answer quality (generated questions)
 
 The questions were made from the planted facts, and qwen3:8b wrote and marked the answers. Commit `77cde5d`.
