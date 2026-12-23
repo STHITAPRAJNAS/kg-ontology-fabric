@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
 from typing import Any
 
+from . import concept_flow
 from .adapters.graph_stores import PropertyGraphStorePort
 from .adapters.pgvector_store import PgVectorStorePort
 from .adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
+from .concept_models import ConceptRecord
+from .concept_retrieval import concept_surface_variants, normalize_concept_surface
 from .graph_analytics import GraphAnalyticsEngine, _is_acl_allowed
 from .models import (
     EnterpriseCompiledTBox,
+    EvidenceCitation,
+    EvidenceItem,
     GraphRAGQueryRequest,
     GraphRAGQueryResponse,
     KGEntityNode,
@@ -273,6 +279,103 @@ class EnterpriseHybridGraphRAGEngine:
         tbox: EnterpriseCompiledTBox,
         allow_llm_calls: bool = True,
     ) -> GraphRAGQueryResponse:
+        """Concepts first, then the normal routes, then an honest "not enough evidence"."""
+        t0 = time.perf_counter()
+        if not request.use_concepts:
+            return await self._query_routes(request, tbox, allow_llm_calls)
+        found = await concept_flow.find_concepts(
+            request, vector_store=self.vector_store, embedding_provider=self.embedding_provider
+        )
+        if not found.tenant_has_concepts:
+            return await self._query_routes(request, tbox, allow_llm_calls)
+
+        route_exp = (
+            AdaptiveQueryRouter.explain_concept_route(request.query, [c.title for c in found.named])
+            if request.as_of_iso is None
+            else None
+        )
+        if route_exp is not None:
+            evidence = concept_flow.concept_evidence(found.named)
+            if evidence:
+                resp = GraphRAGQueryResponse(
+                    query=request.query,
+                    tenant_id=request.tenant_id,
+                    tbox_version=tbox.version,
+                    route_taken=route_exp.selected_route,
+                    route_explanation=route_exp,
+                    synthesized_answer=concept_flow.render_concept_answer(
+                        request.query, found, evidence
+                    ),
+                    generated_opencypher_query="-- Answered from OKF concepts",
+                    provenance_kbs_contributing=sorted(
+                        {c.kb_id for it in evidence for c in it.citations if c.kb_id}
+                    ),
+                    evidence=evidence,
+                    concepts=found.cards,
+                    conflicts=found.conflicts,
+                )
+                return await self._finish(request, resp, allow_llm_calls, t0)
+
+        resp = await self._query_routes(
+            request.model_copy(update={"synthesize_with_llm": False}),
+            tbox,
+            allow_llm_calls,
+            concept_seeds=found.named,
+        )
+        seeds = concept_flow.named_seed_surfaces(
+            request.query, resp.seed_entities_matched, found.named
+        )
+        facts = concept_flow.graph_evidence(resp.graph_facts, seeds)
+        chunks = concept_flow.chunk_evidence(request.query, resp.chunk_contexts, self.reranker)
+        themes = [
+            EvidenceItem(
+                kind="community",
+                text=str(c.get("summary") or c.get("title") or ""),
+                citations=[EvidenceCitation(kb_id=str(k)) for k in c.get("contributing_kb_ids", [])],
+            )
+            for c in resp.community_summaries_used
+        ]
+        concepts = concept_flow.concept_evidence(found.named)
+        resp.evidence = [*concepts, *facts, *themes, *chunks]
+        resp.concepts = found.cards
+        resp.conflicts = found.conflicts
+        resp.answerable = bool(facts or themes or chunks or resp.opencypher_results and seeds)
+        if not resp.answerable:
+            resp.synthesized_answer = ""
+            resp.evidence = []
+            resp.fallback_reason = concept_flow.INSUFFICIENT_EVIDENCE
+        elif not found.named and not facts and not themes:
+            resp.fallback_reason = concept_flow.NO_CONCEPT
+        return await self._finish(request, resp, allow_llm_calls, t0)
+
+    async def _finish(
+        self,
+        request: GraphRAGQueryRequest,
+        resp: GraphRAGQueryResponse,
+        allow_llm_calls: bool,
+        t0: float,
+    ) -> GraphRAGQueryResponse:
+        """Optional LLM answer. Sentences without a valid citation are removed."""
+        if request.synthesize_with_llm and allow_llm_calls and resp.answerable and resp.evidence:
+            gen = getattr(self.llm_extractor, "generate_text_async", None)
+            if callable(gen) and getattr(self.llm_extractor, "use_live_llm", False):
+                raw = await gen(
+                    concept_flow.evidence_prompt(request.query, resp.evidence, resp.conflicts),
+                    "You answer only from numbered evidence and cite it.",
+                )
+                cited = concept_flow.keep_cited_sentences(str(raw or ""), len(resp.evidence))
+                if cited:
+                    resp.synthesized_answer = cited
+        resp.retrieval_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return resp
+
+    async def _query_routes(
+        self,
+        request: GraphRAGQueryRequest,
+        tbox: EnterpriseCompiledTBox,
+        allow_llm_calls: bool = True,
+        concept_seeds: Sequence[ConceptRecord] = (),
+    ) -> GraphRAGQueryResponse:
         t0 = time.perf_counter()
         if request.use_adaptive_routing:
             route_exp = AdaptiveQueryRouter.explain_route(
@@ -462,6 +565,22 @@ class EnterpriseHybridGraphRAGEngine:
                         expanded_names.append(tail)
             if any(n.lower() in q_lower or n.lower() in q_tokens for n in expanded_names if len(n) >= 3):
                 if ent.entity_id not in seed_entity_ids:
+                    seed_entity_ids.append(ent.entity_id)
+                    seed_entities.append(ent)
+
+        # A concept and its graph entity may be written differently ("Settlement Engine", "settlement-engine")
+        for concept in concept_seeds:
+            surfaces = concept_surface_variants(concept)
+            for ent in await self.graph_store.search_entities_indexed(
+                tenant_id=request.tenant_id,
+                query=concept.title,
+                limit=5,
+                include_quarantined=request.include_quarantined_overflow,
+                caller_acl_groups=request.caller_acl_groups,
+                **search_kw,
+            ):
+                names = {normalize_concept_surface(n) for n in (ent.canonical_name, *ent.aliases)}
+                if names & surfaces and ent.entity_id not in seed_entity_ids:
                     seed_entity_ids.append(ent.entity_id)
                     seed_entities.append(ent)
 

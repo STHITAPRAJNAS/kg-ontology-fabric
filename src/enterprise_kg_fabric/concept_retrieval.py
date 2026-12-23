@@ -10,11 +10,9 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel
-
 from .adapters.pgvector_store import PgVectorStorePort
 from .concept_models import ConceptConflict, ConceptRecord, slugify_concept_title
-from .page_scorer import PageKind
+from .models import ConceptCard
 from .vector_clustering import (
     EmbeddingProvider,
     SemanticFeatureHashEmbeddingProvider,
@@ -82,19 +80,6 @@ _TRUST_RANK: dict[TrustTier, int] = {
     "machine-confirmed": 1,
     "unverified": 0,
 }
-
-
-class ConceptCard(BaseModel):
-    concept_id: str
-    title: str
-    description: str
-    kind: PageKind
-    domain_path: str
-    trust: TrustTier
-    status: str
-    stale: bool
-    has_visible_conflict: bool
-    score: float
 
 
 def parse_okf_timestamp(value: Any) -> datetime | None:
@@ -273,6 +258,35 @@ def resolve_visible_conflicts_for_caller(
     return visible_confs, conflicted_cids
 
 
+async def visible_conflicts_for(
+    tenant_id: str,
+    concept_ids: Sequence[str],
+    *,
+    caller_acl_groups: Sequence[str] | None,
+    statuses: Sequence[str],
+    vector_store: PgVectorStorePort,
+    include_shared: bool = True,
+) -> tuple[list[ConceptConflict], list[ConceptRecord]]:
+    """
+    Open conflicts that touch `concept_ids` and whose every side the caller can see, together with
+    the concepts involved. Reads only those concepts, not the whole tenant.
+    """
+    if not concept_ids:
+        return [], []
+    conflicts = await vector_store.list_concept_conflicts(
+        tenant_id, status="open", concept_ids=list(concept_ids), include_shared=include_shared
+    )
+    visible: dict[str, ConceptRecord] = {}
+    for cid in sorted({cid for conf in conflicts for cid in conf.concept_ids}):
+        rec = await vector_store.get_concept(
+            tenant_id, cid, caller_acl_groups=caller_acl_groups, include_shared=include_shared
+        )
+        if rec is not None and rec.status in statuses:
+            visible[cid] = rec
+    shown, involved = resolve_visible_conflicts_for_caller(conflicts, set(visible))
+    return shown, [visible[cid] for cid in sorted(involved)]
+
+
 async def search_concepts(
     tenant_id: str,
     query: str,
@@ -320,22 +334,16 @@ async def search_concepts(
     if not scored_rows:
         return []
 
-    # Determine caller's full ACL-visible concept set (independent of `domain_filter`) so
-    # `has_visible_conflict` reflects true cross-domain visibility without leaking restricted concepts.
-    all_acl_visible = await vector_store.list_concepts(
+    # `has_visible_conflict` must reflect every domain, but only sides the caller can see
+    visible_confs, _ = await visible_conflicts_for(
         tenant_id,
+        [item["concept"].concept_id for item in scored_rows],
         caller_acl_groups=caller_acl_groups,
-        domain_filter=None,
         statuses=statuses,
         include_shared=include_shared,
+        vector_store=vector_store,
     )
-    acl_visible_cids = {c.concept_id for c in all_acl_visible}
-    open_conflicts = await vector_store.list_concept_conflicts(
-        tenant_id, status="open", include_shared=include_shared
-    )
-    _, visible_conflicted_cids = resolve_visible_conflicts_for_caller(
-        open_conflicts, acl_visible_cids
-    )
+    visible_conflicted_cids = {cid for conf in visible_confs for cid in conf.concept_ids}
 
     norm_q, core_q = extract_query_concept_target(clean_q)
     q_tokens = query_content_tokens(clean_q)
@@ -453,7 +461,7 @@ async def search_concepts(
                 concept_id=rec.concept_id,
                 title=rec.title,
                 description=rec.description,
-                kind=rec.kind,
+                kind=rec.kind.value,
                 domain_path=rec.domain_path,
                 trust=e["trust"],
                 status=rec.status,

@@ -1,0 +1,9 @@
+# Evidence thresholds for the concept-first query flow.
+# A question is answerable from raw text only when its best chunk scores at least this much.
+# Scores are per reranker engine and are not comparable with each other.
+# Override the file with KG_FABRIC_RETRIEVAL_POLICY=/path/to/file.yaml
+evidence_thresholds:
+  # Share of the question's content words found in the chunk (0 to 1)
+  mmr_coverage_reranker: 0.6
+  # Sigmoid of the cross-encoder score (0 to 1)
+  cross_encoder: 0.5

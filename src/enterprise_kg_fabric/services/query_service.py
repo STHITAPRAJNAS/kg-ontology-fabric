@@ -83,6 +83,7 @@ logger = logging.getLogger(__name__)
 # First-class per-route p95 latency budgets (ms). Override via `KG_FABRIC_ROUTE_BUDGETS_JSON`.
 DEFAULT_ROUTE_LATENCY_BUDGETS_MS: dict[str, float] = {
     "FACTUAL_VECTOR": 1800.0,
+    "CONCEPT_LOOKUP": 1200.0,
     "LOCAL_MULTIHOP_PPR": 2500.0,
     "STRUCTURED_AGGREGATION": 2000.0,
     "GLOBAL_SENSEMAKING": 2000.0,

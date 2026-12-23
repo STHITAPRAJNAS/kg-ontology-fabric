@@ -8,8 +8,26 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .models import SourceLocator, compute_sha256, normalize_domain_path, utc_now_iso
+from .models import (
+    ConceptConflict,
+    SourceLocator,
+    compute_sha256,
+    normalize_domain_path,
+    utc_now_iso,
+)
 from .page_scorer import PageKind
+
+__all__ = [
+    "ConceptClaim",
+    "ConceptConflict",
+    "ConceptGroup",
+    "ConceptRecord",
+    "ConceptSection",
+    "ConceptSource",
+    "VerificationEvent",
+    "build_concept_id",
+    "slugify_concept_title",
+]
 
 _TRAILING_KIND_WORDS_RE = re.compile(
     r"[\s\-_:]+(?:definition|metric|kpi|policy|standard|runbook|playbook|guide|overview|spec|specification)$",
@@ -115,18 +133,6 @@ class ConceptRecord(BaseModel):
             claim_texts = [" ".join(c.text.lower().split()) for c in sec.claims]
             norm_parts.extend(claim_texts if sec.ordered else sorted(claim_texts))
         return compute_sha256("\n".join(norm_parts))
-
-
-class ConceptConflict(BaseModel):
-    conflict_id: str
-    tenant_id: str = "enterprise_default"
-    concept_ids: list[str]
-    summary: str
-    quotes: dict[str, str] = Field(default_factory=dict)
-    status: Literal["open", "resolved", "accepted"] = "open"
-    agreed_domains: list[str] = Field(default_factory=list)
-    resolution_notes: list[dict[str, str]] = Field(default_factory=list)
-    updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class ConceptGroup(BaseModel):

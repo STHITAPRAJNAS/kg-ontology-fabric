@@ -13,6 +13,7 @@ from .models import (
 
 _ROUTE_COST_TIERS: dict[QueryRouteDecision, str] = {
     QueryRouteDecision.FACTUAL_VECTOR: "low",
+    QueryRouteDecision.CONCEPT_LOOKUP: "low",
     QueryRouteDecision.LOCAL_MULTIHOP_PPR: "medium",
     QueryRouteDecision.STRUCTURED_AGGREGATION: "medium",
     QueryRouteDecision.GLOBAL_SENSEMAKING: "high",
@@ -139,6 +140,55 @@ class AdaptiveQueryRouter:
         r"\b(explain\s+why|why\s+did|narrative|essay|philosophy)\b",
         re.I,
     )
+
+    # Only used when the question names a concept the caller can see
+    _CONCEPT_INTENT_PATTERNS = re.compile(
+        r"\b(what\s+(?:is|are|was|were)|what\s+does\b.*\bmean|define[sd]?|definition|meaning|"
+        r"how\s+(?:is|are|do|does|to|should|can)|explain|describe|calculat\w+|measured|"
+        r"polic(?:y|ies)|rules?|allowed|permitted|required|must|steps?|procedure|runbook|playbook)\b",
+        re.I,
+    )
+    _RELATIONSHIP_PATTERNS = re.compile(
+        r"\b(depends?|depending|dependenc(?:y|ies)|connect(?:s|ed)?|upstream|downstream|lineage|"
+        r"impact(?:s|ed)?|affect(?:s|ed)?|blast\s+radius|path\s+between|linked|relationship|"
+        r"derived?\s+from|feeds?|sits\s+behind|governed\s+by|protected\s+by|mitigated|"
+        r"owns|owned\s+by|who\s+(?:owns|maintains|runs)|which\s+(?:service|system|team|database)s?)\b",
+        re.I,
+    )
+
+    @classmethod
+    def explain_concept_route(
+        cls, query: str, named_concepts: Sequence[str]
+    ) -> QueryRouteExplanation | None:
+        """
+        `CONCEPT_LOOKUP` for a definition, policy or how-to question about a named concept.
+        Returns `None` for every other question, which then keeps its normal route.
+        """
+        if not named_concepts:
+            return None
+        intent = [m.group(0).strip().lower() for m in cls._CONCEPT_INTENT_PATTERNS.finditer(query)]
+        bare_name = len(re.findall(r"\w+", query)) <= max(len(n.split()) for n in named_concepts) + 1
+        if not intent and not bare_name:
+            return None
+        if (
+            cls._RELATIONSHIP_PATTERNS.search(query)
+            or cls._AGG_STRONG_PATTERNS.search(query)
+            or cls._GLOBAL_STRONG_PATTERNS.search(query)
+        ):
+            return None
+        signals = [f"concept_named:{n}" for n in named_concepts[:2]]
+        signals += [f"concept_intent:{h}" for h in intent[:2]] or ["concept_intent:bare_name"]
+        route = QueryRouteDecision.CONCEPT_LOOKUP
+        return QueryRouteExplanation(
+            selected_route=route,
+            candidate_route=route,
+            confidence=0.95,
+            reason=f"The question asks about a known concept [{', '.join(signals)}].",
+            matched_signals=signals,
+            route_scores={route.value: 1.0},
+            fallback_applied=False,
+            cost_tier=_ROUTE_COST_TIERS[route],
+        )
 
     @classmethod
     def explain_route(

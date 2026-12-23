@@ -754,6 +754,7 @@ class QueryRouteDecision(str, Enum):
     STRUCTURED_AGGREGATION = "STRUCTURED_AGGREGATION"
     GLOBAL_SENSEMAKING = "GLOBAL_SENSEMAKING"
     HYBRID_DRIFT = "HYBRID_DRIFT"
+    CONCEPT_LOOKUP = "CONCEPT_LOOKUP"
 
 
 class GraphRAGQueryRequest(BaseModel):
@@ -782,6 +783,13 @@ class GraphRAGQueryRequest(BaseModel):
     synthesize_with_llm: bool = Field(
         default=False,
         description="Optional grounded LLM answer synthesis with citations (default False for agent callers).",
+    )
+    use_concepts: bool = Field(
+        default=True,
+        description=(
+            "Look up reviewed concepts before any other route, and refuse to answer without enough "
+            "evidence. Has no effect while the tenant has no concepts the caller can see."
+        ),
     )
 
 
@@ -829,6 +837,55 @@ class QueryRouteExplanation(BaseModel):
     cost_tier: str = "medium"
 
 
+class EvidenceCitation(BaseModel):
+    kb_id: str = ""
+    page_id: str = ""
+    chunk_id: str = ""
+    title: str = ""
+    url: str = ""
+    quote: str = ""
+
+
+class EvidenceItem(BaseModel):
+    """One citable piece of evidence, with its trust labels."""
+
+    kind: Literal["concept", "graph_fact", "chunk", "community"]
+    text: str
+    citations: list[EvidenceCitation] = Field(default_factory=list)
+    trust: str = "unverified"
+    status: str = ""
+    stale: bool = False
+    domain_path: str = ""
+    concept_id: str = ""
+
+
+class ConceptConflict(BaseModel):
+    conflict_id: str
+    tenant_id: str = "enterprise_default"
+    concept_ids: list[str]
+    summary: str
+    quotes: dict[str, str] = Field(default_factory=dict)
+    status: Literal["open", "resolved", "accepted"] = "open"
+    agreed_domains: list[str] = Field(default_factory=list)
+    resolution_notes: list[dict[str, str]] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ConceptCard(BaseModel):
+    """Short, permission-filtered view of a concept for search results."""
+
+    concept_id: str
+    title: str
+    description: str
+    kind: str
+    domain_path: str
+    trust: Literal["human-reviewed", "machine-confirmed", "unverified"]
+    status: str
+    stale: bool
+    has_visible_conflict: bool
+    score: float
+
+
 class GraphRAGQueryResponse(BaseModel):
     query: str
     tenant_id: str
@@ -845,6 +902,17 @@ class GraphRAGQueryResponse(BaseModel):
     community_summaries_used: list[dict[str, Any]] = Field(default_factory=list)
     provenance_kbs_contributing: list[str] = Field(default_factory=list)
     retrieval_latency_ms: float = 0.0
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    concepts: list[ConceptCard] = Field(default_factory=list)
+    conflicts: list[ConceptConflict] = Field(default_factory=list)
+    answerable: bool = True
+    fallback_reason: str = Field(
+        default="",
+        description=(
+            "Empty when a concept or a fact about a named entity answered the question, "
+            "'no_concept' when only raw text did, 'insufficient_evidence' when nothing did."
+        ),
+    )
 
 
 class ChunkSearchRequest(BaseModel):

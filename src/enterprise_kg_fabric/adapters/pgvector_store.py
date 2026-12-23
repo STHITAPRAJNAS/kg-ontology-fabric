@@ -497,6 +497,9 @@ CREATE TABLE IF NOT EXISTS kg_concept_conflicts (
     PRIMARY KEY (tenant_id, conflict_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_kg_concept_conflicts_members
+    ON kg_concept_conflicts USING gin (concept_ids);
+
 CREATE INDEX IF NOT EXISTS idx_kg_concept_conflicts_status
     ON kg_concept_conflicts (tenant_id, status);
 
@@ -1037,6 +1040,12 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def has_concepts(
+        self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None
+    ) -> bool:
+        """True when the caller can see at least one concept that is not deprecated."""
+        return False
+
     async def search_concept_records(
         self,
         tenant_id: str,
@@ -1068,6 +1077,7 @@ class PgVectorStorePort(ABC):
         *,
         status: str | None = None,
         concept_id: str | None = None,
+        concept_ids: Sequence[str] | None = None,
         include_shared: bool = True,
     ) -> list[Any]:
         return []
@@ -1357,6 +1367,15 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         out.sort(key=lambda c: (c.domain_path, c.concept_id))
         return out
 
+    async def has_concepts(
+        self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None
+    ) -> bool:
+        return bool(
+            await self.list_concepts(
+                tenant_id, caller_acl_groups=caller_acl_groups, statuses=["stable", "draft"]
+            )
+        )
+
     async def search_concept_records(
         self,
         tenant_id: str,
@@ -1444,6 +1463,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         *,
         status: str | None = None,
         concept_id: str | None = None,
+        concept_ids: Sequence[str] | None = None,
         include_shared: bool = True,
     ) -> list[Any]:
         allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
@@ -1455,6 +1475,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             if st_norm is not None and conf.status.lower() != st_norm:
                 continue
             if concept_id is not None and concept_id not in conf.concept_ids:
+                continue
+            if concept_ids is not None and not set(concept_ids) & set(conf.concept_ids):
                 continue
             out.append(conf.model_copy(deep=True))
         out.sort(key=lambda x: x.conflict_id)
@@ -4606,6 +4628,30 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             out.append(rec)
         return out
 
+    async def has_concepts(
+        self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None
+    ) -> bool:
+        acl_list = (
+            [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        )
+        async with self._scoped_conn(tenant_id) as conn:
+            return bool(
+                await conn.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM kg_concepts
+                        WHERE tenant_id = ANY($1::text[])
+                          AND status <> 'deprecated'
+                          AND NOT (acl_groups ? '__acl_conflict_hidden__')
+                          AND ($2::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $2::text[])
+                    )
+                    """,
+                    [tenant_id, SHARED_TENANT_ID],
+                    acl_list,
+                )
+            )
+
     async def search_concept_records(
         self,
         tenant_id: str,
@@ -4763,6 +4809,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         *,
         status: str | None = None,
         concept_id: str | None = None,
+        concept_ids: Sequence[str] | None = None,
         include_shared: bool = True,
     ) -> list[Any]:
         from ..concept_models import ConceptConflict
@@ -4777,11 +4824,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 WHERE tenant_id = ANY($1::text[])
                   AND ($2::text IS NULL OR status = $2)
                   AND ($3::text IS NULL OR concept_ids ? $3)
+                  AND ($4::text[] IS NULL OR concept_ids ?| $4::text[])
                 ORDER BY conflict_id
                 """,
                 tenants,
                 st_norm,
                 concept_id,
+                list(concept_ids) if concept_ids is not None else None,
             )
         return [
             ConceptConflict.model_validate(self._parse_json_safe(r["conflict_json"])) for r in rows

@@ -487,13 +487,51 @@ class ConceptService:
         elif not include_drafts:
             statuses = ["stable"]
         dom_filter = [normalize_domain_path(domain_prefix)] if domain_prefix else None
-        return await self.vector_store.list_concepts(
+        return await self._without_hidden_references(
             safe_tenant,
-            caller_acl_groups=safe_acls,
-            domain_filter=dom_filter,
-            statuses=statuses,
-            include_shared=include_shared,
+            await self.vector_store.list_concepts(
+                safe_tenant,
+                caller_acl_groups=safe_acls,
+                domain_filter=dom_filter,
+                statuses=statuses,
+                include_shared=include_shared,
+            ),
+            safe_acls,
         )
+
+    async def _without_hidden_references(
+        self, tenant_id: str, concepts: Sequence[ConceptRecord], acls: list[str] | None
+    ) -> list[ConceptRecord]:
+        """Removes links to concepts and conflicts the caller may not know about."""
+        if acls is None:
+            return list(concepts)
+        refs = {
+            ref
+            for c in concepts
+            for ref in (*c.variant_concept_ids, *([c.superseded_by] if c.superseded_by else []))
+        }
+        shown_conflicts: set[str] = set()
+        if any(c.conflict_ids for c in concepts):
+            confs = await self.vector_store.list_concept_conflicts(
+                tenant_id, concept_ids=[c.concept_id for c in concepts]
+            )
+            refs |= {cid for conf in confs for cid in conf.concept_ids}
+        visible = {c.concept_id for c in concepts}
+        for ref in sorted(refs - visible):
+            if await self.vector_store.get_concept(tenant_id, ref, caller_acl_groups=acls):
+                visible.add(ref)
+        if any(c.conflict_ids for c in concepts):
+            shown_conflicts = {conf.conflict_id for conf in confs if set(conf.concept_ids) <= visible}
+        return [
+            c.model_copy(
+                update={
+                    "variant_concept_ids": [v for v in c.variant_concept_ids if v in visible],
+                    "superseded_by": c.superseded_by if c.superseded_by in visible else None,
+                    "conflict_ids": [i for i in c.conflict_ids if i in shown_conflicts],
+                }
+            )
+            for c in concepts
+        ]
 
     async def get_concept(
         self,
@@ -507,12 +545,15 @@ class ConceptService:
             tenant_id, caller_acl_groups, required_role="reader"
         )
         clean_id = concept_id.strip().lstrip("/")
-        return await self.vector_store.get_concept(
+        rec = await self.vector_store.get_concept(
             safe_tenant,
             clean_id,
             caller_acl_groups=safe_acls,
             include_shared=include_shared,
         )
+        if rec is None:
+            return None
+        return (await self._without_hidden_references(safe_tenant, [rec], safe_acls))[0]
 
     async def search_concepts(
         self,
