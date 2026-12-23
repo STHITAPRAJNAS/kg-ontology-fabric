@@ -114,7 +114,7 @@ class _FacadeIngestionBridge:
 
     async def hydrate_from_registered_legacy_kbs(
         self, tenant_id: str = "enterprise_default", kb_ids: list[str] | None = None
-    ) -> int:
+    ) -> Any:
         return await self._facade.hydrate_from_registered_legacy_kbs(
             tenant_id=tenant_id, kb_ids=kb_ids
         )
@@ -561,9 +561,16 @@ class EnterpriseKGOntologyService:
 
     async def hydrate_from_registered_legacy_kbs(
         self, tenant_id: str = "enterprise_default", kb_ids: list[str] | None = None
-    ) -> int:
+    ) -> Any:
         return await self.ingestion.hydrate_from_registered_legacy_kbs(
             tenant_id=tenant_id, kb_ids=kb_ids
+        )
+
+    async def repair_legacy_acls(
+        self, tenant_id: str, kb_id: str | None = None, apply: bool = False
+    ) -> dict[str, Any]:
+        return await self.ingestion.repair_legacy_acls(
+            tenant_id=tenant_id, kb_id=kb_id, apply=apply
         )
 
     async def ingest_raw_documents(

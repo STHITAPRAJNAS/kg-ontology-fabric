@@ -8,6 +8,7 @@ from ..auth import AuthEnforcer, get_current_principal
 from ..models import (
     DLQFailedChunkRecord,
     EnterpriseCompiledTBox,
+    HydrationReport,
     KGGraphBuildReport,
     OntologyCompatibilityReport,
     OntologyInductionReport,
@@ -104,7 +105,7 @@ class IngestionAndBuildContract(Protocol):
         self,
         tenant_id: str = "enterprise_default",
         kb_ids: list[str] | None = None,
-    ) -> int: ...
+    ) -> HydrationReport: ...
 
     async def ingest_raw_documents(
         self,

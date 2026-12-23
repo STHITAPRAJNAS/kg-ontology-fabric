@@ -78,10 +78,16 @@ def register_ingestion_and_build_routes(
         p = unwrap_principal(principal)
         enforcer.require_role(p, "writer")
         tenant = enforcer.enforce_tenant(p, req.tenant_id)
-        synced = await svc.hydrate_from_registered_legacy_kbs(
+        rep = await svc.hydrate_from_registered_legacy_kbs(
             tenant_id=tenant, kb_ids=req.kb_ids
         )
-        return {"tenant_id": tenant, "chunks_synced": synced}
+        hydrated_cnt = int(rep.hydrated) if hasattr(rep, "hydrated") else int(rep)
+        return {
+            "tenant_id": tenant,
+            "chunks_synced": hydrated_cnt,
+            "failed_kbs": dict(getattr(rep, "failed_kbs", {}) or {}),
+            "skipped_missing_acl": dict(getattr(rep, "skipped_missing_acl", {}) or {}),
+        }
 
     @app.post("/v1/kbs/{kb_id}/hydrate")
     async def hydrate_kb(

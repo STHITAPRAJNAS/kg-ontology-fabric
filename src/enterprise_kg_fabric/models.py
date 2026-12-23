@@ -155,12 +155,22 @@ class VectorKBRegistration(BaseModel):
     embedding_dim: int = Field(default=768, ge=16, le=4096)
     embedding_model_id: str = Field(default="text-embedding-004")
     column_mapping: VectorKBColumnMapping = Field(default_factory=VectorKBColumnMapping)
+    default_acl_groups: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional fallback ACL groups applied ONLY when a source row in an existing pgvector KB "
+            "omits `metadata.acl_groups`. When None (default), rows without `acl_groups` are refused."
+        ),
+    )
     owner_team: str = Field(default="platform-engineering")
     security_classification: str = Field(default="INTERNAL")
     registered_at: str = Field(default_factory=utc_now_iso)
 
     def model_post_init(self, __context: Any) -> None:
         self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
+        if self.default_acl_groups is not None:
+            cleaned = sorted({str(g).strip().lower() for g in self.default_acl_groups if str(g).strip()})
+            self.default_acl_groups = cleaned or None
         if self.shared_across_tenants:
             self.tenant_id = SHARED_TENANT_ID
         elif self.tenant_id == SHARED_TENANT_ID:
@@ -528,6 +538,15 @@ class OntologyInductionReport(BaseModel):
     merged_synonym_mappings: dict[str, list[str]] = Field(default_factory=dict)
 
 
+class HydrationReport(BaseModel):
+    hydrated: int = 0
+    failed_kbs: dict[str, str] = Field(default_factory=dict)
+    skipped_missing_acl: dict[str, int] = Field(default_factory=dict)
+
+    def __int__(self) -> int:
+        return int(self.hydrated)
+
+
 class KGGraphBuildReport(BaseModel):
     tenant_id: str
     tbox_version: str
@@ -549,6 +568,8 @@ class KGGraphBuildReport(BaseModel):
     verifier_mode: str = "exact"
     verified_facts_accepted: int = 0
     held_facts_quarantined: int = 0
+    hydration_failures: dict[str, str] = Field(default_factory=dict)
+    skipped_missing_acl: dict[str, int] = Field(default_factory=dict)
 
 
 class GraphBuildSagaStage(str, Enum):

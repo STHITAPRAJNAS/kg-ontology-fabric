@@ -49,6 +49,7 @@ from ..models import (
     GraphBuildSagaStage,
     HeldFactRecord,
     HeldFactStatus,
+    HydrationReport,
     KBSourceType,
     KBWatermarkState,
     KGGraphBuildReport,
@@ -588,15 +589,21 @@ class GraphIngestionAndBuildService:
         self,
         tenant_id: str = "enterprise_default",
         kb_ids: list[str] | None = None,
-    ) -> int:
-        if not isinstance(self.vector_store, PostgresPgVectorStoreAdapter):
-            return 0
-        if not self.vector_store.allowed_legacy_tables:
-            return 0
+    ) -> HydrationReport:
+        is_pg = isinstance(self.vector_store, PostgresPgVectorStoreAdapter)
+        has_inmem_legacy = bool(getattr(self.vector_store, "_legacy_source_tables", None))
+        if not is_pg and not has_inmem_legacy:
+            return HydrationReport()
+        if is_pg and not self.vector_store.allowed_legacy_tables:
+            return HydrationReport()
         registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
         target_ids = set(kb_ids) if kb_ids else None
         hydrated_total = 0
-        reference_mode = getattr(self.vector_store, "existing_kb_storage", "copy") == "reference"
+        failed_kbs: dict[str, str] = {}
+        skipped_missing_acl: dict[str, int] = {}
+        reference_mode = (
+            is_pg and getattr(self.vector_store, "existing_kb_storage", "copy") == "reference"
+        )
         for kb in registered_kbs:
             if kb.source_type != KBSourceType.EXISTING_PGVECTOR_KB:
                 continue
@@ -619,8 +626,15 @@ class GraphIngestionAndBuildService:
                     compute_canonical=not reference_mode,
                     include_native_embedding=not reference_mode,
                 )
-            except (PermissionError, Exception):
+            except (PermissionError, Exception) as exc:
+                failed_kbs[kb.kb_id] = f"{type(exc).__name__}: {exc}"
+                logger.warning("Failed syncing legacy KB '%s': %s", kb.kb_id, exc)
                 continue
+            skipped_cnt = int(
+                getattr(self.vector_store, "last_skipped_missing_acl", {}).get(kb.kb_id, 0)
+            )
+            if skipped_cnt > 0:
+                skipped_missing_acl[kb.kb_id] = skipped_cnt
             changed = (await self.retract_rows_deleted_at_source(tenant_id, kb))["retracted"]
             if not legacy_chunks:
                 if changed and self._clusters is not None:
@@ -639,7 +653,7 @@ class GraphIngestionAndBuildService:
                     chk.metadata = {
                         **chk.metadata,
                         "storage": "reference",
-                        "acl_groups": chk.metadata.get("acl_groups", list(chk.acl_groups)),
+                        "acl_groups": list(chk.acl_groups),
                     }
                 if delta_legacy:
                     hydrated_total += await self.vector_store.upsert_kb_chunks(
@@ -647,7 +661,8 @@ class GraphIngestionAndBuildService:
                     )
             elif delta_legacy:
                 hydrated_total += await self.hydrate_existing_kb_chunks(kb.kb_id, delta_legacy)
-            if kb.column_mapping.updated_at_column:
+            # Never advance the sync cursor past a KB's refused rows silently
+            if kb.column_mapping.updated_at_column and skipped_cnt == 0:
                 max_ts = max(
                     (c.updated_at for c in legacy_chunks if c.updated_at),
                     default=None,
@@ -656,7 +671,103 @@ class GraphIngestionAndBuildService:
                     await self.vector_store.set_legacy_sync_cursor(kb.kb_id, max_ts)
             if (changed or delta_legacy) and self._clusters is not None:
                 await self._clusters.update_clusters_if_built(tenant_id, kb.kb_id)
-        return hydrated_total
+        return HydrationReport(
+            hydrated=hydrated_total,
+            failed_kbs=failed_kbs,
+            skipped_missing_acl=skipped_missing_acl,
+        )
+
+    async def repair_legacy_acls(
+        self,
+        tenant_id: str,
+        kb_id: str | None = None,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Re-reads source row metadata across existing KBs (ignoring the sync cursor), refuses rows
+        lacking valid `acl_groups` (retracting chunks, watermarks, held facts, and graph provenance
+        when `apply=True`), and updates changed permissions through `sync_acl_grants`.
+        """
+        from ..acl import resolve_row_acl
+
+        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="admin")
+        registered = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
+        target_kbs = [
+            kb
+            for kb in registered
+            if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+            and (kb_id is None or kb.kb_id == kb_id)
+        ]
+
+        refused_by_kb: dict[str, list[str]] = {}
+        changed_grants: list[dict[str, Any]] = []
+        changed_by_kb: dict[str, int] = {}
+        retracted_total = 0
+        graph_entities_removed = 0
+        graph_edges_removed = 0
+
+        for kb in target_kbs:
+            source_metas = await self.vector_store.inspect_legacy_source_acls(kb)
+            if not source_metas:
+                continue
+            current_acl_map = await self.vector_store.fetch_tenant_chunk_acl_map(
+                safe_tenant, list(source_metas.keys())
+            )
+            to_retract: list[str] = []
+            grouped_updates: dict[tuple[str, ...], list[str]] = {}
+
+            for cid, src_meta in sorted(source_metas.items()):
+                resolved = resolve_row_acl(src_meta, kb.default_acl_groups)
+                if resolved is None:
+                    to_retract.append(cid)
+                    continue
+                cur = sorted({str(g).strip().lower() for g in current_acl_map.get(cid, []) if str(g).strip()})
+                if cur != resolved:
+                    grouped_updates.setdefault(tuple(resolved), []).append(cid)
+
+            if to_retract:
+                refused_by_kb[kb.kb_id] = to_retract
+                if apply:
+                    gone = await self.vector_store.delete_chunks_by_ids(
+                        safe_tenant, kb.kb_id, to_retract
+                    )
+                    ents, edges = await self._retract_chunks_from_graph(safe_tenant, gone)
+                    retracted_total += len(gone)
+                    graph_entities_removed += len(ents)
+                    graph_edges_removed += edges
+                    if gone and self._clusters is not None:
+                        await self._clusters.update_clusters_if_built(safe_tenant, kb.kb_id)
+
+            if grouped_updates:
+                changed_by_kb[kb.kb_id] = sum(len(v) for v in grouped_updates.values())
+                for acl_tuple, cids in sorted(grouped_updates.items()):
+                    changed_grants.append(
+                        {
+                            "kb_id": kb.kb_id,
+                            "acl_groups": list(acl_tuple),
+                            "chunk_ids": cids,
+                        }
+                    )
+
+        sync_report: dict[str, Any] = {}
+        if apply and changed_grants:
+            sync_report = await self.sync_acl_grants(
+                tenant_id=safe_tenant, grants=changed_grants, refresh_communities=False
+            )
+
+        return {
+            "tenant_id": safe_tenant,
+            "applied": apply,
+            "kbs_inspected": [kb.kb_id for kb in target_kbs],
+            "refused_chunks_by_kb": refused_by_kb,
+            "refused_total": sum(len(v) for v in refused_by_kb.values()),
+            "changed_chunks_by_kb": changed_by_kb,
+            "changed_total": sum(changed_by_kb.values()),
+            "retracted_chunks": retracted_total,
+            "graph_entities_removed": graph_entities_removed,
+            "graph_edges_removed": graph_edges_removed,
+            "chunks_acl_updated": int(sync_report.get("chunks_updated", 0)),
+        }
 
     async def ingest_raw_documents(
         self,
@@ -1182,7 +1293,9 @@ class GraphIngestionAndBuildService:
                     )
 
             self.builds_total += 1
-            await self.hydrate_from_registered_legacy_kbs(tenant_id=safe_tenant, kb_ids=kb_ids)
+            hyd_rep = await self.hydrate_from_registered_legacy_kbs(
+                tenant_id=safe_tenant, kb_ids=kb_ids
+            )
             tbox = await self.governance.load_or_get_tbox(safe_tenant)
             if not tbox.classes and not tbox.relations:
                 tbox, _ = await self.governance.induce_and_align_ontology(
@@ -1523,6 +1636,8 @@ class GraphIngestionAndBuildService:
                     verifier_mode=eff_verifier,
                     verified_facts_accepted=verified_facts_accepted,
                     held_facts_quarantined=len(held_records_batch),
+                    hydration_failures=hyd_rep.failed_kbs,
+                    skipped_missing_acl=hyd_rep.skipped_missing_acl,
                 )
                 if saga is not None:
                     saga.stage = GraphBuildSagaStage.COMPLETED
@@ -1949,12 +2064,14 @@ class GraphIngestionAndBuildService:
                 acl_groups = g.get("acl_groups") or []
                 if not kb_id or not isinstance(acl_groups, list):
                     continue
+                raw_cids = g.get("chunk_ids")
                 affected = await self.vector_store.update_chunks_acls(
                     tenant_id=safe_tenant,
                     kb_id=kb_id,
                     acl_groups=[str(x) for x in acl_groups],
                     doc_id=str(g["doc_id"]).strip() if g.get("doc_id") else None,
                     table_fqn=str(g["table_fqn"]).strip() if g.get("table_fqn") else None,
+                    chunk_ids=[str(c) for c in raw_cids] if isinstance(raw_cids, list) else None,
                 )
                 all_affected_chunks.extend(affected)
 

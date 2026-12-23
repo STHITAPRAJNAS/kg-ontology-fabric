@@ -872,14 +872,21 @@ class KGFabricMcpServer:
             out_reg: dict[str, Any] = {"registered_count": cnt}
             if args.get("sync_legacy") and regs:
                 synced_total = 0
+                failed_kbs: dict[str, str] = {}
+                skipped_missing_acl: dict[str, int] = {}
                 by_t: dict[str, list[str]] = {}
                 for r in regs:
                     by_t.setdefault(r.tenant_id, []).append(r.kb_id)
                 for tid_k, kids in by_t.items():
-                    synced_total += await self.service.hydrate_from_registered_legacy_kbs(
+                    h_rep = await self.service.hydrate_from_registered_legacy_kbs(
                         tenant_id=tid_k, kb_ids=kids
                     )
+                    synced_total += int(h_rep.hydrated) if hasattr(h_rep, "hydrated") else int(h_rep)
+                    failed_kbs.update(getattr(h_rep, "failed_kbs", {}) or {})
+                    skipped_missing_acl.update(getattr(h_rep, "skipped_missing_acl", {}) or {})
                 out_reg["chunks_synced"] = synced_total
+                out_reg["failed_kbs"] = failed_kbs
+                out_reg["skipped_missing_acl"] = skipped_missing_acl
             return out_reg
 
         if tool_name == "ingest_raw_documents":
