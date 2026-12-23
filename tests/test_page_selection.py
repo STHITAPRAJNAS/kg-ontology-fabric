@@ -179,3 +179,14 @@ def test_common_title_words_do_not_pull_in_pages() -> None:
     rows += [_titled("kb_b", f"r{i}", f"Release notes week{i}", 0.05, PageKind.OTHER) for i in range(20)]
     out = select_pages([s for _, s in rows], pages=[r for r, _ in rows], fraction=0.2, exploration=0.0, min_per_space=0)
     assert not any(s.kb_id == "kb_b" and s.status == SelectionStatus.SELECTED for s in out)
+
+
+def test_exploration_sample_barely_moves_when_a_few_pages_change() -> None:
+    rows = [_make_page_and_score("kb", f"p{i}", space=f"s{i % 5}", score=1 - i / 3000) for i in range(2000)]
+
+    def sample(rs: list[tuple[PageRecord, PageScore]]) -> set[str]:
+        out = select_pages([s for _, s in rs], pages=[r for r, _ in rs])
+        return {s.page_id for s in out if s.status == SelectionStatus.EXPLORATION}
+
+    before, after = sample(rows), sample(rows[:900] + rows[903:])
+    assert len(before) == 10 and len(before - after) <= 1, "a new sample means reading unchanged pages again"

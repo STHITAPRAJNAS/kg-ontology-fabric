@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import heapq
 import math
-import random
 import re
 from collections.abc import Mapping, Sequence
 from enum import Enum
@@ -218,20 +219,17 @@ def select_pages(
     _fill(_counterparts(chosen, rest, page_lookup), main_slots, "same topic as a selected page of another source")
     _fill(eligible, main_slots, "top global score")
 
-    # 4. Exploration sample from unselected non-duplicate pages (sorted by ID for input-order invariance)
-    exploration_pool = sorted(
-        [
-            s
-            for s in ordered_scores
-            if (s.kb_id, s.page_id) not in selected_keys and s.duplicate_of is None
-        ],
-        key=lambda s: (s.kb_id, s.page_id),
-    )
-    exploration_keys: set[tuple[str, str]] = set()
-    if explore_slots > 0 and exploration_pool:
-        rng = random.Random(seed)
-        picked = rng.sample(exploration_pool, k=min(explore_slots, len(exploration_pool)))
-        exploration_keys = {(p.kb_id, p.page_id) for p in picked}
+    # 4. Exploration sample. Each page has a fixed place in a seeded shuffle, so a few new or changed
+    # pages do not replace the whole sample and cause unchanged pages to be read again.
+    def _shuffle_rank(s: PageScore) -> str:
+        return hashlib.sha256(f"{seed}\x1f{s.kb_id}\x1f{s.page_id}".encode()).hexdigest()
+
+    exploration_pool = [
+        s for s in ordered_scores if (s.kb_id, s.page_id) not in selected_keys and s.duplicate_of is None
+    ]
+    exploration_keys = {
+        (p.kb_id, p.page_id) for p in heapq.nsmallest(explore_slots, exploration_pool, key=_shuffle_rank)
+    }
 
     # 5. Materialize deterministic PageSelection records
     out: list[PageSelection] = []
