@@ -54,6 +54,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_build_sagas",
     "kg_held_facts",
     "kg_page_metadata",
+    "kg_page_selection",
 }
 
 
@@ -432,6 +433,25 @@ CREATE TABLE IF NOT EXISTS kg_page_metadata (
 CREATE INDEX IF NOT EXISTS idx_kg_page_metadata_kb
     ON kg_page_metadata (tenant_id, kb_id);
 
+CREATE TABLE IF NOT EXISTS kg_page_selection (
+    tenant_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    score_json JSONB NOT NULL,
+    status TEXT NOT NULL,
+    reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
+    page_version TEXT NOT NULL DEFAULT '',
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    acl_groups JSONB NOT NULL DEFAULT '["public"]'::jsonb,
+    selection_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, kb_id, page_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_page_selection_status
+    ON kg_page_selection (tenant_id, kb_id, status);
+
 -- Fail-Closed Row-Level Security (RLS) across all multi-tenant tables
 -- Enforced automatically for non-superuser app roles (`NOBYPASSRLS`) via `SET LOCAL app.current_tenant_id`
 ALTER TABLE kb_federation_registry ENABLE ROW LEVEL SECURITY;
@@ -447,6 +467,8 @@ ALTER TABLE kg_build_sagas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_held_facts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_metadata ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_metadata FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_page_selection ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_page_selection FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -614,6 +636,25 @@ CREATE POLICY rls_page_metadata_tenant ON kg_page_metadata
 
 DROP POLICY IF EXISTS rls_page_metadata_shared_read ON kg_page_metadata;
 CREATE POLICY rls_page_metadata_shared_read ON kg_page_metadata
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
+DROP POLICY IF EXISTS rls_page_selection_tenant ON kg_page_selection;
+CREATE POLICY rls_page_selection_tenant ON kg_page_selection
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_page_selection_shared_read ON kg_page_selection;
+CREATE POLICY rls_page_selection_shared_read ON kg_page_selection
     FOR SELECT
     USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
@@ -868,6 +909,18 @@ class PgVectorStorePort(ABC):
     ) -> int:
         return 0
 
+    async def save_page_selections(self, selections: Sequence[Any]) -> int:
+        return 0
+
+    async def list_page_selections(
+        self,
+        tenant_id: str,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> list[Any]:
+        return []
+
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         return {}
 
@@ -1013,6 +1066,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._build_sagas: dict[tuple[str, str], GraphBuildSagaRecord] = {}
         self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
         self._page_metadata: dict[tuple[str, str, str], ImportedPageMetadataRecord] = {}
+        self._page_selections: dict[tuple[str, str, str], Any] = {}
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
         self._legacy_source_errors: dict[str, Exception] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
@@ -1032,6 +1086,34 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             for (tid, kid, pid), rec in self._page_metadata.items()
             if tid == tenant_id and kid == kb_id
         }
+
+    async def save_page_selections(self, selections: Sequence[Any]) -> int:
+        for sel in selections:
+            self._page_selections[(sel.tenant_id, sel.kb_id, sel.page_id)] = sel.model_copy(deep=True)
+        return len(selections)
+
+    async def list_page_selections(
+        self,
+        tenant_id: str,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> list[Any]:
+        allow_st = {str(s).upper() for s in statuses} if statuses else None
+        out = []
+        for (tid, kid, _), sel in self._page_selections.items():
+            if tid != tenant_id:
+                continue
+            if kb_id is not None and kid != kb_id:
+                continue
+            st_val = sel.status.value if hasattr(sel.status, "value") else str(sel.status)
+            if allow_st is not None and st_val.upper() not in allow_st:
+                continue
+            if not self._held_acl_visible(sel.acl_groups, caller_acl_groups):
+                continue
+            out.append(sel.model_copy(deep=True))
+        out.sort(key=lambda s: (-float(s.score), s.kb_id, s.page_id))
+        return out
 
     async def rekey_reindexed_chunks(
         self,
@@ -1535,6 +1617,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._held_facts[key]
         for key in [k for k in self._page_metadata if k[0] == tenant_id and k[1] == kb_id]:
             del self._page_metadata[key]
+        for key in [k for k in self._page_selections if k[0] == tenant_id and k[1] == kb_id]:
+            del self._page_selections[key]
         return removed_ids
 
     async def delete_document_chunks(self, tenant_id: str, kb_id: str, doc_id: str) -> list[str]:
@@ -1551,6 +1635,12 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         if to_delete:
             await self.delete_held_facts_for_chunks(tenant_id, to_delete, only_held=False)
         self._page_metadata.pop((tenant_id, kb_id, doc_id), None)
+        for key in [
+            k
+            for k, sel in self._page_selections.items()
+            if k[0] == tenant_id and k[1] == kb_id and (k[2] == doc_id or sel.doc_id == doc_id)
+        ]:
+            del self._page_selections[key]
         return to_delete
 
     async def delete_canonical_entity_embeddings(
@@ -1604,6 +1694,10 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             for (tid, _), hrec in self._held_facts.items():
                 if tid == tenant_id and hrec.chunk_id in aff_set:
                     hrec.acl_groups = list(normalized)
+        if doc_id is not None:
+            for (tid, kid, pid), sel in self._page_selections.items():
+                if tid == tenant_id and kid == kb_id and (pid == doc_id or sel.doc_id == doc_id):
+                    sel.acl_groups = list(normalized)
         return affected
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
@@ -1621,6 +1715,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._build_sagas = {k: v for k, v in self._build_sagas.items() if k[0] != tenant_id}
         self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
         self._page_metadata = {k: v for k, v in self._page_metadata.items() if k[0] != tenant_id}
+        self._page_selections = {k: v for k, v in self._page_selections.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -2208,6 +2303,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb_id,
             )
             await conn.execute(
+                "DELETE FROM kg_page_selection WHERE tenant_id = $1 AND kb_id = $2",
+                tenant_id,
+                kb_id,
+            )
+            await conn.execute(
                 "DELETE FROM kb_federation_registry WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
@@ -2236,6 +2336,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 )
             await conn.execute(
                 "DELETE FROM kg_page_metadata WHERE tenant_id = $1 AND kb_id = $2 AND page_id = $3",
+                tenant_id,
+                kb_id,
+                doc_id,
+            )
+            await conn.execute(
+                "DELETE FROM kg_page_selection WHERE tenant_id = $1 AND kb_id = $2 AND (page_id = $3 OR doc_id = $3)",
                 tenant_id,
                 kb_id,
                 doc_id,
@@ -2597,6 +2703,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kg_build_sagas WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_metadata WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_page_selection WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,
@@ -3866,6 +3973,84 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     list(chunk_ids),
                 )
             return int(res.split()[-1])
+
+    async def save_page_selections(self, selections: Sequence[Any]) -> int:
+        if not selections:
+            return 0
+        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        for sel in selections:
+            st_val = sel.status.value if hasattr(sel.status, "value") else str(sel.status)
+            by_tenant.setdefault(sel.tenant_id, []).append(
+                (
+                    sel.tenant_id,
+                    sel.kb_id,
+                    sel.page_id,
+                    sel.doc_id,
+                    json.dumps(sel.score_json),
+                    st_val,
+                    json.dumps(sel.reasons),
+                    sel.page_version,
+                    sel.content_sha256,
+                    json.dumps(list(sel.acl_groups or ["public"])),
+                    sel.model_dump_json(),
+                )
+            )
+        for tid, rows in by_tenant.items():
+            async with self._scoped_conn(tid) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO kg_page_selection (
+                        tenant_id, kb_id, page_id, doc_id, score_json, status,
+                        reasons, page_version, content_sha256, acl_groups, selection_json, updated_at
+                    ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8,$9,$10::jsonb,$11::jsonb,NOW())
+                    ON CONFLICT (tenant_id, kb_id, page_id) DO UPDATE SET
+                        doc_id = EXCLUDED.doc_id,
+                        score_json = EXCLUDED.score_json,
+                        status = EXCLUDED.status,
+                        reasons = EXCLUDED.reasons,
+                        page_version = EXCLUDED.page_version,
+                        content_sha256 = EXCLUDED.content_sha256,
+                        acl_groups = EXCLUDED.acl_groups,
+                        selection_json = EXCLUDED.selection_json,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                )
+        return len(selections)
+
+    async def list_page_selections(
+        self,
+        tenant_id: str,
+        kb_id: str | None = None,
+        statuses: Sequence[str] | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+    ) -> list[Any]:
+        from ..page_selection import PageSelection
+
+        st_list = [str(s).upper() for s in statuses] if statuses else None
+        acl_list = [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT selection_json, acl_groups
+                FROM kg_page_selection
+                WHERE tenant_id = $1
+                  AND ($2::text IS NULL OR kb_id = $2)
+                  AND ($3::text[] IS NULL OR status = ANY($3::text[]))
+                  AND ($4::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $4::text[])
+                ORDER BY kb_id, page_id
+                """,
+                tenant_id,
+                kb_id,
+                st_list,
+                acl_list,
+            )
+        out = [
+            PageSelection.model_validate(self._parse_json_safe(r["selection_json"]))
+            for r in rows
+        ]
+        out.sort(key=lambda s: (-float(s.score), s.kb_id, s.page_id))
+        return out
 
     async def delete_watermarks_for_chunks(
         self, kb_chunk_pairs: Sequence[tuple[str, str]]

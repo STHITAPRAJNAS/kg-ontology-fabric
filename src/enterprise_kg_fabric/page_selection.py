@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Mapping, Sequence
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from .models import utc_now_iso
+from .page_assembler import PageRecord
+from .page_scorer import PageKind, PageScore
+
+
+class SelectionStatus(str, Enum):
+    SELECTED = "SELECTED"
+    EXPLORATION = "EXPLORATION"
+    DEFERRED = "DEFERRED"
+    REJECTED = "REJECTED"
+
+
+class PageSelection(BaseModel):
+    tenant_id: str = "enterprise_default"
+    kb_id: str
+    page_id: str
+    doc_id: str = ""
+    space: str = ""
+    kind: PageKind = PageKind.OTHER
+    score: float = 0.0
+    score_json: dict[str, Any] = Field(default_factory=dict)
+    status: SelectionStatus
+    reasons: list[str] = Field(default_factory=list)
+    page_version: str = ""
+    content_sha256: str = ""
+    acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+def select_pages(
+    scores: Sequence[PageScore],
+    *,
+    pages: Sequence[PageRecord] | Mapping[tuple[str, str], PageRecord] | None = None,
+    fraction: float = 0.10,
+    max_pages: int | None = None,
+    min_per_space: int = 3,
+    exploration: float = 0.05,
+    seed: int = 7,
+) -> list[PageSelection]:
+    """
+    Deterministically selects scored pages within quota & exploration budgets:
+      1. Rejects near-duplicates (`duplicate_of is not None`).
+      2. Guarantees every space up to `min_per_space` top-scoring eligible (`kind != SKIP`) pages
+         (subject only to an explicit `max_pages` ceiling if smaller).
+      3. Fills remaining main slots by global descending score.
+      4. Reserves `exploration` (default 5%) of total slots for a seeded random sample of
+         unselected non-duplicate pages (including `SKIP` pages).
+      5. Marks remaining eligible pages `DEFERRED` (not failed) so later runs can pick them up.
+    """
+    if not scores:
+        return []
+
+    page_lookup: dict[tuple[str, str], PageRecord] = {}
+    if isinstance(pages, Mapping):
+        page_lookup = dict(pages)
+    elif isinstance(pages, Sequence):
+        page_lookup = {(p.kb_id, p.page_id): p for p in pages}
+
+    def _space_of(sc: PageScore) -> str:
+        prec = page_lookup.get((sc.kb_id, sc.page_id))
+        if prec is not None and prec.space.strip():
+            return prec.space.strip()
+        return sc.kb_id
+
+    # Canonical deterministic order: non-SKIP first, score descending, (kb_id, page_id) ascending
+    ordered_scores = sorted(
+        scores,
+        key=lambda s: (
+            1 if s.kind == PageKind.SKIP else 0,
+            -s.score,
+            s.kb_id,
+            s.page_id,
+        ),
+    )
+
+    eligible = [
+        s for s in ordered_scores if s.kind != PageKind.SKIP and s.duplicate_of is None
+    ]
+    eligible_by_space: dict[str, list[PageScore]] = {}
+    for s in eligible:
+        eligible_by_space.setdefault(_space_of(s), []).append(s)
+
+    n_total = len(ordered_scores)
+    desired_from_fraction = math.ceil(n_total * max(0.0, fraction)) if fraction > 0 else 0
+    floor_needed = (
+        sum(min(max(0, min_per_space), len(sp_list)) for sp_list in eligible_by_space.values())
+        if min_per_space > 0
+        else 0
+    )
+
+    # Compute main & exploration slot targets
+    base_total = max(desired_from_fraction, floor_needed)
+    if max_pages is not None:
+        total_slots = min(base_total, max(0, int(max_pages)))
+    else:
+        total_slots = base_total
+
+    if exploration > 0 and total_slots > 0:
+        raw_exp = total_slots * exploration
+        explore_slots = max(1, int(round(raw_exp))) if total_slots >= int(round(1.0 / exploration)) else int(round(raw_exp))
+        if max_pages is None and (total_slots - explore_slots) < floor_needed:
+            # Keep every space's minimum intact while preserving the exploration slice
+            main_slots = floor_needed
+            explore_slots = max(1, int(round((main_slots / max(1e-6, 1.0 - exploration)) * exploration)))
+            total_slots = main_slots + explore_slots
+        else:
+            explore_slots = min(explore_slots, total_slots)
+            main_slots = max(0, total_slots - explore_slots)
+    else:
+        explore_slots = 0
+        main_slots = total_slots
+
+    selected_keys: set[tuple[str, str]] = set()
+    selected_reasons: dict[tuple[str, str], str] = {}
+
+    # 1. Per-space minimum guarantee
+    if min_per_space > 0 and main_slots > 0:
+        # Round-robin across sorted spaces so even under a tight `max_pages` cap spaces share fairly
+        sorted_spaces = sorted(eligible_by_space.keys())
+        for rank_idx in range(min_per_space):
+            for sp in sorted_spaces:
+                if len(selected_keys) >= main_slots:
+                    break
+                sp_list = eligible_by_space[sp]
+                if rank_idx < len(sp_list):
+                    cand = sp_list[rank_idx]
+                    ckey = (cand.kb_id, cand.page_id)
+                    if ckey not in selected_keys:
+                        selected_keys.add(ckey)
+                        selected_reasons[ckey] = f"space minimum ({sp} #{rank_idx + 1})"
+            if len(selected_keys) >= main_slots:
+                break
+
+    # 2. Global top-score fill up to `main_slots`
+    for cand in eligible:
+        if len(selected_keys) >= main_slots:
+            break
+        ckey = (cand.kb_id, cand.page_id)
+        if ckey not in selected_keys:
+            selected_keys.add(ckey)
+            selected_reasons[ckey] = "top global score"
+
+    # 3. Exploration sample from unselected non-duplicate pages (sorted by ID for input-order invariance)
+    exploration_pool = sorted(
+        [
+            s
+            for s in ordered_scores
+            if (s.kb_id, s.page_id) not in selected_keys and s.duplicate_of is None
+        ],
+        key=lambda s: (s.kb_id, s.page_id),
+    )
+    exploration_keys: set[tuple[str, str]] = set()
+    if explore_slots > 0 and exploration_pool:
+        rng = random.Random(seed)
+        picked = rng.sample(exploration_pool, k=min(explore_slots, len(exploration_pool)))
+        exploration_keys = {(p.kb_id, p.page_id) for p in picked}
+
+    # 4. Materialize deterministic PageSelection records
+    out: list[PageSelection] = []
+    for sc in ordered_scores:
+        ckey = (sc.kb_id, sc.page_id)
+        prec = page_lookup.get(ckey)
+        reasons = list(sc.reasons)
+        if ckey in selected_keys:
+            status = SelectionStatus.SELECTED
+            reasons.append(selected_reasons[ckey])
+        elif ckey in exploration_keys:
+            status = SelectionStatus.EXPLORATION
+            reasons.append(f"exploration sample (seed={seed})")
+        elif sc.duplicate_of is not None:
+            status = SelectionStatus.REJECTED
+            reasons.append(f"rejected duplicate of {sc.duplicate_of}")
+        elif sc.kind == PageKind.SKIP:
+            status = SelectionStatus.REJECTED
+            reasons.append("rejected skipped page")
+        else:
+            status = SelectionStatus.DEFERRED
+            reasons.append("deferred past selection quota")
+
+        out.append(
+            PageSelection(
+                tenant_id=prec.tenant_id if prec is not None else "enterprise_default",
+                kb_id=sc.kb_id,
+                page_id=sc.page_id,
+                doc_id=prec.doc_id if prec is not None else sc.page_id,
+                space=_space_of(sc),
+                kind=sc.kind,
+                score=sc.score,
+                score_json={
+                    "kind": sc.kind.value,
+                    "score": sc.score,
+                    "signals": dict(sc.signals),
+                    "missing": list(sc.missing),
+                    "duplicate_of": sc.duplicate_of,
+                },
+                status=status,
+                reasons=reasons,
+                page_version=prec.version if prec is not None else "",
+                content_sha256=prec.content_sha256 if prec is not None else "",
+                acl_groups=list(prec.acl_groups) if prec is not None else ["public"],
+            )
+        )
+    return out
