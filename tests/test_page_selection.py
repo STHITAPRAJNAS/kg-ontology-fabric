@@ -188,5 +188,5 @@ def test_exploration_sample_barely_moves_when_a_few_pages_change() -> None:
         out = select_pages([s for _, s in rs], pages=[r for r, _ in rs])
         return {s.page_id for s in out if s.status == SelectionStatus.EXPLORATION}
 
-    before, after = sample(rows), sample(rows[:900] + rows[903:])
+    before, after = sample(rows), sample(rows[:1000] + rows[1003:])
     assert len(before) == 10 and len(before - after) <= 1, "a new sample means reading unchanged pages again"

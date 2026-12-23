@@ -59,6 +59,16 @@ class TruthLLM(StructuredLLMExtractorAdapter):
         if "<untrusted_claims_json>" in prompt:
             self._count("claim_check", prompt)
             out = []
+            if '"statement_1"' in prompt:
+                for it in _between(prompt, "untrusted_claims_json"):
+                    m = _DEP.search(it["quote"])
+                    stated = "neither"
+                    if m:
+                        stated = "denied" if m.group(2) != "depends" else "1" if it["statement_1"].startswith(m.group(1)) else "2"
+                    if self._roll("direction", it["quote"], it["statement_1"]) < self.error_rate:
+                        stated = {"1": "2", "2": "1"}.get(stated, "1")
+                    out.append({"index": it["index"], "stated": stated})
+                return json.dumps({"answers": out})
             for it in _between(prompt, "untrusted_claims_json"):
                 if it["predicate"] == "DEPENDS_ON":
                     ok = (it["subject"], it["object"]) in self.true_pairs and " not " not in it["quote"]

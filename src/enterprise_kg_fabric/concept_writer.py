@@ -638,6 +638,7 @@ class ConceptWriter:
                     ),
                     object=cand[5],
                     quote=cand[7],
+                    has_direction=False,
                 )
                 for cand in located_candidates
             ]

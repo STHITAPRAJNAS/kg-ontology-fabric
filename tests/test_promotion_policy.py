@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
 from enterprise_kg_fabric.models import (
     EnterpriseCompiledTBox,
@@ -255,7 +257,7 @@ async def test_build_loop_holds_unapproved_predicates_counts_generic_endpoints_a
             self, prompt: str, system_prompt: str = "", *, json_format: object = None
         ) -> str | None:
             if "<untrusted_claims_json>" in prompt:
-                return '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "supports"}, {"index": 2, "verdict": "supports"}]}'
+                return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "supports"}, {"index": 2, "verdict": "supports"}]}'
             return '{"classes": [], "relations": []}'
 
     svc = EnterpriseKGOntologyService(

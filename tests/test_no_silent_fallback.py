@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric import (
     EnterpriseCompiledTBox,
     EnterpriseKGOntologyService,
@@ -84,7 +86,7 @@ async def test_failed_chunk_goes_to_dlq_and_is_retried() -> None:
         def generate_text_sync(
             self, prompt: str, system_prompt: str = "", **kwargs: object
         ) -> str | None:
-            return '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+            return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
 
     flaky = _FlakyOnceLLM()
     svc = EnterpriseKGOntologyService(

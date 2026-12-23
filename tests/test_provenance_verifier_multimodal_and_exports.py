@@ -10,6 +10,8 @@ import zipfile
 
 import pytest
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric import (
     AuthConfig,
     AuthMode,
@@ -93,7 +95,7 @@ async def test_quote_verifier_exact_offsets_held_quarantine_and_abac_steward_res
         def generate_text_sync(
             self, prompt: str, system_prompt: str = "", **kwargs: object
         ) -> str | None:
-            return '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+            return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
 
     fake_llm = _FakeLLMExtractor(provider="ollama", model_name="qwen3:8b", use_live_llm=True)
     svc = EnterpriseKGOntologyService(

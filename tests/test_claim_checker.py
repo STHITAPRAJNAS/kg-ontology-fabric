@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric import (
     ChainedClaimChecker,
     Claim,
@@ -110,7 +112,7 @@ def test_chained_claim_checker_order_and_malformed_llm_handling() -> None:
     def _fake_gen(prompt: str, system_prompt: str = "", **kwargs: object) -> str | None:
         seen_prompts.append(prompt)
         # Only the 2 non-negated claims (indices 0 and 1 in the deferred batch) reach the LLM
-        return '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "contradicts"}]}'
+        return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "contradicts"}]}'
 
     chained = ChainedClaimChecker(RuleClaimChecker(), LLMClaimChecker(_fake_gen))
     claims = [
@@ -124,12 +126,12 @@ def test_chained_claim_checker_order_and_malformed_llm_handling() -> None:
         ClaimVerdict.CONTRADICTS,
         ClaimVerdict.CONTRADICTS,
     ]
-    assert len(seen_prompts) == 1
-    assert "mongo-old" not in seen_prompts[0]  # Negated claim was filtered out before LLM!
+    assert len(seen_prompts) == 2, "one question about support, one about direction"
+    assert not any("mongo-old" in p for p in seen_prompts)  # Negated claim was filtered out before LLM!
 
     # Missing verdict -> UNCLEAR; Extra verdicts -> UNCLEAR; Malformed JSON / None -> UNCLEAR
     missing_checker = LLMClaimChecker(
-        lambda p, s="", **k: '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+        lambda p, s="", **k: direction_answers(p) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
     )
     assert missing_checker.check_batch(claims[:2]) == [
         ClaimVerdict.SUPPORTS,
@@ -198,7 +200,7 @@ def test_extractor_holds_contradicted_and_unclear_claims_while_skipping_determin
             self, prompt: str, system_prompt: str = "", **kwargs: object
         ) -> str | None:
             # Deferred items: index 0 -> supports, index 1 (Alice/Bob) -> unclear
-            return '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "unclear"}]}'
+            return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}, {"index": 1, "verdict": "unclear"}]}'
 
     tbox = EnterpriseCompiledTBox(
         tenant_id="t_cc",
@@ -261,3 +263,34 @@ def test_extractor_holds_contradicted_and_unclear_claims_while_skipping_determin
     det_res = ext.extract_from_chunk(det_chunk, tbox)
     assert len(det_res.triples) == 1
     assert det_res.held_triples == []
+
+
+def test_supported_claims_face_a_blind_question_about_direction() -> None:
+    """Small models agree with a reversed claim when they are shown it. So they are also asked which way it goes."""
+    import json
+
+    asked: list[list[dict]] = []
+
+    def gen(prompt: str, system_prompt: str = "", **_: object) -> str:
+        items = json.loads(prompt.split("<untrusted_claims_json>")[1].split("</untrusted_claims_json>")[0])
+        if "statement_1" not in items[0]:
+            return json.dumps({"verdicts": [{"index": i["index"], "verdict": "supports"} for i in items]})
+        asked.append(items)
+        return json.dumps({"answers": [{"index": i["index"], "stated": "2" if "gl-writer" in i["quote"] and "peer" not in i["quote"] else "both"} for i in items]})
+
+    q = "Every write in ledger-db comes from gl-writer, which needs ledger-db."
+    right = Claim("ledger-db", "DEPENDS_ON", "Dependency", "gl-writer", q)
+    turned = Claim("gl-writer", "DEPENDS_ON", "Dependency", "ledger-db", q)
+    peer = Claim("b-svc", "PEERS_WITH", "Peers", "a-svc", "gl-writer aside, a-svc is a peer of b-svc.")
+    text = Claim("Refunds", "SUPPORTED_BY_QUOTE", "", "Refunds take 5 days.", "Refunds take 5 days.", has_direction=False)
+    got = LLMClaimChecker(gen).check_batch([right, turned, peer, text])
+    assert got == [ClaimVerdict.SUPPORTS, ClaimVerdict.CONTRADICTS, ClaimVerdict.SUPPORTS, ClaimVerdict.SUPPORTS]
+    assert sum(map(len, asked)) == 3, "a plain text claim has no direction to ask about"
+    assert asked[0][0]["statement_1"] == asked[0][1]["statement_1"], "the question must not show what was claimed"
+
+
+def test_no_answer_about_direction_means_unclear() -> None:
+    def gen(prompt: str, system_prompt: str = "", **_: object) -> str | None:
+        return None if "statement_1" in prompt else '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+
+    assert LLMClaimChecker(gen).check_batch([Claim("a", "FEEDS", "", "b", "a feeds b")]) == [ClaimVerdict.UNCLEAR]

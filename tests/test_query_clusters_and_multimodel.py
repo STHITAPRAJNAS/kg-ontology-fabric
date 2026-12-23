@@ -4,6 +4,8 @@ import time
 
 import pytest
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric import (
     AuthConfig,
     AuthMode,
@@ -583,6 +585,8 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                         },
                     }
                 )
+            if (direction := direction_answers(str(json.get("messages", [{}])[-1].get("content", "")))) is not None:
+                return _FakeResp({"prompt_eval_count": 0, "eval_count": 0, "message": {"content": direction}})
             if "format" in json and isinstance(json["format"], dict) and "verdicts" in json["format"].get("properties", {}):
                 return _FakeResp(
                     {
@@ -655,7 +659,7 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
 
     txt_out = llm.generate_text_sync("Score faithfulness", "Judge")
     assert txt_out == "0.95"  # `<think>...</think>` stripped!
-    assert llm.llm_usage["calls"] == 3
+    assert llm.llm_usage["calls"] == 4  # the extra call asks about direction
     assert llm.llm_usage["input_tokens"] == 200
     assert llm.llm_usage["output_tokens"] == 65
 

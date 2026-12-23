@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from llm_fakes import direction_answers
+
 from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
 from enterprise_kg_fabric.models import (
     KBSourceType,
@@ -55,7 +57,7 @@ class _RecordingFakeLiveLLM(StructuredLLMExtractorAdapter):
     ) -> str | None:
         if "<untrusted_claims_json>" in prompt:
             self.claim_check_calls += 1
-            return '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+            return direction_answers(prompt) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
         import re as _re
 
         pids = _re.findall(r'<untrusted_page\s+id="([^"]+)"', prompt)
