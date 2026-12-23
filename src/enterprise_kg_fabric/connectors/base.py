@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
@@ -39,19 +39,19 @@ class ContentSourceConfig(BaseModel):
 
     source_id: str = Field(pattern=r"^[A-Za-z0-9_.\-]{1,64}$")
     tenant_id: str = "enterprise_default"
-    kind: Literal["confluence_cloud", "confluence_dc", "sharepoint"]
+    kind: str = Field(description="folder, confluence_cloud, confluence_dc, sharepoint, or an adapter that is installed.")
     kb_id: str = Field(min_length=1)
     domain_tag: str = "general"
     enabled: bool = True
     # Names of environment variables, never the values
-    base_url_env: str | None = Field(default=None, description="Site address. Not needed for SharePoint in the public cloud.")
+    base_url_env: str | None = Field(default=None, description="Site address, or the path of a folder. Not needed for SharePoint in the public cloud.")
     user_env: str | None = Field(default=None, description="Confluence Cloud: the account's email. Leave out to send the token as Bearer.")
     token_env: str | None = None
     azure_tenant_env: str | None = None
     client_id_env: str | None = None
     client_secret_env: str | None = None
     # What to read
-    spaces: list[str] = Field(default_factory=list, description="Confluence space keys.")
+    spaces: list[str] = Field(default_factory=list, description="Confluence space keys, or folders below the root.")
     site_id: str | None = Field(default=None, description="SharePoint site id, as Microsoft Graph gives it.")
     libraries: list[str] = Field(default_factory=list, description="SharePoint library names. Empty means all.")
     max_file_mb: int = Field(default=25, ge=1, le=200)
@@ -64,6 +64,8 @@ class ContentSourceConfig(BaseModel):
     everyone: list[str] = Field(
         default_factory=list, description="Source principals that contain every user of the source, such as 'class:all-licensed-users'.",
     )
+    default_readers: list[str] = Field(default_factory=list, description="Folder: who may read files that no .access.json covers.")
+    options: dict[str, Any] = Field(default_factory=dict, description="Settings of the adapter itself. Never put secrets here.")
     # When
     sync_every_minutes: int = Field(default=60, ge=5)
     permission_refresh_minutes: int = Field(
@@ -105,6 +107,29 @@ class Loaded:
     text: str
     metadata: dict[str, Any]
     skipped: str | None = None
+
+
+class SourceAdapter(Protocol):
+    """
+    What a source has to offer. The sync does the rest: comparing, removing, permissions, retries.
+
+    Raise `SourceError` when the source cannot be read now, and `SourceDenied` when it refuses one item.
+    Everything else is counted as a failure of that one item, which is read again next time.
+    """
+
+    warnings: set[str]
+
+    async def scan(self, known: dict[str, SourceItem], state: dict[str, Any], full: bool) -> Scan:
+        """Every item, or only the changes since `state`. `version` must change when the text does."""
+        ...
+
+    async def access(self, item: SourceItem) -> list[str]:
+        """Tokens of those who may read it. `[NOBODY]` when unknown, never an empty list."""
+        ...
+
+    async def load(self, item: SourceItem) -> Loaded: ...
+
+    async def close(self) -> None: ...
 
 
 class Http:

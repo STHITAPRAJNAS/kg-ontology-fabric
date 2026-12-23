@@ -591,3 +591,79 @@ def test_word_files_with_entities_are_refused() -> None:
         z.writestr("word/document.xml", '<!DOCTYPE x [<!ENTITY a "aa">]><x/>')
     with pytest.raises(ValueError):
         docx_to_markdown(buf.getvalue())
+
+
+# ---- folders and other adapters ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_folder_with_access_files(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    monkeypatch.setenv("KG_FABRIC_CONN_DOCS", str(tmp_path))
+    (tmp_path / "hr" / "pay").mkdir(parents=True)
+    (tmp_path / "open").mkdir()
+    (tmp_path / "bad").mkdir()
+    (tmp_path / "open" / "guide.md").write_text("# Travel guide\n\nBook early.", encoding="utf-8")
+    (tmp_path / "hr" / "rules.html").write_text("<h1>Rules</h1><p>Be kind.</p>", encoding="utf-8")
+    (tmp_path / "hr" / "pay" / "bands.docx").write_bytes(_docx("Band one starts at 50k."))
+    (tmp_path / "bad" / "x.txt").write_text("hidden text", encoding="utf-8")
+    (tmp_path / "open" / "T-1.json").write_text(json.dumps({"key": "T-1", "summary": "Printer broken", "description": "It smokes.", "comments": [{"by": "ann", "text": "Pull the plug"}], "assignee": "bob", "updated_at": "2026-01-02"}), encoding="utf-8")
+    (tmp_path / "open" / "movie.mp4").write_bytes(b"x")
+    (tmp_path / "hr" / ".access.json").write_text('{"readers": ["group:HR", "group:legal"]}', encoding="utf-8")
+    (tmp_path / "hr" / "pay" / ".access.json").write_text('{"readers": ["group:hr", "group:everyone"]}', encoding="utf-8")
+    (tmp_path / "bad" / ".access.json").write_text("{oops", encoding="utf-8")
+    cfg = _cfg(kind="folder", base_url_env="KG_FABRIC_CONN_DOCS", spaces=[], user_env=None, token_env=None, default_readers=["public"], options={"json_id": "key"})
+    s = await _svc(None, cfg)
+    rep = await s.sources.sync(T, "wiki")
+    acl = await _acl(s)
+    assert acl == {"open/guide.md": ["public"], "T-1": ["public"], "hr/rules.html": ["group:hr", "group:legal"], "hr/pay/bands.docx": ["group:hr"], "bad/x.txt": [NOBODY]}
+    text = await _texts(s)
+    assert "Printer broken" in text and "Pull the plug" in text and "assignee: bob" in text.lower() or "Assignee" in text
+    assert rep["skipped"] == {"file type .mp4": 1} and "bad/.access.json" in rep["warnings"][0]
+    assert (await s.sources.sync(T, "wiki"))["updated"] == 0
+    (tmp_path / "open" / "guide.md").write_text("# Travel guide\n\nBook late.", encoding="utf-8")
+    os.remove(tmp_path / "hr" / "rules.html")
+    rep = await s.sources.sync(T, "wiki")
+    assert (rep["updated"], rep["removed"]) == (1, 1) and "Book late" in await _texts(s)
+    for bad in ({"spaces": [".."]}, {"spaces": ["nope"]}):
+        await s.sources.register(cfg.model_copy(update=bad))
+        with pytest.raises(SourceError):
+            await s.sources.sync(T, "wiki")
+    with pytest.raises(ValueError, match="default_readers"):
+        await s.sources.register(cfg.model_copy(update={"default_readers": []}))
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_from_outside() -> None:
+    from enterprise_kg_fabric.connectors import Loaded, Scan, SourceItem, register_adapter
+    from enterprise_kg_fabric.connectors.registry import _KINDS
+
+    class Wiki:
+        def __init__(self, cfg: ContentSourceConfig, transport: Any = None) -> None:
+            self.warnings: set[str] = set()
+
+        async def scan(self, known: Any, state: Any, full: bool) -> Scan:
+            return Scan([SourceItem(item_id="1", version="1", title="One"), SourceItem(item_id="2", version="1", title="Two")], set())
+
+        async def access(self, item: SourceItem) -> list[str]:
+            return ["group:x"] if item.item_id == "1" else []
+
+        async def load(self, item: SourceItem) -> Loaded:
+            return Loaded(f"text {item.title}", {"page_id": item.item_id})
+
+        async def close(self) -> None: ...
+
+    register_adapter("my_wiki", Wiki)
+    try:
+        s = await _svc(None, _cfg(kind="my_wiki", base_url_env=None, user_env=None, token_env=None))
+        await s.sources.sync(T, "wiki")
+        assert await _acl(s) == {"1": ["group:x"], "2": [NOBODY]}  # an empty answer is not "public"
+        with pytest.raises(ValueError, match="already"):
+            register_adapter("folder", Wiki)
+        with pytest.raises(ValueError, match="no adapter"):
+            await s.sources.register(_cfg(kind="unknown"))
+        with pytest.raises(ValueError, match="options"):
+            await s.sources.register(_cfg(options={"api_token": "x"}))
+    finally:
+        _KINDS.pop("my_wiki")

@@ -177,6 +177,7 @@ class SourceService:
             if now is not None:
                 # Where the page sits decides who may read it, so that is always taken over
                 item = old.model_copy(update=now.model_dump(include={"container", "parent_id", "parent_type", "title", "url", "extra", "version"}))
+                item.title = now.title or old.title  # some sources know the title only after reading
             if item.version != old.version or item.title != old.title or old.error:
                 todo.append(item)
             elif _older(old.acl_checked_at, cfg.permission_refresh_minutes):
@@ -188,11 +189,12 @@ class SourceService:
         failed: list[dict[str, str]] = []
         nobody: list[str] = []
         examples: list[dict[str, Any]] = []
+        size = max(1, int(getattr(source, "batch_size", BATCH)))
         work = todo[:BATCH] if dry_run else todo
         if not dry_run and not held:
             await self._remove(tenant, cfg, gone)
-        for start in range(0, len(work), BATCH):
-            part = work[start : start + BATCH]
+        for start in range(0, len(work), size):
+            part = work[start : start + size]
             read = await asyncio.gather(*(self._read(source, known.get(i.item_id), i) for i in part))
             docs: list[RawDocumentInput] = []
             grants: list[dict[str, Any]] = []
@@ -202,9 +204,9 @@ class SourceService:
                 widened = old is not None and tokens != old.acl_groups
                 item.acl_groups, item.acl_checked_at, item.error = tokens, scan_started, error
                 if tokens == [NOBODY]:
-                    nobody.append(item.title)
+                    nobody.append(item.title or item.item_id)
                 if error:
-                    failed.append({"title": item.title, "error": error})
+                    failed.append({"title": item.title or item.item_id, "error": error})
                 if dry_run:
                     examples.append({"title": item.title, "readers": tokens, "skipped": loaded.skipped if loaded else None})
                     continue
@@ -287,7 +289,8 @@ class SourceService:
                 if old is not None:
                     item.version = old.version
         try:
-            tokens = await source.access(item)
+            # An adapter that answers with an empty list must not make a page public
+            tokens = await source.access(item) or [NOBODY]
         except SourceDenied:
             tokens = [NOBODY]
         return loaded, tokens, error

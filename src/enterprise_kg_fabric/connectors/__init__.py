@@ -1,5 +1,8 @@
-"""Connectors that read pages, files and their permissions from Confluence and SharePoint."""
-from .base import ContentSourceConfig, SourceError, SourceItem
-from .registry import build_connector, validate_source
+"""Connectors that read pages, files and their permissions from folders, Confluence, SharePoint and others."""
+from .base import NOBODY, ContentSourceConfig, Loaded, Scan, SourceAdapter, SourceDenied, SourceError, SourceItem
+from .registry import adapter_kinds, build_connector, register_adapter, validate_source
 
-__all__ = ["ContentSourceConfig", "SourceError", "SourceItem", "build_connector", "validate_source"]
+__all__ = [
+    "NOBODY", "ContentSourceConfig", "Loaded", "Scan", "SourceAdapter", "SourceDenied", "SourceError", "SourceItem",
+    "adapter_kinds", "build_connector", "register_adapter", "validate_source",
+]
