@@ -648,7 +648,7 @@ class MultimodalDocumentIngestor:
                 kb_id="kb_sql_ddl",
                 platform="postgres",
                 tables=specs,
-                column_graph_mode="all",
+                column_graph_mode="key_and_tagged",
                 auto_build_graph=False,
             )
         )

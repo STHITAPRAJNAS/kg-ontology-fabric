@@ -411,6 +411,7 @@ class OntologyGovernanceService:
         tenant_id: str = "enterprise_default",
         tbox_version: str = "1.0.0",
         kb_ids: list[str] | None = None,
+        seed_bundle: str | None = None,
     ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]:
         with otel_span("kg_fabric.induce_and_align_ontology"):
             safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
@@ -437,11 +438,17 @@ class OntologyGovernanceService:
                     chunks_by_kb[kb.kb_id] = chks
 
             prior_tbox = await self.load_or_get_tbox(safe_tenant)
+            seed_anchor: EnterpriseCompiledTBox | str | None = (
+                seed_bundle
+                if (seed_bundle and seed_bundle.strip())
+                else (prior_tbox if (prior_tbox.classes or prior_tbox.relations) else None)
+            )
             tbox, report = await run_blocking(
                 self.ontology_inducer.induce_enterprise_tbox,
                 chunks_by_kb,
                 safe_tenant,
                 tbox_version,
+                seed_anchor,
             )
             self._carry_over_prior_tbox(tbox, prior_tbox)
             if prior_tbox.classes or prior_tbox.relations:

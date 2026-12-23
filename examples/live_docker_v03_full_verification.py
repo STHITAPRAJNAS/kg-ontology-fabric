@@ -20,7 +20,6 @@ import json
 import os
 import secrets
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any

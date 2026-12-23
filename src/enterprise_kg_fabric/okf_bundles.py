@@ -230,8 +230,16 @@ class OKFBundleExportResponse(BaseModel):
 BUILTIN_OKF_BUNDLES: dict[str, dict[str, str]] = {
     "payments_sre": {
         "index.md": """---
-okf_version: "0.2"
-id: okf_payments_sre
+okf_version: "0.3"
+---
+
+# Payments & Cloud SRE Knowledge Bundle
+
+- [payment-router-01](services/payment-router-01.md) — Primary card authorization router.
+- [aurora-ledger-primary](ledgers/aurora-ledger-primary.md) — Multi-AZ settlement ledger cluster.
+- [playbook-ledger-failover](playbooks/playbook-ledger-failover.md) — Automated RTO < 5m failover runbook.
+""",
+        "tbox.yaml": """id: okf_payments_sre
 title: Payments & Cloud SRE Domain Bundle
 description: Core payment services, settlement ledgers, compliance policies, and incident playbooks.
 types:
@@ -240,13 +248,16 @@ types:
     description: Tier-1 payment routing, authorization, or settlement microservice.
     synonyms: [PaymentMicroservice, PaymentWorkload]
     required_properties: [service_tier]
+    status: stable
   SettlementLedger:
     upper_category: p:SystemOrAsset
     description: ACID database cluster storing double-entry payment ledger entries.
     synonyms: [LedgerDatabase]
+    status: stable
   IncidentPlaybook:
     upper_category: p:PolicyOrStandard
     description: Operational SRE runbook governing failover and incident mitigation.
+    status: stable
 relations:
   SETTLES_INTO:
     domain_classes: [PaymentService]
@@ -257,13 +268,6 @@ relations:
     domain_classes: [PaymentService]
     range_classes: [IncidentPlaybook]
     description: Links an operational service to its incident response runbook.
----
-
-# Payments & Cloud SRE Knowledge Bundle
-
-- [payment-router-01](services/payment-router-01.md) — Primary card authorization router.
-- [aurora-ledger-primary](ledgers/aurora-ledger-primary.md) — Multi-AZ settlement ledger cluster.
-- [playbook-ledger-failover](playbooks/playbook-ledger-failover.md) — Automated RTO < 5m failover runbook.
 """,
         "log.md": """# Knowledge Bundle Change Log
 
@@ -274,10 +278,13 @@ relations:
 type: PaymentService
 title: payment-router-01
 description: Tier-1 card authorization and settlement router handling global checkout traffic.
-status: active
-verified:
-  by: payments-sre-leads
+status: stable
+generated:
+  by: team:payments-architecture
   at: "2026-12-10T00:00:00Z"
+verified:
+  - by: team:payments-sre-leads
+    at: "2026-12-10T01:00:00Z"
 service_tier: tier-1
 resource: postgres://sales.gold.orders
 relations:
@@ -297,9 +304,13 @@ Handles synchronous ISO-8583 and REST card authorizations and writes double-entr
 type: SettlementLedger
 title: aurora-ledger-primary
 description: Primary PostgreSQL Aurora cluster storing immutable payment settlement entries.
-status: active
+status: stable
+generated:
+  by: team:dba-architecture
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: dba-platform-team
+  - by: team:dba-platform-team
+    at: "2026-12-10T01:00:00Z"
 ---
 
 # aurora-ledger-primary
@@ -310,9 +321,13 @@ Multi-AZ cluster backing `payment-router-01` with synchronous replication and PC
 type: IncidentPlaybook
 title: playbook-ledger-failover
 description: Runbook for promoting read-replica settlement ledger within a 5-minute RTO window.
-status: active
+status: stable
+generated:
+  by: team:sre-oncall
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: sre-architecture-board
+  - by: team:sre-architecture-board
+    at: "2026-12-10T01:00:00Z"
 ---
 
 # playbook-ledger-failover
@@ -323,8 +338,16 @@ verified:
     },
     "healthcare_clinical": {
         "index.md": """---
-okf_version: "0.2"
-id: okf_healthcare_clinical
+okf_version: "0.3"
+---
+
+# Clinical Pathways & Care Quality
+
+- [sepsis-early-intervention](protocols/sepsis-early-intervention.md)
+- [icu-sepsis-admissions](cohorts/icu-sepsis-admissions.md)
+- [30d-sepsis-mortality-rate](metrics/30d-sepsis-mortality-rate.md)
+""",
+        "tbox.yaml": """id: okf_healthcare_clinical
 title: Clinical Pathways & Care Quality Bundle
 description: Clinical care protocols, diagnostic cohorts, and quality outcome measures.
 types:
@@ -332,12 +355,15 @@ types:
     upper_category: p:PolicyOrStandard
     description: Evidence-based clinical treatment pathway or care guideline.
     synonyms: [CarePathway, TreatmentGuideline]
+    status: stable
   PatientCohort:
     upper_category: p:ActorOrOrg
     description: Defined clinical population segment sharing diagnostic criteria.
+    status: stable
   ClinicalQualityMetric:
     upper_category: p:MetricOrFinancial
     description: Standardized care outcome or readmission quality indicator.
+    status: stable
 relations:
   APPLIES_TO_COHORT:
     domain_classes: [ClinicalProtocol]
@@ -347,13 +373,6 @@ relations:
     domain_classes: [ClinicalProtocol]
     range_classes: [ClinicalQualityMetric]
     description: Outcome metric used to evaluate protocol effectiveness.
----
-
-# Clinical Pathways & Care Quality
-
-- [sepsis-early-intervention](protocols/sepsis-early-intervention.md)
-- [icu-sepsis-admissions](cohorts/icu-sepsis-admissions.md)
-- [30d-sepsis-mortality-rate](metrics/30d-sepsis-mortality-rate.md)
 """,
         "log.md": """# Knowledge Bundle Change Log
 
@@ -364,9 +383,13 @@ relations:
 type: ClinicalProtocol
 title: sepsis-early-intervention
 description: Three-hour sepsis bundle requiring lactate screening, blood cultures, and broad-spectrum antibiotics.
-status: active
+status: stable
+generated:
+  by: team:clinical-pathways-authors
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: clinical-governance-committee
+  - by: team:clinical-governance-committee
+    at: "2026-12-10T01:00:00Z"
 relations:
   - type: applies_to_cohort
     target: ../cohorts/icu-sepsis-admissions.md
@@ -383,9 +406,13 @@ Applies to [icu-sepsis-admissions](../cohorts/icu-sepsis-admissions.md) and is e
 type: PatientCohort
 title: icu-sepsis-admissions
 description: Adult ICU admissions meeting Sepsis-3 SOFA >= 2 diagnostic criteria.
-status: active
+status: stable
+generated:
+  by: team:ehr-analytics
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: clinical-informatics
+  - by: team:clinical-informatics
+    at: "2026-12-10T01:00:00Z"
 ---
 
 # icu-sepsis-admissions
@@ -396,9 +423,17 @@ Inpatient cohort identified from EHR vitals and lab panels under HIPAA de-identi
 type: ClinicalQualityMetric
 title: 30d-sepsis-mortality-rate
 description: Risk-adjusted 30-day in-hospital mortality rate for Sepsis-3 cohort patients.
-status: active
+status: stable
+generated:
+  by: team:quality-outcomes-team
+  at: "2026-12-10T00:00:00Z"
+verified:
+  - by: team:clinical-governance-committee
+    at: "2026-12-10T01:00:00Z"
 sources:
-  - ../cohorts/icu-sepsis-admissions.md
+  - id: sepsis-cohort
+    resource: ../cohorts/icu-sepsis-admissions.md
+    title: ICU Sepsis Admissions Cohort
 ---
 
 # 30d-sepsis-mortality-rate
@@ -408,20 +443,31 @@ Derived from [icu-sepsis-admissions](../cohorts/icu-sepsis-admissions.md) discha
     },
     "financial_risk": {
         "index.md": """---
-okf_version: "0.2"
-id: okf_financial_risk
+okf_version: "0.3"
+---
+
+# Institutional Credit & Liquidity Risk
+
+- [sovereign-cva-limit](limits/sovereign-cva-limit.md)
+- [net-counterparty-ead](metrics/net-counterparty-ead.md)
+- [global-rates-desk](desks/global-rates-desk.md)
+""",
+        "tbox.yaml": """id: okf_financial_risk
 title: Institutional Credit & Liquidity Risk Bundle
 description: Risk limits, counterparty exposures, and regulatory capital metrics.
 types:
   RiskPolicyLimit:
     upper_category: p:PolicyOrStandard
     description: Board-approved risk limit or regulatory threshold.
+    status: stable
   ExposureMetric:
     upper_category: p:MetricOrFinancial
     description: Quantitative counterparty, VaR, or liquidity exposure calculation.
+    status: stable
   TradingDesk:
     upper_category: p:ActorOrOrg
     description: Regulated institutional trading or treasury desk.
+    status: stable
 relations:
   CONSTRAINS_DESK:
     domain_classes: [RiskPolicyLimit]
@@ -431,13 +477,6 @@ relations:
     domain_classes: [RiskPolicyLimit]
     range_classes: [ExposureMetric]
     description: Quantitative exposure metric evaluated against the policy limit.
----
-
-# Institutional Credit & Liquidity Risk
-
-- [sovereign-cva-limit](limits/sovereign-cva-limit.md)
-- [net-counterparty-ead](metrics/net-counterparty-ead.md)
-- [global-rates-desk](desks/global-rates-desk.md)
 """,
         "log.md": """# Knowledge Bundle Change Log
 
@@ -448,9 +487,13 @@ relations:
 type: RiskPolicyLimit
 title: sovereign-cva-limit
 description: Intraday Credit Valuation Adjustment cap for sovereign interest-rate swap counterparties.
-status: active
+status: stable
+generated:
+  by: team:risk-policy-office
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: market-risk-committee
+  - by: team:market-risk-committee
+    at: "2026-12-10T01:00:00Z"
 relations:
   - type: constrains_desk
     target: ../desks/global-rates-desk.md
@@ -466,9 +509,13 @@ Governs [global-rates-desk](../desks/global-rates-desk.md) intraday swaps using 
 type: ExposureMetric
 title: net-counterparty-ead
 description: Netting-set Exposure at Default (SA-CCR) after variation margin collateral haircuts.
-status: active
+status: stable
+generated:
+  by: team:quant-model-dev
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: quant-risk-analytics
+  - by: team:quant-risk-analytics
+    at: "2026-12-10T01:00:00Z"
 ---
 
 # net-counterparty-ead
@@ -479,9 +526,13 @@ Computed across ISDA master netting sets under Basel III SA-CCR rules.
 type: TradingDesk
 title: global-rates-desk
 description: G10 sovereign bonds and interest-rate derivatives market-making desk.
-status: active
+status: stable
+generated:
+  by: team:rates-coo
+  at: "2026-12-10T00:00:00Z"
 verified:
-  by: treasury-compliance
+  - by: team:treasury-compliance
+    at: "2026-12-10T01:00:00Z"
 ---
 
 # global-rates-desk
@@ -491,10 +542,7 @@ Operates under [sovereign-cva-limit](../limits/sovereign-cva-limit.md).
     },
     "enterprise_finance": {
         "index.md": """---
-okf_version: "0.2"
-id: okf_enterprise_finance
-title: Enterprise Finance Multi-Subdomain Bundle
-description: Hierarchical Finance domain ontology spanning Billing and Treasury subdomains.
+okf_version: "0.3"
 ---
 
 # Enterprise Finance Knowledge Bundle
@@ -503,27 +551,56 @@ description: Hierarchical Finance domain ontology spanning Billing and Treasury 
 - [Finance / Billing Subdomain](domains/finance/billing/index.md)
 - [Finance / Treasury Subdomain](domains/finance/treasury/index.md)
 """,
-        "domains/finance/index.md": """---
-okf_version: "0.2"
-domain: finance
-title: Finance Core Domain
-description: Shared corporate finance classes inherited across Billing, Accounting, and Treasury.
+        "tbox.yaml": """id: okf_enterprise_finance
+title: Enterprise Finance Multi-Subdomain Bundle
+description: Hierarchical Finance domain ontology spanning Billing and Treasury subdomains.
 types:
   Customer:
     upper_category: p:ActorOrOrg
+    domain: finance
     description: Legal corporate or institutional customer entity transacting with the enterprise.
     required_properties: [legal_country]
+    status: stable
   SettlementAccount:
     upper_category: p:SystemOrAsset
+    domain: finance
     description: Regulated cash or clearing account receiving settled funds.
+    status: stable
+  CommercialInvoice:
+    upper_category: p:DataOrArtifact
+    domain: finance/billing
+    description: Issued commercial receivable invoice governed by payment terms.
+    status: stable
+  SovereignCounterparty:
+    extends: Customer
+    domain: finance/treasury
+    description: Central bank or sovereign wealth counterparty eligible for repo liquidity facilities.
+    required_properties: [sovereign_rating]
+    status: stable
+  LiquidityFacility:
+    upper_category: p:PolicyOrStandard
+    domain: finance/treasury
+    description: Committed intraday repo or central-bank collateralized liquidity line.
+    status: stable
 relations:
   SETTLES_TO_ACCOUNT:
+    domain: finance
     domain_classes: [Customer]
     range_classes: [SettlementAccount]
     description: Default cash clearing account assigned to a customer or counterparty.
----
-
-# Finance Core Domain
+  BILLED_TO_CUSTOMER:
+    domain: finance/billing
+    domain_classes: [CommercialInvoice]
+    range_classes: [Customer]
+    description: Links a commercial invoice to the billed customer account.
+    is_functional: true
+  BACKED_BY_FACILITY:
+    domain: finance/treasury
+    domain_classes: [SovereignCounterparty]
+    range_classes: [LiquidityFacility]
+    description: Intraday liquidity facility backing sovereign settlement obligations.
+""",
+        "domains/finance/index.md": """# Finance Core Domain
 
 Parent domain for [billing](billing/index.md) and [treasury](treasury/index.md).
 - [euroclear-main-account](accounts/euroclear-main-account.md)
@@ -533,33 +610,20 @@ type: SettlementAccount
 domain: finance
 title: euroclear-main-account
 description: Primary EUR institutional clearing account at Euroclear Brussels.
-status: active
+status: stable
+generated:
+  by: team:treasury-ops
+  at: "2026-12-11T00:00:00Z"
 verified:
-  by: corporate-finance-ops
+  - by: team:corporate-finance-ops
+    at: "2026-12-11T01:00:00Z"
 ---
 
 # euroclear-main-account
 
 Primary EUR settlement account shared across enterprise billing and sovereign treasury operations.
 """,
-        "domains/finance/billing/index.md": """---
-okf_version: "0.2"
-domain: finance/billing
-title: Commercial Billing Subdomain
-description: Enterprise invoicing and commercial accounts receivable.
-types:
-  CommercialInvoice:
-    upper_category: p:DataOrArtifact
-    description: Issued commercial receivable invoice governed by payment terms.
-relations:
-  BILLED_TO_CUSTOMER:
-    domain_classes: [CommercialInvoice]
-    range_classes: [Customer]
-    description: Links a commercial invoice to the billed customer account.
-    is_functional: true
----
-
-# Commercial Billing Subdomain
+        "domains/finance/billing/index.md": """# Commercial Billing Subdomain
 
 - [acme-emea-corp](customers/acme-emea-corp.md)
 - [inv-2026-8840](invoices/inv-2026-8840.md)
@@ -570,9 +634,13 @@ domain: finance/billing
 title: acme-emea-corp
 description: Commercial EMEA enterprise SaaS customer billed quarterly in EUR.
 legal_country: "DE"
-status: active
+status: stable
+generated:
+  by: team:ar-specialist
+  at: "2026-12-11T00:00:00Z"
 verified:
-  by: billing-operations
+  - by: team:billing-operations
+    at: "2026-12-11T01:00:00Z"
 relations:
   - type: settles_to_account
     target: ../../accounts/euroclear-main-account.md
@@ -587,9 +655,13 @@ type: CommercialInvoice
 domain: finance/billing
 title: inv-2026-8840
 description: Q4 enterprise platform subscription invoice for acme-emea-corp.
-status: active
+status: stable
+generated:
+  by: team:ar-specialist
+  at: "2026-12-11T00:00:00Z"
 verified:
-  by: billing-operations
+  - by: team:billing-operations
+    at: "2026-12-11T01:00:00Z"
 relations:
   - type: billed_to_customer
     target: ../customers/acme-emea-corp.md
@@ -599,27 +671,7 @@ relations:
 
 Issued to [acme-emea-corp](../customers/acme-emea-corp.md) on Net-30 terms.
 """,
-        "domains/finance/treasury/index.md": """---
-okf_version: "0.2"
-domain: finance/treasury
-title: Institutional Treasury & Liquidity Subdomain
-description: Specializes Finance Customer into SovereignCounterparty with intraday repo liquidity facilities.
-types:
-  SovereignCounterparty:
-    extends: Customer
-    description: Central bank or sovereign wealth counterparty eligible for repo liquidity facilities.
-    required_properties: [sovereign_rating]
-  LiquidityFacility:
-    upper_category: p:PolicyOrStandard
-    description: Committed intraday repo or central-bank collateralized liquidity line.
-relations:
-  BACKED_BY_FACILITY:
-    domain_classes: [SovereignCounterparty]
-    range_classes: [LiquidityFacility]
-    description: Intraday liquidity facility backing sovereign settlement obligations.
----
-
-# Institutional Treasury & Liquidity Subdomain
+        "domains/finance/treasury/index.md": """# Institutional Treasury & Liquidity Subdomain
 
 - [nordic-sovereign-fund](counterparties/nordic-sovereign-fund.md)
 - [ecb-intraday-repo-line](facilities/ecb-intraday-repo-line.md)
@@ -631,9 +683,13 @@ title: nordic-sovereign-fund
 description: AAA-rated sovereign wealth counterparty settling repo trades in EUR.
 legal_country: "NO"
 sovereign_rating: AAA
-status: active
+status: stable
+generated:
+  by: team:repo-desk
+  at: "2026-12-11T00:00:00Z"
 verified:
-  by: treasury-risk-committee
+  - by: team:treasury-risk-committee
+    at: "2026-12-11T01:00:00Z"
 relations:
   - type: settles_to_account
     target: ../../accounts/euroclear-main-account.md
@@ -651,9 +707,13 @@ type: LiquidityFacility
 domain: finance/treasury
 title: ecb-intraday-repo-line
 description: EUR 500M collateralized intraday repo liquidity line with Eurosystem counterparties.
-status: active
+status: stable
+generated:
+  by: team:liquidity-management
+  at: "2026-12-11T00:00:00Z"
 verified:
-  by: group-treasurer
+  - by: team:group-treasurer
+    at: "2026-12-11T01:00:00Z"
 ---
 
 # ecb-intraday-repo-line
@@ -666,20 +726,160 @@ Provides intraday collateralized liquidity for [nordic-sovereign-fund](../counte
 - Added hierarchical `finance`, `finance/billing`, and `finance/treasury` OKF domain bundle.
 """,
     },
+    "fibo_iso20022_payments": {
+        "index.md": """---
+okf_version: "0.3"
+---
+
+# FIBO & ISO 20022 Enterprise Payments Standard Seed Bundle
+
+- [sepa-instant-credit-transfer](messages/sepa-instant-credit-transfer.md)
+- [clearing-settlement-mechanism](clearing/clearing-settlement-mechanism.md)
+- [beneficiary-financial-institution](institutions/beneficiary-financial-institution.md)
+""",
+        "tbox.yaml": """id: okf_fibo_iso20022_payments
+domain: finance/payments
+title: FIBO & ISO 20022 Enterprise Payments Ontology Seed
+description: Standard ISO 20022 & FIBO financial entities, payment instructions, clearing systems, and accounts.
+types:
+  FinancialInstitution:
+    upper_category: p:ActorOrOrg
+    domain: finance/payments
+    description: Regulated credit institution, BIC/LEI participant, or clearing member (FIBO FinancialInstitution / ISO 20022 Agent).
+    synonyms: [DepositoryInstitution, ClearingAgent, CreditorAgent, DebtorAgent]
+    required_properties: [bic_or_lei]
+    status: stable
+  PaymentInstruction:
+    upper_category: p:ProcessOrEvent
+    domain: finance/payments
+    description: ISO 20022 payment initiation or interbank credit transfer message (pacs.008 / pain.001).
+    synonyms: [CreditTransferInstruction, Iso20022Message, WireTransfer]
+    status: stable
+  ClearingSystem:
+    upper_category: p:SystemOrAsset
+    domain: finance/payments
+    description: Real-time gross settlement (RTGS) or ACH clearing and settlement mechanism (ISO 20022 ClearingSystemIdentification).
+    synonyms: [SettlementNetwork, RtgsSystem, ClearingHouse]
+    status: stable
+  CashAccount:
+    upper_category: p:SystemOrAsset
+    domain: finance/payments
+    description: IBAN/BBAN deposit, settlement, or nostro/vostro cash account (FIBO DepositAccount / ISO 20022 CashAccount).
+    synonyms: [DepositAccount, NostroAccount, IbanAccount]
+    status: stable
+  PartyRole:
+    upper_category: p:ActorOrOrg
+    domain: finance/payments
+    description: Legal debtor, ultimate debtor, creditor, or counterparty role in a financial contract (FIBO PartyInRole).
+    synonyms: [Debtor, Creditor, CounterpartyRole]
+    status: stable
+relations:
+  CLEARED_THROUGH:
+    domain: finance/payments
+    domain_classes: [PaymentInstruction]
+    range_classes: [ClearingSystem]
+    description: Routes an ISO 20022 payment instruction through a clearing and settlement mechanism.
+    is_functional: true
+  SETTLED_BY_AGENT:
+    domain: finance/payments
+    domain_classes: [PaymentInstruction]
+    range_classes: [FinancialInstitution]
+    description: Links a payment instruction to the instructing or instructed financial institution.
+  CREDITS_ACCOUNT:
+    domain: finance/payments
+    domain_classes: [PaymentInstruction]
+    range_classes: [CashAccount]
+    description: Target beneficiary cash account credited upon settlement.
+""",
+        "log.md": """# Knowledge Bundle Change Log
+
+## 2026-12-23
+- Published standard FIBO + ISO 20022 payments ontology seed bundle (OKF v0.3).
+""",
+        "messages/sepa-instant-credit-transfer.md": """---
+type: PaymentInstruction
+domain: finance/payments
+title: sepa-instant-credit-transfer
+description: ISO 20022 pacs.008 SCT Inst EUR real-time credit transfer settled within 10 seconds.
+status: stable
+generated:
+  by: team:iso20022-standards-council
+  at: "2026-12-23T00:00:00Z"
+verified:
+  - by: team:payments-architecture-board
+    at: "2026-12-23T01:00:00Z"
+relations:
+  - type: cleared_through
+    target: ../clearing/clearing-settlement-mechanism.md
+  - type: settled_by_agent
+    target: ../institutions/beneficiary-financial-institution.md
+---
+
+# sepa-instant-credit-transfer
+
+ISO 20022 `pacs.008.001.08` credit transfer cleared via
+[clearing-settlement-mechanism](../clearing/clearing-settlement-mechanism.md) to
+[beneficiary-financial-institution](../institutions/beneficiary-financial-institution.md).
+""",
+        "clearing/clearing-settlement-mechanism.md": """---
+type: ClearingSystem
+domain: finance/payments
+title: clearing-settlement-mechanism
+description: Eurosystem TIPS / EBA RT1 instant clearing and settlement mechanism.
+status: stable
+generated:
+  by: team:iso20022-standards-council
+  at: "2026-12-23T00:00:00Z"
+verified:
+  - by: team:payments-architecture-board
+    at: "2026-12-23T01:00:00Z"
+---
+
+# clearing-settlement-mechanism
+
+Provides 24/7/365 central-bank money finality for [sepa-instant-credit-transfer](../messages/sepa-instant-credit-transfer.md).
+""",
+        "institutions/beneficiary-financial-institution.md": """---
+type: FinancialInstitution
+domain: finance/payments
+title: beneficiary-financial-institution
+description: Regulated Eurozone creditor agent participating in SEPA Instant clearing.
+bic_or_lei: DEUTDEFFXXX
+status: stable
+generated:
+  by: team:iso20022-standards-council
+  at: "2026-12-23T00:00:00Z"
+verified:
+  - by: team:payments-architecture-board
+    at: "2026-12-23T01:00:00Z"
+---
+
+# beneficiary-financial-institution
+
+Receives settled funds via [clearing-settlement-mechanism](../clearing/clearing-settlement-mechanism.md).
+""",
+    },
 }
 
 
 def list_builtin_okf_bundles() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for b_id, files in sorted(BUILTIN_OKF_BUNDLES.items()):
-        fm, _ = _split_frontmatter(files.get("index.md", ""), "index.md")
+        fm, body = _split_frontmatter(files.get("index.md", ""), "index.md")
+        tbox_meta: dict[str, Any] = {}
+        if "tbox.yaml" in files:
+            loaded_tb = yaml.load(files["tbox.yaml"], Loader=_NoAliasSafeLoader)  # noqa: S506
+            if isinstance(loaded_tb, dict):
+                tbox_meta = loaded_tb
+        heading_match = _MD_HEADING_RE.search(body or "")
+        fallback_title = heading_match.group(2).strip() if heading_match else b_id
         out.append(
             {
                 "bundle_id": b_id,
-                "okf_version": str((fm or {}).get("okf_version", "0.2")),
-                "title": str((fm or {}).get("title", b_id)),
-                "description": str((fm or {}).get("description", "")),
-                "file_count": len(files),
+                "okf_version": str((fm or {}).get("okf_version", "0.3")),
+                "title": str(tbox_meta.get("title") or (fm or {}).get("title") or fallback_title),
+                "description": str(tbox_meta.get("description") or (fm or {}).get("description") or ""),
+                "file_count": sum(1 for k in files if k.lower().endswith(".md")),
             }
         )
     return out
@@ -785,7 +985,10 @@ def _extract_zip_markdown_files(zip_bytes: bytes) -> dict[str, str]:
             norm = _normalize_bundle_path(zinfo.filename)
             if norm.startswith("__MACOSX/") or norm.endswith("/.DS_Store") or norm == ".DS_Store":
                 continue
-            if not norm.lower().endswith(".md"):
+            if not (
+                norm.lower().endswith(".md")
+                or posixpath.basename(norm).lower() == "tbox.yaml"
+            ):
                 continue
             remaining = MAX_OKF_BUNDLE_BYTES - total_uncompressed
             with zf.open(zinfo, "r") as fp:
@@ -805,7 +1008,11 @@ def _extract_zip_markdown_files(zip_bytes: bytes) -> dict[str, str]:
 
 
 def _strip_common_root_dir(files: dict[str, str]) -> dict[str, str]:
-    normed = {_normalize_bundle_path(k): v for k, v in files.items() if k.lower().endswith(".md")}
+    normed = {
+        _normalize_bundle_path(k): v
+        for k, v in files.items()
+        if k.lower().endswith(".md") or posixpath.basename(k).lower() == "tbox.yaml"
+    }
     if not normed or "index.md" in normed:
         return normed
     top_prefixes = {p.split("/", 1)[0] for p in normed if "/" in p}
@@ -860,7 +1067,7 @@ def _resolve_upper_category(raw_cat: Any, class_name: str) -> UpperOntologyCateg
 
 def _is_reserved_okf_file(rel_path: str) -> bool:
     base = posixpath.basename(rel_path).lower()
-    return base in {"index.md", "log.md"}
+    return base in {"index.md", "log.md", "tbox.yaml"}
 
 
 def _concept_key_from_path(rel_path: str) -> str:
@@ -1088,7 +1295,7 @@ def compile_okf_bundle(
             existing_by_bundle_path[(b_id_prop, p_key)] = ex_ent
             existing_by_bundle_path.setdefault((b_id_prop, posixpath.basename(p_key)), ex_ent)
 
-    # 1. Inspect root `index.md`, nested `<domain>/<subdomain>/index.md` maps, and `log.md`
+    # 1. Inspect root `index.md`, optional `tbox.yaml` sidecar, nested `<domain>/<subdomain>/index.md` maps, and `log.md`
     index_paths = sorted(
         [p for p in files if posixpath.basename(p).lower() == "index.md"],
         key=lambda p: (0 if p == "index.md" else 1, p.count("/"), p),
@@ -1098,15 +1305,44 @@ def compile_okf_bundle(
         parsed_idx, _ = _split_frontmatter(files["index.md"], "index.md")
         root_index_fm = parsed_idx or {}
 
-    okf_version = str(root_index_fm.get("okf_version") or root_index_fm.get("version") or "0.2").strip()
+    tbox_sidecar: dict[str, Any] = {}
+    if "tbox.yaml" in files:
+        try:
+            loaded_tb = yaml.load(files["tbox.yaml"], Loader=_NoAliasSafeLoader)  # noqa: S506
+        except (yaml.YAMLError, RecursionError, ValueError) as exc:
+            raise ValueError(f"Invalid YAML in 'tbox.yaml': {str(exc)[:200]}") from exc
+        if loaded_tb is not None and not isinstance(loaded_tb, dict):
+            raise ValueError("'tbox.yaml' must be a YAML mapping/object.")
+        tbox_sidecar = loaded_tb or {}
+
+    okf_version = str(
+        root_index_fm.get("okf_version")
+        or root_index_fm.get("version")
+        or tbox_sidecar.get("okf_version")
+        or "0.3"
+    ).strip()
     bundle_id = (
         bundle_id_override.strip()
-        or str(root_index_fm.get("id") or root_index_fm.get("bundle_id") or "").strip()
+        or str(
+            tbox_sidecar.get("id")
+            or tbox_sidecar.get("bundle_id")
+            or root_index_fm.get("id")
+            or root_index_fm.get("bundle_id")
+            or ""
+        ).strip()
         or f"okf_{kb_id}"
     )
-    bundle_title = str(root_index_fm.get("title") or bundle_id).strip()
+    bundle_title = str(
+        tbox_sidecar.get("title") or root_index_fm.get("title") or bundle_id
+    ).strip()
     root_domain = normalize_domain_path(
-        str(root_index_fm.get("domain") or root_index_fm.get("domain_path") or norm_domain_override)
+        str(
+            tbox_sidecar.get("domain")
+            or tbox_sidecar.get("domain_path")
+            or root_index_fm.get("domain")
+            or root_index_fm.get("domain_path")
+            or norm_domain_override
+        )
     )
 
     log_entries = 0
@@ -1118,6 +1354,8 @@ def compile_okf_bundle(
     discovered_domains: set[str] = {root_domain} if root_domain else set()
     dir_to_domain: dict[str, str] = {}
     parsed_indexes: list[tuple[str, str, dict[str, Any]]] = []
+    if tbox_sidecar:
+        parsed_indexes.append(("tbox.yaml", root_domain, tbox_sidecar))
     pending_extends: list[tuple[str, str, bool]] = []
     subclass_relations_induced = 0
 
@@ -1139,6 +1377,7 @@ def compile_okf_bundle(
             discovered_domains.add(idx_dom)
         parsed_indexes.append((idx_path, idx_dom, idx_fm))
 
+    for _decl_path, idx_dom, idx_fm in parsed_indexes:
         raw_types_decl = idx_fm.get("types")
         if isinstance(raw_types_decl, dict):
             for raw_tname, tspec in raw_types_decl.items():
@@ -1167,13 +1406,13 @@ def compile_okf_bundle(
                 cls_dom = normalize_domain_path(str(spec.get("domain") or idx_dom or ""))
                 if cls_dom:
                     discovered_domains.add(cls_dom)
-                raw_stat = str(spec.get("status", "active")).strip().lower()
+                raw_stat = str(spec.get("status", "stable")).strip().lower()
                 c_status = (
                     OntologyStatus.DEPRECATED
                     if raw_stat == "deprecated"
                     else (
                         OntologyStatus.QUARANTINED_CANDIDATE
-                        if raw_stat in {"draft", "candidate"}
+                        if raw_stat in {"draft", "candidate", "review", "experimental"}
                         else OntologyStatus.APPROVED
                     )
                 )
@@ -1287,13 +1526,39 @@ def compile_okf_bundle(
         else:
             file_acls = list(base_acls)
 
-        raw_status = str(fm.get("status", "active")).strip().lower()
-        has_verified = bool(fm.get("verified"))
-        has_generated = bool(fm.get("generated"))
+        raw_status = str(fm.get("status", "stable")).strip().lower()
+        gen_block = fm.get("generated")
+        gen_by = str(gen_block.get("by") or "").strip() if isinstance(gen_block, dict) else ""
+        gen_at = str(gen_block.get("at") or "").strip() if isinstance(gen_block, dict) else ""
+        raw_ver = fm.get("verified")
+        ver_entries = (
+            raw_ver
+            if isinstance(raw_ver, list)
+            else ([raw_ver] if isinstance(raw_ver, dict) else [])
+        )
+        has_verified = False
+        gen_ts_i = _parse_okf_utc_timestamp(gen_at) if gen_at else None
+        for ve in ver_entries:
+            if not isinstance(ve, dict):
+                continue
+            v_by = str(ve.get("by") or "").strip()
+            v_at = str(ve.get("at") or "").strip()
+            if not v_by:
+                continue
+            # OKF v0.3 rule: self-verification by the same generator or stale verification (< generated.at) does not count
+            if gen_by and v_by == gen_by:
+                continue
+            if gen_ts_i is not None and v_at:
+                v_ts_i = _parse_okf_utc_timestamp(v_at)
+                if v_ts_i is None or v_ts_i < gen_ts_i:
+                    continue
+            has_verified = True
+            break
+        has_generated = bool(gen_block)
         if raw_status == "deprecated":
             ent_status = OntologyStatus.DEPRECATED
             conf = 0.90
-        elif raw_status in {"draft", "candidate"} or (
+        elif raw_status in {"draft", "candidate", "review", "experimental"} or (
             quarantine_unverified_generated and has_generated and not has_verified
         ):
             ent_status = OntologyStatus.QUARANTINED_CANDIDATE
@@ -1542,13 +1807,24 @@ def compile_okf_bundle(
                 if resolved.get("is_cross_bundle"):
                     cross_bundle_links += 1
 
-        # 3b. OKF v0.2 `sources:` lineage list
+        # 3b. OKF v0.2 / v0.3 `sources:` lineage list (strings or `{id, resource, title}` mappings)
         raw_sources = fm.get("sources")
         if isinstance(raw_sources, list):
-            for src_ref in raw_sources:
-                if not isinstance(src_ref, str) or not src_ref.strip():
+            for src_entry in raw_sources:
+                if isinstance(src_entry, dict):
+                    src_ref = str(
+                        src_entry.get("resource")
+                        or src_entry.get("path")
+                        or src_entry.get("target")
+                        or ""
+                    ).strip()
+                elif isinstance(src_entry, str):
+                    src_ref = src_entry.strip()
+                else:
                     continue
-                if src_ref.strip().lower().startswith("okf://"):
+                if not src_ref:
+                    continue
+                if src_ref.lower().startswith("okf://"):
                     resolved_src = _resolve_cross_bundle_okf_target(
                         raw_target=src_ref,
                         current_bundle_id=bundle_id,
@@ -1567,7 +1843,7 @@ def compile_okf_bundle(
                         subj_cls,
                         resolved_src["class_name"],
                         conf,
-                        "OKF v0.2 `sources` lineage dependency.",
+                        "OKF v0.3 `sources` lineage dependency.",
                         dom_path=c_dom,
                     )
                     _record_triple(
@@ -1588,7 +1864,7 @@ def compile_okf_bundle(
                     if resolved_src.get("is_cross_bundle"):
                         cross_bundle_links += 1
                 else:
-                    m_res = _RESOURCE_TABLE_FQN_RE.match(src_ref.strip())
+                    m_res = _RESOURCE_TABLE_FQN_RE.match(src_ref)
                     if m_res:
                         tbl_fqn = m_res.group(1)
                         _ensure_relation(
@@ -1596,7 +1872,7 @@ def compile_okf_bundle(
                             subj_cls,
                             "DataTable",
                             conf,
-                            "OKF v0.2 `sources` physical table lineage.",
+                            "OKF v0.3 `sources` physical table lineage.",
                             dom_path=c_dom,
                         )
                         triples.append(
@@ -1612,10 +1888,10 @@ def compile_okf_bundle(
                         )
                         cross_plane_bridges += 1
                         relationships_resolved += 1
-                    elif src_ref.strip().lower().startswith("okf://") or not re.match(
-                        r"^[a-z][a-z0-9+.-]*://", src_ref.strip(), re.I
+                    elif src_ref.lower().startswith("okf://") or not re.match(
+                        r"^[a-z][a-z0-9+.-]*://", src_ref, re.I
                     ):
-                        unresolved_links.append(f"{rel_path} -> {src_ref.strip()}")
+                        unresolved_links.append(f"{rel_path} -> {src_ref}")
 
         # 3c. OKF `resource:` URI bridge to physical warehouse `DataTable`
         raw_resource = fm.get("resource")
@@ -1816,6 +2092,144 @@ def _scrub_hidden_fqns(text: str, hidden_fqns: set[str]) -> str:
     return out
 
 
+def _parse_okf_utc_timestamp(raw: Any) -> float | None:
+    """Parses ISO-8601 timestamps (with timezone offsets, 'Z', or date-only YYYY-MM-DD) into UTC epoch seconds."""
+    from datetime import date, datetime, timezone
+
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc).timestamp()
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            d = date.fromisoformat(s)
+            return datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).timestamp()
+
+
+def _extract_current_verification(
+    ent: KGEntityNode,
+    generated_by: str,
+    generated_at: str,
+    hidden_names: set[str],
+) -> list[dict[str, str]]:
+    """
+    Returns independent OKF v0.3 `verified` records ONLY when stored entries carry BOTH non-empty
+    `by` and `at`, copying actors verbatim (never rewriting tool actors to `human:`), never filling
+    missing `at`, and comparing parsed UTC timestamps (`verified.at >= generated.at`).
+    """
+    self_actors = {
+        "enterprise-kg-ontology-fabric",
+        "agent:enterprise-kg-ontology-fabric",
+        generated_by,
+    }
+    raw_ver = ent.properties.get("verified")
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw_ver, list):
+        candidates.extend(x for x in raw_ver if isinstance(x, dict))
+    elif isinstance(raw_ver, dict):
+        candidates.append(raw_ver)
+
+    gen_ts = _parse_okf_utc_timestamp(generated_at)
+    out: list[dict[str, str]] = []
+    seen_by: set[tuple[str, str]] = set()
+    for item in candidates:
+        v_by = str(item.get("by") or "").strip()
+        v_at = str(item.get("at") or "").strip()
+        if not v_by or not v_at:
+            continue
+        if v_by in self_actors or v_by.startswith("enterprise-kg-ontology-fabric/") or any(
+            h in v_by for h in hidden_names
+        ):
+            continue
+        v_ts = _parse_okf_utc_timestamp(v_at)
+        if v_ts is None:
+            continue
+        if gen_ts is not None and v_ts < gen_ts:
+            continue
+        dedup_k = (v_by, v_at)
+        if dedup_k in seen_by:
+            continue
+        seen_by.add(dedup_k)
+        out.append({"by": v_by, "at": v_at})
+    return out
+
+
+def _build_concept_sources(
+    ent: KGEntityNode,
+    evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None,
+    kb_allow: set[str] | None,
+    hidden_names: set[str],
+) -> list[dict[str, str]]:
+    """Builds OKF v0.3 `sources:` provenance entries (`[{id, resource, title}]`)."""
+    sources: list[dict[str, str]] = []
+    seen_res: set[str] = set()
+
+    raw_res = str(ent.properties.get("resource") or "").strip()
+    if raw_res and not any(h in raw_res for h in hidden_names):
+        seen_res.add(raw_res)
+        sources.append(
+            {
+                "id": _slugify_segment(ent.canonical_name)[:40] + "-resource",
+                "resource": raw_res,
+                "title": f"Physical resource for {ent.canonical_name}",
+            }
+        )
+
+    if evidence_chunks_by_id:
+        for cid in ent.source_chunk_ids:
+            chk = evidence_chunks_by_id.get(cid)
+            if chk is None:
+                continue
+            if kb_allow is not None and chk.kb_id not in kb_allow:
+                continue
+            res_uri = f"kb://{chk.kb_id}/{chk.doc_id}"
+            if res_uri in seen_res or any(h in res_uri for h in hidden_names):
+                continue
+            seen_res.add(res_uri)
+            sources.append(
+                {
+                    "id": _slugify_segment(f"{chk.kb_id}-{chk.doc_id}")[:48],
+                    "resource": res_uri,
+                    "title": _scrub_hidden_fqns(f"{chk.kb_id} document {chk.doc_id}", hidden_names),
+                }
+            )
+            if len(sources) >= 4:
+                break
+
+    if not sources:
+        for kid in ent.source_kb_ids:
+            if kb_allow is not None and kid not in kb_allow:
+                continue
+            res_uri = f"kb://{kid}"
+            if res_uri in seen_res or any(h in res_uri for h in hidden_names):
+                continue
+            seen_res.add(res_uri)
+            sources.append(
+                {
+                    "id": _slugify_segment(f"kb-{kid}")[:48],
+                    "resource": res_uri,
+                    "title": f"Knowledge base {kid}",
+                }
+            )
+            if len(sources) >= 4:
+                break
+    return sources
+
+
 def export_okf_bundle_files(
     tenant_id: str,
     tbox: EnterpriseCompiledTBox,
@@ -1828,15 +2242,22 @@ def export_okf_bundle_files(
     kb_domain_by_id: dict[str, str] | None = None,
     evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None,
     topic_clusters: Sequence[Any] | None = None,
+    include_columns_as_files: bool = False,
 ) -> dict[str, str]:
     """
-    Exports a tenant's ABAC-visible TBox classes/relations, Knowledge Graph entities,
+    Exports a tenant's ABAC-visible TBox classes/relations, Knowledge Graph business concepts,
     active relationships, optional `pgvector` evidence passages + topic clusters, and
-    governance audit trail into a portable OKF v0.2 Markdown bundle.
+    governance audit trail into a strict **OKF v0.3** compliant Markdown bundle.
 
-    Supports hierarchical `Domain -> Subdomain` layout (`domains/<domain>/<subdomain>/<class>/<entity>.md`
-    with progressive-disclosure `domains/<domain>/index.md` maps) and scoped `KB -> OKF` conversion
-    via `kb_ids` and `domain_prefix`.
+    OKF v0.3 compliance guarantees:
+      - Root `index.md` carries ONLY `okf_version: "0.3"` frontmatter; nested `domains/.../index.md`
+        and `log.md` carry zero YAML frontmatter.
+      - Concept `status` uses `stable | draft | deprecated` (never non-standard `active`).
+      - Provenance emits `generated: {by, at}` and `sources: [{id, resource, title}]`, and NEVER
+        self-stamps `verified:` (emitting `verified:` strictly for current human/steward approvals).
+      - By default (`include_columns_as_files=False`), `DataColumn` nodes are folded into a Markdown
+        schema breakdown table inside their parent `DataTable` concept file rather than creating one
+        file per SQL column.
     """
     acl_visible_entities = {
         eid: ent
@@ -1855,6 +2276,23 @@ def export_okf_bundle_files(
     kb_allow = {str(k).strip() for k in kb_ids if str(k).strip()} if kb_ids else None
     norm_dom_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
 
+    # Fold `DataColumn` entities attached via `HAS_COLUMN` into parent `DataTable` Markdown tables
+    columns_by_table_eid: dict[str, list[tuple[KGEntityNode, dict[str, Any]]]] = {}
+    if not include_columns_as_files:
+        for edge in active_edges:
+            if (
+                edge.t_invalid == "ACTIVE"
+                and edge.predicate == "HAS_COLUMN"
+                and edge.source_entity_id in acl_visible_entities
+                and edge.target_entity_id in acl_visible_entities
+                and _is_acl_visible(edge.acl_groups, caller_acl_groups)
+            ):
+                tgt_col = acl_visible_entities[edge.target_entity_id]
+                if tgt_col.ontology_class == "DataColumn":
+                    columns_by_table_eid.setdefault(edge.source_entity_id, []).append(
+                        (tgt_col, dict(edge.qualifiers or {}))
+                    )
+
     def _effective_entity_domain(ent: KGEntityNode) -> str:
         if ent.domain_path and ent.domain_path not in {"general", "okf_bundle"}:
             return ent.domain_path
@@ -1870,6 +2308,8 @@ def export_okf_bundle_files(
     eff_domain_by_eid: dict[str, str] = {}
     visible_entities: dict[str, KGEntityNode] = {}
     for eid, ent in acl_visible_entities.items():
+        if not include_columns_as_files and ent.ontology_class == "DataColumn":
+            continue
         if kb_allow is not None and not (set(ent.source_kb_ids) & kb_allow):
             continue
         edom = _effective_entity_domain(ent)
@@ -1915,7 +2355,17 @@ def export_okf_bundle_files(
     files: dict[str, str] = {}
     entries_by_class: dict[str, list[tuple[str, str, str]]] = {}
     entries_by_domain: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
-    internal_prop_keys = {"okf_path", "okf_bundle_id", "domain_path"}
+    internal_prop_keys = {
+        "okf_path",
+        "okf_bundle_id",
+        "domain_path",
+        "status",
+        "verified",
+        "generated",
+        "sources",
+        "steward_verified_by",
+        "steward_verified_at",
+    }
 
     for eid, ent in sorted(
         visible_entities.items(), key=lambda kv: (kv[1].ontology_class, kv[1].canonical_name)
@@ -1956,7 +2406,11 @@ def export_okf_bundle_files(
             fm_dict["domain"] = edom
         fm_dict["title"] = ent.canonical_name
         fm_dict["description"] = clean_desc or f"{ent.ontology_class} concept '{ent.canonical_name}'."
-        fm_dict["status"] = "active" if ent.governance_bucket == OntologyStatus.APPROVED else "draft"
+        fm_dict["status"] = (
+            "stable"
+            if ent.governance_bucket == OntologyStatus.APPROVED
+            else ("deprecated" if ent.governance_bucket == OntologyStatus.DEPRECATED else "draft")
+        )
 
         safe_aliases = [
             a
@@ -1972,8 +2426,31 @@ def export_okf_bundle_files(
                 continue
             if isinstance(pv, (str, int, float, bool, list, dict)):
                 fm_dict[pk] = pv
-        if ent.governance_bucket == OntologyStatus.APPROVED:
-            fm_dict["verified"] = {"by": "enterprise-kg-ontology-fabric", "at": ent.updated_at}
+
+        from . import __version__
+
+        raw_gen = ent.properties.get("generated")
+        if (
+            isinstance(raw_gen, dict)
+            and str(raw_gen.get("by") or "").strip()
+            and str(raw_gen.get("at") or "").strip()
+            and not any(h in str(raw_gen.get("by") or "") for h in hidden_names)
+        ):
+            gen_by = str(raw_gen["by"]).strip()
+            gen_at = str(raw_gen["at"]).strip()
+        else:
+            gen_by = f"enterprise-kg-ontology-fabric/{__version__}"
+            gen_at = str(ent.updated_at or utc_now_iso()).strip()
+        fm_dict["generated"] = {"by": gen_by, "at": gen_at}
+
+        sources_list = _build_concept_sources(ent, evidence_chunks_by_id, kb_allow, hidden_names)
+        if sources_list:
+            fm_dict["sources"] = sources_list
+
+        current_ver = _extract_current_verification(ent, gen_by, gen_at, hidden_names)
+        if current_ver:
+            fm_dict["verified"] = current_ver
+
         if fm_relations:
             fm_dict["relations"] = fm_relations
 
@@ -1983,6 +2460,30 @@ def export_okf_bundle_files(
             "",
             clean_desc or f"`{ent.canonical_name}` is a `{ent.ontology_class}` ({ent.upper_category.value}).",
         ]
+        col_items = columns_by_table_eid.get(eid)
+        if col_items:
+            col_table_lines = [
+                "",
+                "## Schema Columns",
+                "",
+                "| Column | Data Type | Key / Notes |",
+                "| --- | --- | --- |",
+            ]
+            for col_ent, col_q in sorted(col_items, key=lambda pair: pair[0].canonical_name):
+                short_col = col_ent.canonical_name.rsplit(".", 1)[-1]
+                dtype = str(
+                    col_q.get("data_type") or col_ent.properties.get("data_type") or "STRING"
+                )
+                flags: list[str] = []
+                if col_q.get("is_primary_key") or col_ent.properties.get("is_primary_key"):
+                    flags.append("PK")
+                if col_q.get("is_foreign_key") or col_ent.properties.get("is_foreign_key"):
+                    flags.append("FK")
+                col_note = _scrub_hidden_fqns(col_ent.summary, hidden_names)[:120]
+                note_cell = ", ".join(flags + ([col_note] if col_note else [])) or "-"
+                col_table_lines.append(f"| `{short_col}` | `{dtype}` | {note_cell} |")
+            body_sections.extend(col_table_lines)
+
         if prose_rel_lines:
             body_sections.extend(["", "## Relationships", "", *prose_rel_lines])
 
@@ -2009,7 +2510,7 @@ def export_okf_bundle_files(
                         loc_badge = f" ({', '.join(loc_parts)})" if loc_parts else ""
                         tgt_lbl = visible_entities[edge.target_entity_id].canonical_name
                         ev_lines.append(
-                            f"> **[Verified `{edge.predicate}` -> `{tgt_lbl}`{loc_badge}]**: {snip}"
+                            f"> **[Quote-Grounded `{edge.predicate}` -> `{tgt_lbl}`{loc_badge}]**: {snip}"
                         )
                 if len(ev_lines) >= 3:
                     break
@@ -2089,9 +2590,18 @@ def export_okf_bundle_files(
                 t_fm["domain"] = cl_dom
             t_fm["title"] = f"Topic: {cl_label}"
             t_fm["description"] = cl_summary or f"Vector passage topic cluster from KB '{cl_kb}'."
-            t_fm["status"] = "active"
+            t_fm["status"] = "draft"
             t_fm["source_kb_id"] = cl_kb
             t_fm["cluster_size"] = int(getattr(cl, "size", 0) or 0)
+            t_fm["generated"] = {"by": "agent:enterprise-kg-ontology-fabric", "at": utc_now_iso()}
+            if cl_kb:
+                t_fm["sources"] = [
+                    {
+                        "id": _slugify_segment(f"kb-{cl_kb}")[:48],
+                        "resource": f"kb://{cl_kb}",
+                        "title": f"Knowledge base {cl_kb}",
+                    }
+                ]
             if t_rels:
                 t_fm["relations"] = t_rels
             t_yaml = yaml.safe_dump(t_fm, sort_keys=False, allow_unicode=True).strip()
@@ -2127,7 +2637,7 @@ def export_okf_bundle_files(
             "description": _scrub_hidden_fqns(cdef.description, hidden_names),
             "synonyms": [s for s in cdef.synonyms if not any(h in s for h in hidden_names)],
             "required_properties": list(cdef.required_properties),
-            "status": "active" if cdef.status == OntologyStatus.APPROVED else "draft",
+            "status": "stable" if cdef.status == OntologyStatus.APPROVED else "draft",
         }
         if cdef.domain_path:
             t_entry["domain"] = cdef.domain_path
@@ -2159,7 +2669,7 @@ def export_okf_bundle_files(
             r_entry["domain"] = rdef.domain_path
         relations_export[rname] = r_entry
 
-    # Build progressive-disclosure nested `domains/<domain_path>/index.md` maps
+    # Build progressive-disclosure nested `domains/<domain_path>/index.md` maps (NO frontmatter per OKF v0.3!)
     all_domain_paths: set[str] = set(entries_by_domain.keys())
     for cname, t_entry in types_export.items():
         if t_entry.get("domain"):
@@ -2175,19 +2685,6 @@ def export_okf_bundle_files(
     for dpath in sorted(all_domain_paths):
         d_idx_path = f"domains/{dpath}/index.md"
         d_idx_dir = posixpath.dirname(d_idx_path)
-        d_types = {k: v for k, v in types_export.items() if v.get("domain") == dpath}
-        d_rels = {k: v for k, v in relations_export.items() if v.get("domain") == dpath}
-        d_fm: dict[str, Any] = {
-            "okf_version": "0.2",
-            "domain": dpath,
-            "title": f"{dpath} Domain Knowledge Map",
-            "description": f"Progressive-disclosure OKF domain index for '{dpath}'.",
-        }
-        if d_types:
-            d_fm["types"] = d_types
-        if d_rels:
-            d_fm["relations"] = d_rels
-
         child_domains = sorted(
             cand
             for cand in all_domain_paths
@@ -2208,25 +2705,26 @@ def export_okf_bundle_files(
                 suffix = f" — {edesc}" if edesc else ""
                 d_lines.append(f"- [{ename}]({rel_href}){suffix}")
 
-        d_yaml = yaml.safe_dump(d_fm, sort_keys=False, allow_unicode=True).strip()
-        files[d_idx_path] = f"---\n{d_yaml}\n---\n\n" + "\n".join(d_lines) + "\n"
+        files[d_idx_path] = "\n".join(d_lines) + "\n"
 
-    # Build root `index.md`
+    # Build optional `tbox.yaml` OWL/SHACL schema sidecar + strict OKF v0.3 root `index.md`
     scope_suffix = f" ({norm_dom_prefix})" if norm_dom_prefix else ""
     bundle_slug = _slugify_segment(f"{tenant_id}-{norm_dom_prefix.replace('/', '-')}" if norm_dom_prefix else tenant_id)
-    index_fm: dict[str, Any] = {
-        "okf_version": "0.2",
+    tbox_sidecar_dict: dict[str, Any] = {
         "id": f"okf_{bundle_slug}",
         "title": f"{tenant_id}{scope_suffix} Knowledge Graph & Ontology Bundle",
-        "description": f"Exported OKF v0.2 bundle for tenant '{tenant_id}'{scope_suffix} (TBox v{tbox.version}).",
+        "description": f"Exported OKF v0.3 bundle for tenant '{tenant_id}'{scope_suffix} (TBox v{tbox.version}).",
         "tbox_version": tbox.version,
     }
     if norm_dom_prefix:
-        index_fm["domain"] = norm_dom_prefix
+        tbox_sidecar_dict["domain"] = norm_dom_prefix
     if types_export:
-        index_fm["types"] = types_export
+        tbox_sidecar_dict["types"] = types_export
     if relations_export:
-        index_fm["relations"] = relations_export
+        tbox_sidecar_dict["relations"] = relations_export
+    files["tbox.yaml"] = yaml.safe_dump(
+        tbox_sidecar_dict, sort_keys=False, allow_unicode=True
+    ).strip() + "\n"
 
     idx_lines = [
         f"# {tenant_id}{scope_suffix} Knowledge Bundle (TBox v{tbox.version})",
@@ -2251,8 +2749,7 @@ def export_okf_bundle_files(
             suffix = f" — {edesc}" if edesc else ""
             idx_lines.append(f"- [{ename}]({rpath}){suffix}")
 
-    idx_yaml = yaml.safe_dump(index_fm, sort_keys=False, allow_unicode=True).strip()
-    files["index.md"] = f"---\n{idx_yaml}\n---\n\n" + "\n".join(idx_lines) + "\n"
+    files["index.md"] = '---\nokf_version: "0.3"\n---\n\n' + "\n".join(idx_lines) + "\n"
 
     # Build chronological `log.md` from `tbox.audit_trail`
     by_date: dict[str, list[str]] = {}
@@ -2267,7 +2764,7 @@ def export_okf_bundle_files(
         )
     if not by_date:
         today = utc_now_iso()[:10]
-        by_date[today] = [f"- Exported baseline OKF v0.2 bundle for TBox v{tbox.version}."]
+        by_date[today] = [f"- Exported baseline OKF v0.3 bundle for TBox v{tbox.version}."]
 
     log_lines = ["# Knowledge Bundle Change Log"]
     for day in sorted(by_date.keys(), reverse=True):
@@ -2275,6 +2772,189 @@ def export_okf_bundle_files(
     files["log.md"] = "\n".join(log_lines) + "\n"
 
     return files
+
+
+def validate_okf_v03_bundle(files: dict[str, str]) -> dict[str, Any]:
+    """
+    Official-rule OKF v0.3 bundle validator (`okf_validate` conformance checks):
+      1. Root `index.md` exists; if frontmatter is present, it may ONLY carry `okf_version: "0.3"`.
+      2. Subdirectory `*/index.md` and `log.md` files carry NO YAML frontmatter.
+      3. Every concept `.md` file with frontmatter declares non-empty `type`, uses valid `status`
+         (`draft | stable | deprecated`), never self-verifies (`verified.by != generated.by`),
+         enforces current verification (`verified.at >= generated.at`), and has valid `sources`.
+      4. All relative Markdown links and `relations[].target` references resolve inside the bundle.
+    """
+    norm_files = {_normalize_bundle_path(k): v for k, v in files.items()}
+    errors: list[str] = []
+    warnings: list[str] = []
+    stable_concepts = 0
+    draft_concepts = 0
+    deprecated_concepts = 0
+    human_verified_concepts = 0
+    unverified_generated_concepts = 0
+    concept_count = 0
+
+    if "index.md" not in norm_files:
+        errors.append("Missing required root 'index.md'.")
+    else:
+        root_fm, _ = _split_frontmatter(norm_files["index.md"], "index.md")
+        if root_fm is not None:
+            extra_keys = set(root_fm.keys()) - {"okf_version"}
+            if extra_keys:
+                errors.append(
+                    f"index.md: root index.md may only carry 'okf_version' frontmatter; found extra keys {sorted(extra_keys)}."
+                )
+            if str(root_fm.get("okf_version") or "") != "0.3":
+                errors.append(
+                    f"index.md: expected okf_version '0.3', got '{root_fm.get('okf_version')}'."
+                )
+
+    allowed_statuses = {"draft", "stable", "deprecated"}
+    for rel_path in sorted(norm_files.keys()):
+        if not rel_path.lower().endswith(".md"):
+            continue
+        base_low = posixpath.basename(rel_path).lower()
+        fm, body = _split_frontmatter(norm_files[rel_path], rel_path)
+
+        # Check relative Markdown links in body across all `.md` files (including index.md)
+        src_dir = posixpath.dirname(rel_path)
+        for _heading, href in _extract_prose_links_with_headings(body):
+            if href.startswith("#") or href.startswith("mailto:") or re.match(r"^[a-z][a-z0-9+.-]*://", href, re.I):
+                continue
+            clean_href = href.split("#", 1)[0].split("?", 1)[0].strip()
+            if not clean_href:
+                continue
+            target_path = (
+                posixpath.normpath(clean_href.lstrip("/"))
+                if clean_href.startswith("/")
+                else posixpath.normpath(posixpath.join(src_dir, clean_href) if src_dir else clean_href)
+            )
+            if target_path not in norm_files:
+                errors.append(f"{rel_path}: broken relative link '{clean_href}' (resolved '{target_path}').")
+
+        if rel_path != "index.md" and base_low in {"index.md", "log.md"}:
+            if fm is not None:
+                errors.append(f"{rel_path}: nested '{base_low}' must not contain YAML frontmatter in OKF v0.3.")
+            continue
+        if rel_path == "index.md" or base_low == "log.md":
+            if rel_path == "log.md" and fm is not None:
+                errors.append("log.md: reserved 'log.md' must not contain YAML frontmatter.")
+            continue
+
+        if fm is None:
+            continue  # Non-OKF Markdown file (e.g. README.md) is ignored per OKF v0.3
+        raw_type = fm.get("type")
+        if not isinstance(raw_type, str) or not raw_type.strip():
+            errors.append(f"{rel_path}: missing required non-empty string 'type' in frontmatter.")
+            continue
+
+        concept_count += 1
+        if "status" in fm:
+            st = str(fm.get("status") or "").strip()
+            if st not in allowed_statuses:
+                errors.append(
+                    f"{rel_path}: invalid status '{st}'; OKF v0.3 requires one of {sorted(allowed_statuses)}."
+                )
+            elif st == "stable":
+                stable_concepts += 1
+            elif st == "draft":
+                draft_concepts += 1
+            elif st == "deprecated":
+                deprecated_concepts += 1
+        else:
+            stable_concepts += 1
+
+        gen_by = ""
+        gen_at = ""
+        if "generated" in fm:
+            gen = fm["generated"]
+            if not isinstance(gen, dict) or not str(gen.get("by") or "").strip():
+                errors.append(f"{rel_path}: 'generated' must be a mapping with non-empty 'by'.")
+            else:
+                gen_by = str(gen["by"]).strip()
+                gen_at = str(gen.get("at") or "").strip()
+
+        current_ver = False
+        current_human_ver = False
+        gen_ts_v = _parse_okf_utc_timestamp(gen_at) if gen_at else None
+        if "verified" in fm:
+            raw_v = fm["verified"]
+            v_list = raw_v if isinstance(raw_v, list) else ([raw_v] if isinstance(raw_v, dict) else None)
+            if v_list is None or not v_list:
+                errors.append(f"{rel_path}: 'verified' must be a non-empty list or mapping of verification stamps.")
+            else:
+                for v_item in v_list:
+                    if not isinstance(v_item, dict) or not str(v_item.get("by") or "").strip():
+                        errors.append(f"{rel_path}: each 'verified' entry must define non-empty 'by'.")
+                        continue
+                    v_by = str(v_item["by"]).strip()
+                    v_at = str(v_item.get("at") or "").strip()
+                    v_ts_v = _parse_okf_utc_timestamp(v_at) if v_at else None
+                    if not v_at or v_ts_v is None:
+                        errors.append(f"{rel_path}: each 'verified' entry must define a valid ISO-8601 'at' timestamp.")
+                        continue
+                    if gen_by and v_by == gen_by:
+                        errors.append(
+                            f"{rel_path}: self-verification forbidden ('verified.by' == 'generated.by' == '{v_by}')."
+                        )
+                    elif v_by in {"enterprise-kg-ontology-fabric", "agent:enterprise-kg-ontology-fabric"} or v_by.startswith("enterprise-kg-ontology-fabric/"):
+                        errors.append(
+                            f"{rel_path}: exporter self-verification forbidden ('{v_by}')."
+                        )
+                    elif gen_ts_v is not None and v_ts_v < gen_ts_v:
+                        warnings.append(
+                            f"{rel_path}: stale verification ({v_at} < generated.at {gen_at})."
+                        )
+                    else:
+                        current_ver = True
+                        if v_by.startswith("human:"):
+                            current_human_ver = True
+
+        if current_human_ver:
+            human_verified_concepts += 1
+        elif not current_ver and gen_by:
+            unverified_generated_concepts += 1
+
+        if "sources" in fm:
+            raw_s = fm["sources"]
+            if not isinstance(raw_s, list):
+                errors.append(f"{rel_path}: 'sources' must be a list.")
+            else:
+                for s_item in raw_s:
+                    if isinstance(s_item, dict):
+                        if not str(s_item.get("id") or "").strip() or not str(s_item.get("resource") or "").strip():
+                            errors.append(f"{rel_path}: OKF v0.3 'sources' mapping requires 'id' and 'resource'.")
+                    elif not isinstance(s_item, str) or not s_item.strip():
+                        errors.append(f"{rel_path}: invalid entry in 'sources'.")
+
+        if "relations" in fm and isinstance(fm["relations"], list):
+            for r_item in fm["relations"]:
+                if not isinstance(r_item, dict):
+                    continue
+                tgt = str(r_item.get("target") or "").strip()
+                if not tgt or re.match(r"^[a-z][a-z0-9+.-]*://", tgt, re.I):
+                    continue
+                clean_tgt = tgt.split("#", 1)[0].split("?", 1)[0].strip()
+                res_tgt = (
+                    posixpath.normpath(clean_tgt.lstrip("/"))
+                    if clean_tgt.startswith("/")
+                    else posixpath.normpath(posixpath.join(src_dir, clean_tgt) if src_dir else clean_tgt)
+                )
+                if res_tgt not in norm_files:
+                    errors.append(f"{rel_path}: broken relation target '{tgt}' (resolved '{res_tgt}').")
+
+    return {
+        "valid": len(errors) == 0,
+        "okf_version": "0.3",
+        "concept_files": concept_count,
+        "stable_concepts": stable_concepts,
+        "draft_concepts": draft_concepts,
+        "deprecated_concepts": deprecated_concepts,
+        "human_verified_concepts": human_verified_concepts,
+        "unverified_generated_concepts": unverified_generated_concepts,
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def pack_okf_bundle_zip_bytes(files: dict[str, str]) -> bytes:

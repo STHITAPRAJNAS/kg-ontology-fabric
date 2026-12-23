@@ -177,19 +177,95 @@ class StructuredLLMExtractorAdapter:
         return qualifiers
 
     @staticmethod
-    def _ontology_brief(tbox: EnterpriseCompiledTBox) -> str:
+    def _ontology_brief(
+        tbox: EnterpriseCompiledTBox,
+        chunk: VectorChunkRecord | None = None,
+        max_classes: int = 36,
+        max_relations: int = 36,
+    ) -> str:
         """
-        Classes and predicates with their meaning and the classes each predicate joins. Given
-        names alone, models guessed between near-synonyms (LOCATED_IN for an organization's seat).
+        Classes and predicates with their meaning and the classes each predicate joins.
+        When an enterprise TBox exceeds `max_classes`/`max_relations` (e.g. hundreds of warehouse
+        tables), scopes the brief to concepts matching the chunk's `domain_tag`, lexical tokens,
+        and core domain-agnostic classes so prompts stay bounded and focused.
         """
+        from .models import OntologyStatus, domain_matches_filter
+
+        active_classes = [
+            (name, c)
+            for name, c in sorted(tbox.classes.items())
+            if c.status != OntologyStatus.DEPRECATED
+        ]
+        if len(active_classes) > max_classes and chunk is not None:
+            text_low = chunk.text.lower()
+            dom_tag = (chunk.domain_tag or "").strip()
+            chunk_words = set(re.findall(r"[a-z0-9]{3,}", text_low))
+
+            def _cls_rank(item: tuple[str, Any]) -> tuple[int, int, int, float, str]:
+                cname, cdef = item
+                dom_hit = int(
+                    bool(
+                        dom_tag
+                        and dom_tag != "general"
+                        and cdef.domain_path
+                        and (
+                            domain_matches_filter(cdef.domain_path, [dom_tag])
+                            or domain_matches_filter(dom_tag, [cdef.domain_path])
+                        )
+                    )
+                )
+                cls_tokens = set(
+                    re.findall(
+                        r"[a-z0-9]{3,}",
+                        " ".join([cname, *cdef.synonyms, cdef.description[:120]]).lower(),
+                    )
+                )
+                lex_hits = len(cls_tokens & chunk_words)
+                is_core_general = int(not cdef.domain_path)
+                return (-dom_hit, -lex_hits, -is_core_general, -float(cdef.confidence), cname)
+
+            active_classes = sorted(active_classes, key=_cls_rank)[:max_classes]
+            active_classes.sort(key=lambda kv: kv[0])
+
+        selected_cls_names = {name for name, _ in active_classes}
+        active_rels = [
+            (name, r)
+            for name, r in sorted(tbox.relations.items())
+            if r.status != OntologyStatus.DEPRECATED
+        ]
+        if len(active_rels) > max_relations:
+            text_low = chunk.text.lower() if chunk is not None else ""
+            chunk_words = set(re.findall(r"[a-z0-9]{3,}", text_low))
+
+            def _rel_rank(item: tuple[str, Any]) -> tuple[int, int, int, float, str]:
+                rname, rdef = item
+                endpoint_overlap = len(
+                    (set(rdef.domain_classes) | set(rdef.range_classes)) & selected_cls_names
+                )
+                rel_tokens = set(
+                    re.findall(r"[a-z0-9]{3,}", f"{rname} {rdef.description[:100]}".lower())
+                )
+                lex_hits = len(rel_tokens & chunk_words)
+                is_core_general = int(not rdef.domain_path)
+                return (
+                    -endpoint_overlap,
+                    -lex_hits,
+                    -is_core_general,
+                    -float(rdef.confidence),
+                    rname,
+                )
+
+            active_rels = sorted(active_rels, key=_rel_rank)[:max_relations]
+            active_rels.sort(key=lambda kv: kv[0])
+
         classes = [
             f"- {name}" + (f": {c.description[:160]}" if c.description else "")
-            for name, c in sorted(tbox.classes.items())
+            for name, c in active_classes
         ]
         preds = [
             f"- {name} ({' | '.join(r.domain_classes) or 'any'} -> {' | '.join(r.range_classes) or 'any'})"
             + (f": {r.description[:160]}" if r.description else "")
-            for name, r in sorted(tbox.relations.items())
+            for name, r in active_rels
         ]
         return (
             "Allowed Classes:\n" + "\n".join(classes)
@@ -209,7 +285,7 @@ class StructuredLLMExtractorAdapter:
             'Return ONLY valid JSON matching: {"triples": [{"subject": str, "subject_class": str, '
             '"predicate": str, "object": str, "object_class": str, "evidence_quote": str, '
             '"confidence": float, "qualifiers": {}}]}.\n'
-            f"{self._ontology_brief(tbox)}\n\n"
+            f"{self._ontology_brief(tbox, chunk=chunk)}\n\n"
             f"Text:\n{chunk.text}"
         )
 
@@ -287,6 +363,7 @@ class StructuredLLMExtractorAdapter:
     ) -> _LLMStructuredExtractionPayload:
         import httpx
 
+        num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "4096")))
         resp = httpx.post(
             f"{self.ollama_base_url}/api/chat",
             timeout=self.ollama_timeout_sec,
@@ -295,7 +372,12 @@ class StructuredLLMExtractorAdapter:
                 "stream": False,
                 "think": False,
                 "format": self._OLLAMA_EXTRACTION_SCHEMA,
-                "options": {"temperature": 0.0, "num_predict": 2048, "repeat_penalty": 1.05},
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": num_ctx,
+                    "num_predict": 1024,
+                    "repeat_penalty": 1.05,
+                },
                 "messages": [
                     {"role": "system", "content": "You are a strict Knowledge Graph triple extractor."},
                     {"role": "user", "content": self._build_extraction_prompt(chunk, tbox)},
@@ -546,11 +628,17 @@ class StructuredLLMExtractorAdapter:
                 if system_prompt:
                     msgs.append({"role": "system", "content": system_prompt})
                 msgs.append({"role": "user", "content": prompt})
+                num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "4096")))
                 req_body: dict[str, Any] = {
                     "model": self.model_name,
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.0, "num_predict": 2048, "repeat_penalty": 1.05},
+                    "options": {
+                        "temperature": 0.0,
+                        "num_ctx": num_ctx,
+                        "num_predict": 1024,
+                        "repeat_penalty": 1.05,
+                    },
                     "messages": msgs,
                 }
                 if json_format is not None:

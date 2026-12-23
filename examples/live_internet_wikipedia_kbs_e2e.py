@@ -11,9 +11,9 @@ _SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-import asyncpg
-import httpx
-from neo4j import AsyncGraphDatabase
+import asyncpg  # noqa: E402
+import httpx  # noqa: E402
+from neo4j import AsyncGraphDatabase  # noqa: E402
 
 try:
     import truststore
@@ -22,10 +22,8 @@ try:
 except Exception:
     pass
 
-from enterprise_kg_fabric import (
-    ChunkSearchRequest,
+from enterprise_kg_fabric import (  # noqa: E402
     EnterpriseKGOntologyService,
-    EntitySearchRequest,
     GraphRAGQueryRequest,
     KBSourceType,
     KGFabricMcpServer,
@@ -34,9 +32,7 @@ from enterprise_kg_fabric import (
     PostgresPgVectorStoreAdapter,
     PresidioPIIRedactor,
     RawDocumentInput,
-    ReadOnlyCypherSearchRequest,
     SemanticFeatureHashEmbeddingProvider,
-    SubgraphSearchRequest,
     VectorKBColumnMapping,
     VectorKBRegistration,
 )

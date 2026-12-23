@@ -1593,7 +1593,22 @@ class GraphIngestionAndBuildService:
 
         if norm_act == "approve":
             tbox = await self.governance.load_or_get_tbox(safe_tenant)
-            quals: dict[str, Any] = {"promoted_from_held_id": rec.held_id, "reviewed_by": reviewer}
+            ver_at = utc_now_iso()
+            is_svc = reviewer.startswith(("svc:", "service:", "bot:", "process:"))
+            ver_actor = (
+                reviewer
+                if ":" in reviewer
+                else (f"process:{reviewer}" if is_svc else f"human:{reviewer}")
+            )
+            quals: dict[str, Any] = {
+                "promoted_from_held_id": rec.held_id,
+                "reviewed_by": reviewer,
+                "verification_tier": "steward_verified",
+                "steward_verified_by": ver_actor,
+                "steward_verified_at": ver_at,
+            }
+            if review_note.strip():
+                quals["review_note"] = review_note.strip()
             if rec.source_locator is not None:
                 quals["source_locator"] = rec.source_locator.model_dump(exclude_none=True)
             ext = ChunkExtractionResult(

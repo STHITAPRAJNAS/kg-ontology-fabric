@@ -400,6 +400,20 @@ def register_governance_routes(
         unwrap_principal(principal)
         return {"bundles": svc.list_builtin_okf_bundles()}
 
+    @app.post("/v1/okf/validate")
+    async def validate_okf_bundle_endpoint(
+        req: OKFBundleIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        unwrap_principal(principal)
+        from ..okf_bundles import load_okf_bundle_files, validate_okf_v03_bundle
+
+        try:
+            loaded = load_okf_bundle_files(req)
+            return validate_okf_v03_bundle(loaded)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/okf/ingest", response_model=OKFBundleIngestionReport)
     async def ingest_okf_bundle_endpoint(
         req: OKFBundleIngestionRequest,

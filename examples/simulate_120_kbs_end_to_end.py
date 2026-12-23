@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 
@@ -8,7 +7,6 @@ from enterprise_kg_fabric import (
     EnterpriseKGOntologyService,
     GraphRAGQueryRequest,
     KBSourceType,
-    OntologyStatus,
     RawDocumentInput,
     UpperOntologyCategory,
     VectorChunkRecord,

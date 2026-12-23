@@ -36,6 +36,7 @@ class RawCandidateClass:
     chunk_id: str
     confidence: float = 0.90
     properties: list[str] = field(default_factory=list)
+    domain_path: str = ""
 
 
 @dataclass
@@ -49,6 +50,7 @@ class RawCandidateRelation:
     is_functional: bool = False
     is_transitive: bool = False
     confidence: float = 0.90
+    domain_path: str = ""
 
 
 # Built-in domain concept patterns that recognize diverse vocabulary across 100s of heterogeneous KBs
@@ -402,6 +404,7 @@ class AutomatedOntologyInducer:
         alignment_cosine_threshold: float = 0.80,
         domain_pack: DomainRulePack | str | None = None,
         llm_extractor: Any | None = None,
+        kbs_per_llm_stage_batch: int = 4,
     ):
         self.embedding_provider = embedding_provider
         self.domain_pack = resolve_domain_pack(domain_pack)
@@ -413,33 +416,150 @@ class AutomatedOntologyInducer:
         self.min_kb_support = max(1, min_kb_support_for_approval)
         self.min_chunk_support = max(1, min_chunk_support_for_approval)
         self.alignment_cosine_threshold = alignment_cosine_threshold
+        self.kbs_per_llm_stage_batch = max(1, int(kbs_per_llm_stage_batch))
 
-    def _propose_llm_ontology_candidates(
-        self, sampled_chunks: Sequence[VectorChunkRecord]
+    @staticmethod
+    def _resolve_seed_tbox(
+        seed_tbox: EnterpriseCompiledTBox | str | None,
+        tenant_id: str,
+    ) -> EnterpriseCompiledTBox | None:
+        if seed_tbox is None:
+            return None
+        if isinstance(seed_tbox, EnterpriseCompiledTBox):
+            return seed_tbox if (seed_tbox.classes or seed_tbox.relations) else None
+        seed_key = str(seed_tbox).strip().lower()
+        if not seed_key:
+            return None
+        from .okf_bundles import compile_okf_bundle, get_builtin_okf_bundle
+
+        files = get_builtin_okf_bundle(seed_key)
+        compiled_seed, _docs, _stats = compile_okf_bundle(
+            files=files,
+            base_tbox=EnterpriseCompiledTBox(tenant_id=tenant_id),
+            tenant_id=tenant_id,
+            kb_id=f"seed_{seed_key}",
+            quarantine_unverified_generated=False,
+        )
+        return compiled_seed
+
+    @staticmethod
+    def _concept_lexical_stems(name: str, extra_terms: Sequence[str] = ()) -> list[str]:
+        stems: list[str] = []
+        seen: set[str] = set()
+        for raw in [name, *extra_terms]:
+            human = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(raw or ""))
+            for tok in re.findall(r"[a-z0-9]{4,}", human.lower()):
+                if tok in {"class", "type", "entity", "record", "data", "item", "system", "with", "from", "into"}:
+                    continue
+                prefix = tok[:6] if len(tok) >= 7 else tok
+                if prefix not in seen:
+                    seen.add(prefix)
+                    stems.append(prefix)
+        return stems
+
+    @classmethod
+    def _match_supporting_kb_chunks(
+        cls,
+        *,
+        concept_name: str,
+        description: str,
+        synonyms: Sequence[str],
+        declared_kb_ids: Sequence[str],
+        batch_chunks_by_kb: dict[str, list[VectorChunkRecord]],
+        domain_chunks_by_kb: dict[str, list[VectorChunkRecord]],
+    ) -> list[tuple[str, str]]:
+        """
+        Determines every `(kb_id, chunk_id)` across `domain_chunks_by_kb` that genuinely supports
+        a proposed concept—combining validated LLM `supporting_kb_ids` with lexical stem grounding
+        across all KBs in the domain so multi-KB concepts earn their real `kb_support` count instead
+        of collapsing onto `sampled_chunks[0]`.
+        """
+        hits: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        stems = cls._concept_lexical_stems(concept_name, synonyms)
+        desc_tokens = set(re.findall(r"[a-z0-9]{4,}", f"{concept_name} {description}".lower()))
+
+        # 1. Validated LLM-declared supporting KBs within the current micro-batch
+        for raw_kid in declared_kb_ids:
+            kid = str(raw_kid or "").strip()
+            if kid not in batch_chunks_by_kb or not batch_chunks_by_kb[kid]:
+                continue
+            best_chk = max(
+                batch_chunks_by_kb[kid],
+                key=lambda c: len(desc_tokens & set(re.findall(r"[a-z0-9]{4,}", c.text.lower()))),
+            )
+            pair = (kid, best_chk.chunk_id)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                hits.append(pair)
+
+        # 2. Cross-batch lexical stem grounding across ALL KBs in the domain
+        if stems:
+            min_stem_hits = 1 if len(stems) == 1 else min(2, len(stems))
+            for kid, chks in domain_chunks_by_kb.items():
+                for chk in chks:
+                    low = chk.text.lower()
+                    matched_stems = sum(1 for st in stems if st in low)
+                    if matched_stems >= min_stem_hits:
+                        pair = (kid, chk.chunk_id)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            hits.append(pair)
+
+        # 3. Fallback: pick the single batch KB/chunk with highest lexical overlap (never blind index 0)
+        if not hits and batch_chunks_by_kb:
+            all_batch_chunks = [c for chks in batch_chunks_by_kb.values() for c in chks]
+            if all_batch_chunks:
+                best_c = max(
+                    all_batch_chunks,
+                    key=lambda c: len(desc_tokens & set(re.findall(r"[a-z0-9]{4,}", c.text.lower()))),
+                )
+                hits.append((best_c.kb_id, best_c.chunk_id))
+        return hits
+
+    def _induce_llm_candidates_staged(
+        self,
+        sampled_by_kb: dict[str, list[VectorChunkRecord]],
+        seed_tbox: EnterpriseCompiledTBox | None = None,
     ) -> tuple[list[RawCandidateClass], list[RawCandidateRelation]]:
         """
-        Optional LLM-assisted ontology induction when `llm_extractor.use_live_llm=True`.
-        Proposes domain classes & relations directly from centroid samples in strict JSON
-        so arbitrary enterprise domains are not limited to regex domain packs.
+        Staged `per-KB micro-batch -> per-domain -> cross-domain` LLM ontology induction:
+          1. Groups all KBs (`1..100+`) by normalized `domain_tag` so every KB is inspected (never
+             truncating at `sampled_chunks[:12]`).
+          2. Anchors prompts on existing/standard seed TBox classes & relations (e.g. FIBO / ISO 20022)
+             so the LLM proposes only genuine domain additions.
+          3. Tracks and verifies exact `(kb_id, chunk_id)` provenance across KBs in each domain.
         """
         if self.llm_extractor is None or not getattr(self.llm_extractor, "use_live_llm", False):
             return [], []
         gen = getattr(self.llm_extractor, "generate_text_sync", None)
-        if gen is None or not sampled_chunks:
+        if gen is None or not sampled_by_kb:
             return [], []
 
-        excerpts = "\n".join(
-            f"- [kb={c.kb_id}] {c.text[:240]}" for c in sampled_chunks[:12]
-        )
-        prompt = (
-            "Given these representative enterprise knowledge-base excerpts, induce a concise "
-            "domain ontology (at most 10 core classes and 10 core relations) as strict JSON with keys 'classes' and 'relations'.\n"
-            'Each class item: {"name": "PascalCase", "upper_category": '
-            '"p:SystemOrAsset|p:ActorOrOrg|p:ProcessOrEvent|p:PolicyOrStandard|p:DataOrArtifact|p:LocationOrRegion|p:MetricOrFinancial", '
-            '"description": "..."}\n'
-            'Each relation item: {"predicate": "UPPER_SNAKE", "domain_class": "...", "range_class": "...", "description": "...", "is_functional": false}\n\n'
-            f"Excerpts:\n{excerpts}"
-        )
+        import inspect
+        import json as _json
+        import logging
+
+        from .models import normalize_domain_path
+
+        domain_groups: dict[str, dict[str, list[VectorChunkRecord]]] = {}
+        for kid, chks in sampled_by_kb.items():
+            if not chks:
+                continue
+            raw_dom = (chks[0].domain_tag or "").strip()
+            norm_dom = "" if raw_dom.lower() in {"", "general", "default"} else normalize_domain_path(raw_dom)
+            domain_groups.setdefault(norm_dom, {})[kid] = list(chks)
+
+        seed_cls_names = sorted(seed_tbox.classes.keys())[:40] if seed_tbox else []
+        seed_rel_names = sorted(seed_tbox.relations.keys())[:40] if seed_tbox else []
+        seed_clause = ""
+        if seed_cls_names or seed_rel_names:
+            seed_clause = (
+                f"Existing standard ontology classes (do NOT duplicate; propose only additions or reuse as endpoints): "
+                f"{', '.join(seed_cls_names) or 'none'}.\n"
+                f"Existing standard predicates: {', '.join(seed_rel_names) or 'none'}.\n"
+            )
+
         schema_dict = {
             "type": "object",
             "properties": {
@@ -451,8 +571,10 @@ class AutomatedOntologyInducer:
                             "name": {"type": "string"},
                             "upper_category": {"type": "string"},
                             "description": {"type": "string"},
+                            "synonyms": {"type": "array", "items": {"type": "string"}},
+                            "supporting_kb_ids": {"type": "array", "items": {"type": "string"}},
                         },
-                        "required": ["name", "upper_category", "description"],
+                        "required": ["name", "upper_category", "description", "supporting_kb_ids"],
                         "additionalProperties": False,
                     },
                 },
@@ -466,8 +588,15 @@ class AutomatedOntologyInducer:
                             "range_class": {"type": "string"},
                             "description": {"type": "string"},
                             "is_functional": {"type": "boolean"},
+                            "supporting_kb_ids": {"type": "array", "items": {"type": "string"}},
                         },
-                        "required": ["predicate", "domain_class", "range_class", "description"],
+                        "required": [
+                            "predicate",
+                            "domain_class",
+                            "range_class",
+                            "description",
+                            "supporting_kb_ids",
+                        ],
                         "additionalProperties": False,
                     },
                 },
@@ -475,89 +604,186 @@ class AutomatedOntologyInducer:
             "required": ["classes", "relations"],
             "additionalProperties": False,
         }
-        import inspect
-        import logging
-
+        cat_map = {
+            "systemorasset": UpperOntologyCategory.SYSTEM_OR_ASSET,
+            "actorororg": UpperOntologyCategory.ACTOR_OR_ORG,
+            "processorevent": UpperOntologyCategory.PROCESS_OR_EVENT,
+            "eventorincident": UpperOntologyCategory.PROCESS_OR_EVENT,
+            "policyorstandard": UpperOntologyCategory.POLICY_OR_STANDARD,
+            "dataorartifact": UpperOntologyCategory.DATA_OR_ARTIFACT,
+            "locationorregion": UpperOntologyCategory.LOCATION_OR_REGION,
+            "metricorfinancial": UpperOntologyCategory.METRIC_OR_FINANCIAL,
+        }
         sys_prompt = "You are an enterprise ontology engineer. Return ONLY valid JSON."
-        try:
-            sig = inspect.signature(gen)
-            if "json_format" in sig.parameters:
-                raw = gen(prompt, sys_prompt, json_format=schema_dict)
-            else:
-                raw = gen(prompt, sys_prompt)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("LLM ontology induction call failed: %s", exc)
-            return [], []
-        if not raw:
-            return [], []
-        try:
-            import json as _json
+        sig = inspect.signature(gen)
+        supports_json_fmt = "json_format" in sig.parameters
 
-            brace_idx = raw.find("{")
-            if brace_idx < 0:
-                return [], []
-            payload, _ = _json.JSONDecoder().raw_decode(raw[brace_idx:])
-            if not isinstance(payload, dict):
-                return [], []
-            out_cls: list[RawCandidateClass] = []
-            out_rel: list[RawCandidateRelation] = []
-            first_kb = sampled_chunks[0].kb_id
-            first_cid = sampled_chunks[0].chunk_id
-            cat_map = {
-                "systemorasset": UpperOntologyCategory.SYSTEM_OR_ASSET,
-                "actorororg": UpperOntologyCategory.ACTOR_OR_ORG,
-                "processorevent": UpperOntologyCategory.PROCESS_OR_EVENT,
-                "eventorincident": UpperOntologyCategory.PROCESS_OR_EVENT,
-                "policyorstandard": UpperOntologyCategory.POLICY_OR_STANDARD,
-                "dataorartifact": UpperOntologyCategory.DATA_OR_ARTIFACT,
-                "locationorregion": UpperOntologyCategory.LOCATION_OR_REGION,
-                "metricorfinancial": UpperOntologyCategory.METRIC_OR_FINANCIAL,
-            }
-            for item in payload.get("classes", []) or []:
-                if not isinstance(item, dict):
+        out_cls: list[RawCandidateClass] = []
+        out_rel: list[RawCandidateRelation] = []
+        seen_cls_emit: set[tuple[str, str, str]] = set()
+        seen_rel_emit: set[tuple[str, str, str]] = set()
+
+        for dom_path, dom_kbs in sorted(domain_groups.items()):
+            kb_ids_sorted = sorted(dom_kbs.keys())
+            for b_start in range(0, len(kb_ids_sorted), self.kbs_per_llm_stage_batch):
+                batch_kids = kb_ids_sorted[b_start : b_start + self.kbs_per_llm_stage_batch]
+                batch_map = {k: dom_kbs[k] for k in batch_kids}
+                excerpt_lines: list[str] = []
+                for kid in batch_kids:
+                    for chk in batch_map[kid][:4]:
+                        clean_txt = " ".join(chk.text.split())[:420]
+                        excerpt_lines.append(f"- [kb={kid} | chunk={chk.chunk_id}] {clean_txt}")
+                if not excerpt_lines:
                     continue
-                raw_name = str(item.get("name") or item.get("class_name") or "").strip()
-                if not raw_name:
-                    continue
-                name = normalize_ontology_class_name(raw_name)
-                raw_cat = str(item.get("upper_category", "p:SystemOrAsset")).strip()
-                norm_cat = re.sub(r"^p:", "", raw_cat, flags=re.I).lower().replace("_", "").replace(" ", "")
-                ucat = cat_map.get(norm_cat, UpperOntologyCategory.SYSTEM_OR_ASSET)
-                out_cls.append(
-                    RawCandidateClass(
-                        raw_name=name,
-                        upper_category=ucat,
-                        description=str(item.get("description", f"LLM-induced class {name}")),
-                        kb_id=first_kb,
-                        chunk_id=first_cid,
-                        confidence=0.88,
-                    )
+                dom_label = dom_path or "general"
+                prompt = (
+                    f"Given these representative enterprise knowledge-base excerpts for domain '{dom_label}' "
+                    f"({', '.join(batch_kids)}), induce a concise domain ontology "
+                    f"(at most 8 core classes and 8 core relations) as strict JSON with keys 'classes' and 'relations'.\n"
+                    f"{seed_clause}"
+                    "For EVERY class and relation, populate 'supporting_kb_ids' with the exact `kb=...` "
+                    "IDs from the excerpts below that substantiate that concept.\n"
+                    'Class item: {"name": "PascalCase", "upper_category": '
+                    '"p:SystemOrAsset|p:ActorOrOrg|p:ProcessOrEvent|p:PolicyOrStandard|p:DataOrArtifact|p:LocationOrRegion|p:MetricOrFinancial", '
+                    '"description": "...", "synonyms": [], "supporting_kb_ids": ["..."]}\n'
+                    'Relation item: {"predicate": "UPPER_SNAKE", "domain_class": "...", "range_class": "...", '
+                    '"description": "...", "is_functional": false, "supporting_kb_ids": ["..."]}\n\n'
+                    "Excerpts:\n" + "\n".join(excerpt_lines)
                 )
-            for item in payload.get("relations", []) or []:
-                if not isinstance(item, dict):
-                    continue
-                raw_pred = str(item.get("predicate", "")).strip()
-                if not raw_pred:
-                    continue
-                pred = normalize_ontology_predicate(raw_pred)
-                dom_raw = item.get("domain_class") or (item.get("domain_classes") or ["SystemOrAsset"])[0]
-                rng_raw = item.get("range_class") or (item.get("range_classes") or ["SystemOrAsset"])[0]
-                out_rel.append(
-                    RawCandidateRelation(
-                        raw_predicate=pred,
-                        domain_class=normalize_ontology_class_name(str(dom_raw)),
-                        range_class=normalize_ontology_class_name(str(rng_raw)),
-                        description=str(item.get("description", f"LLM-induced relation {pred}")),
-                        kb_id=first_kb,
-                        chunk_id=first_cid,
-                        is_functional=bool(item.get("is_functional", False)),
-                        confidence=0.86,
+                try:
+                    raw = (
+                        gen(prompt, sys_prompt, json_format=schema_dict)
+                        if supports_json_fmt
+                        else gen(prompt, sys_prompt)
                     )
-                )
-            return out_cls, out_rel
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Failed parsing LLM ontology induction JSON: %s", exc)
-            return [], []
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Staged LLM ontology induction batch (%s) failed: %s", batch_kids, exc
+                    )
+                    continue
+                if not raw:
+                    continue
+                try:
+                    brace_idx = raw.find("{")
+                    if brace_idx < 0:
+                        continue
+                    payload, _ = _json.JSONDecoder().raw_decode(raw[brace_idx:])
+                    if not isinstance(payload, dict):
+                        continue
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed parsing staged LLM ontology induction JSON: %s", exc
+                    )
+                    continue
+
+                for item in payload.get("classes", []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_name = str(item.get("name") or item.get("class_name") or "").strip()
+                    if not raw_name:
+                        continue
+                    name = normalize_ontology_class_name(raw_name)
+                    raw_cat = str(item.get("upper_category", "p:SystemOrAsset")).strip()
+                    norm_cat = (
+                        re.sub(r"^p:", "", raw_cat, flags=re.I)
+                        .lower()
+                        .replace("_", "")
+                        .replace(" ", "")
+                    )
+                    ucat = cat_map.get(norm_cat, UpperOntologyCategory.SYSTEM_OR_ASSET)
+                    desc = str(item.get("description", f"LLM-induced class {name}"))
+                    syns = [
+                        str(s).strip()
+                        for s in (item.get("synonyms") or [])
+                        if isinstance(item.get("synonyms"), list) and str(s).strip()
+                    ]
+                    decl_kbs = (
+                        [str(k) for k in item.get("supporting_kb_ids", [])]
+                        if isinstance(item.get("supporting_kb_ids"), list)
+                        else []
+                    )
+                    support_pairs = self._match_supporting_kb_chunks(
+                        concept_name=name,
+                        description=desc,
+                        synonyms=syns,
+                        declared_kb_ids=decl_kbs,
+                        batch_chunks_by_kb=batch_map,
+                        domain_chunks_by_kb=dom_kbs,
+                    )
+                    for sup_kb, sup_cid in support_pairs:
+                        ekey = (name, sup_kb, sup_cid)
+                        if ekey in seen_cls_emit:
+                            continue
+                        seen_cls_emit.add(ekey)
+                        out_cls.append(
+                            RawCandidateClass(
+                                raw_name=name,
+                                upper_category=ucat,
+                                description=desc,
+                                kb_id=sup_kb,
+                                chunk_id=sup_cid,
+                                confidence=0.88,
+                                domain_path=dom_path,
+                            )
+                        )
+
+                for item in payload.get("relations", []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_pred = str(item.get("predicate", "")).strip()
+                    if not raw_pred:
+                        continue
+                    pred = normalize_ontology_predicate(raw_pred)
+                    dom_raw = item.get("domain_class") or (
+                        item.get("domain_classes") or ["SystemOrAsset"]
+                    )[0]
+                    rng_raw = item.get("range_class") or (
+                        item.get("range_classes") or ["SystemOrAsset"]
+                    )[0]
+                    desc = str(item.get("description", f"LLM-induced relation {pred}"))
+                    decl_kbs = (
+                        [str(k) for k in item.get("supporting_kb_ids", [])]
+                        if isinstance(item.get("supporting_kb_ids"), list)
+                        else []
+                    )
+                    support_pairs = self._match_supporting_kb_chunks(
+                        concept_name=pred,
+                        description=desc,
+                        synonyms=[],
+                        declared_kb_ids=decl_kbs,
+                        batch_chunks_by_kb=batch_map,
+                        domain_chunks_by_kb=dom_kbs,
+                    )
+                    for sup_kb, sup_cid in support_pairs:
+                        rkey = (pred, sup_kb, sup_cid)
+                        if rkey in seen_rel_emit:
+                            continue
+                        seen_rel_emit.add(rkey)
+                        out_rel.append(
+                            RawCandidateRelation(
+                                raw_predicate=pred,
+                                domain_class=normalize_ontology_class_name(str(dom_raw)),
+                                range_class=normalize_ontology_class_name(str(rng_raw)),
+                                description=desc,
+                                kb_id=sup_kb,
+                                chunk_id=sup_cid,
+                                is_functional=bool(item.get("is_functional", False)),
+                                confidence=0.86,
+                                domain_path=dom_path,
+                            )
+                        )
+        return out_cls, out_rel
+
+    def _propose_llm_ontology_candidates(
+        self,
+        sampled_chunks: Sequence[VectorChunkRecord],
+        seed_tbox: EnterpriseCompiledTBox | None = None,
+    ) -> tuple[list[RawCandidateClass], list[RawCandidateRelation]]:
+        """Groups `sampled_chunks` by `kb_id` and runs staged multi-KB ontology induction."""
+        by_kb: dict[str, list[VectorChunkRecord]] = {}
+        for chk in sampled_chunks:
+            by_kb.setdefault(chk.kb_id, []).append(chk)
+        return self._induce_llm_candidates_staged(by_kb, seed_tbox=seed_tbox)
 
     def discover_candidates_from_chunk(
         self, chunk: VectorChunkRecord
@@ -857,15 +1083,20 @@ class AutomatedOntologyInducer:
         chunks_by_kb: dict[str, Sequence[VectorChunkRecord]],
         tenant_id: str = "enterprise_default",
         tbox_version: str = "1.0.0",
+        seed_tbox: EnterpriseCompiledTBox | str | None = None,
     ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]:
         total_chunks = sum(len(chks) for chks in chunks_by_kb.values())
         sampled_chunks: list[VectorChunkRecord] = []
+        sampled_by_kb: dict[str, list[VectorChunkRecord]] = {}
 
         for kb_id, kb_chunks in chunks_by_kb.items():
             sampled = self.sampler.sample_representative_chunks_for_kb(
                 kb_chunks, self.embedding_provider
             )
+            sampled_by_kb[kb_id] = list(sampled)
             sampled_chunks.extend(sampled)
+
+        resolved_seed = self._resolve_seed_tbox(seed_tbox, tenant_id=tenant_id)
 
         raw_classes: list[RawCandidateClass] = []
         raw_relations: list[RawCandidateRelation] = []
@@ -874,14 +1105,37 @@ class AutomatedOntologyInducer:
             raw_classes.extend(c_list)
             raw_relations.extend(r_list)
         if self.llm_extractor is not None and getattr(self.llm_extractor, "use_live_llm", False):
-            llm_c, llm_r = self._propose_llm_ontology_candidates(sampled_chunks)
+            llm_c, llm_r = self._induce_llm_candidates_staged(
+                sampled_by_kb, seed_tbox=resolved_seed
+            )
             raw_classes.extend(llm_c)
             raw_relations.extend(llm_r)
 
-        # Align candidate classes across KBs
+        # Anchor on standard/seed TBox definitions first (if provided), then align candidate classes across KBs
         compiled_classes: dict[str, OntologyClassDef] = {}
         class_alias_map: dict[str, str] = {}
         merged_synonyms_report: dict[str, list[str]] = {}
+        compiled_class_vecs: dict[str, list[float]] = {}
+        seeded_approved_classes: set[str] = set()
+        seeded_approved_relations: set[str] = set()
+
+        if resolved_seed is not None:
+            for s_cname, s_cdef in resolved_seed.classes.items():
+                cloned_c = s_cdef.model_copy(deep=True)
+                compiled_classes[s_cname] = cloned_c
+                if cloned_c.status == OntologyStatus.APPROVED:
+                    seeded_approved_classes.add(s_cname)
+                compiled_class_vecs[s_cname] = self.embedding_provider.embed_text(
+                    f"{s_cname} {cloned_c.description} {' '.join(cloned_c.synonyms)}"
+                )
+                for syn in [s_cname, *cloned_c.synonyms]:
+                    nk = self._norm_key(syn)
+                    if nk:
+                        class_alias_map[nk] = s_cname
+            for ak, av in resolved_seed.class_alias_to_canonical.items():
+                nk = self._norm_key(ak)
+                if nk and av in compiled_classes:
+                    class_alias_map[nk] = av
 
         # Pre-compute embeddings for canonical equivalence centroids (Cloud/SRE pack only)
         class_equivalences = (
@@ -898,15 +1152,25 @@ class AutomatedOntologyInducer:
             matched_upper = cand.upper_category
             matched_desc = cand.description
 
+            # 0. Exact or synonym match against seed/already-compiled classes
+            if norm_cand in class_alias_map and class_alias_map[norm_cand] in compiled_classes:
+                matched_canonical = class_alias_map[norm_cand]
+                ex_c = compiled_classes[matched_canonical]
+                matched_upper = ex_c.upper_category
+                matched_desc = ex_c.description
+
             # 1. Check exact or synonym lexicon equivalence
-            for canon_name, (_, upper_cat, desc, syn_set) in class_equivalences.items():
-                if norm_cand in syn_set or norm_cand == self._norm_key(canon_name):
-                    matched_canonical = canon_name
-                    matched_upper = upper_cat
-                    matched_desc = desc
-                    break
+            if matched_canonical is None:
+                for canon_name, (_, upper_cat, desc, syn_set) in class_equivalences.items():
+                    if norm_cand in syn_set or norm_cand == self._norm_key(canon_name):
+                        matched_canonical = canon_name
+                        matched_upper = upper_cat
+                        matched_desc = desc
+                        break
 
             # 2. Check vector cosine similarity within the same UpperOntologyCategory
+            #    against BOTH canonical equivalences AND already-discovered novel/seed classes across KBs!
+            cand_vec: list[float] | None = None
             if matched_canonical is None:
                 cand_vec = self.embedding_provider.embed_text(f"{cand.raw_name} {cand.description}")
                 best_score = 0.0
@@ -919,22 +1183,39 @@ class AutomatedOntologyInducer:
                         matched_canonical = canon_name
                         matched_upper = upper_cat
                         matched_desc = desc
+                for ex_name, ex_def in compiled_classes.items():
+                    if ex_def.upper_category != cand.upper_category or ex_name not in compiled_class_vecs:
+                        continue
+                    sim = cosine_similarity(cand_vec, compiled_class_vecs[ex_name])
+                    if sim >= self.alignment_cosine_threshold and sim > best_score:
+                        best_score = sim
+                        matched_canonical = ex_name
+                        matched_upper = ex_def.upper_category
+                        matched_desc = ex_def.description
 
             target_name = matched_canonical or cand.raw_name
             if target_name not in compiled_classes:
                 compiled_classes[target_name] = OntologyClassDef(
                     class_name=target_name,
                     upper_category=matched_upper,
+                    domain_path=cand.domain_path,
                     description=matched_desc,
                     synonyms=[],
                     source_kb_ids=[cand.kb_id],
                     support_chunk_count=1,
                     confidence=cand.confidence,
                 )
+                compiled_class_vecs[target_name] = (
+                    cand_vec
+                    if cand_vec is not None
+                    else self.embedding_provider.embed_text(f"{target_name} {matched_desc}")
+                )
             else:
                 existing = compiled_classes[target_name]
                 if cand.kb_id not in existing.source_kb_ids:
                     existing.source_kb_ids.append(cand.kb_id)
+                if cand.domain_path and not existing.domain_path:
+                    existing.domain_path = cand.domain_path
                 existing.support_chunk_count += 1
                 existing.confidence = max(existing.confidence, cand.confidence)
 
@@ -951,18 +1232,46 @@ class AutomatedOntologyInducer:
                 _, _, _, syn_set = _CANONICAL_CLASS_EQUIVALENCES[cls_name]
                 for syn in syn_set:
                     class_alias_map[syn] = cls_name
-            # Support gating: APPROVED vs QUARANTINED_CANDIDATE
-            if (
+            # Support gating: APPROVED vs QUARANTINED_CANDIDATE (preserving seeded APPROVED standard classes)
+            if cls_name in seeded_approved_classes:
+                cls_def.status = OntologyStatus.APPROVED
+            elif (
                 len(cls_def.source_kb_ids) >= self.min_kb_support
                 or cls_def.support_chunk_count >= self.min_chunk_support
             ):
                 cls_def.status = OntologyStatus.APPROVED
-            else:
+            elif cls_def.status != OntologyStatus.DEPRECATED:
                 cls_def.status = OntologyStatus.QUARANTINED_CANDIDATE
 
-        # Align candidate relations across KBs
+        # Align candidate relations across KBs (anchored on seed relations + cosine alignment)
         compiled_relations: dict[str, OntologyRelationDef] = {}
         relation_alias_map: dict[str, str] = {}
+        compiled_rel_vecs: dict[str, list[float]] = {}
+
+        if resolved_seed is not None:
+            for s_rname, s_rdef in resolved_seed.relations.items():
+                cloned_r = s_rdef.model_copy(deep=True)
+                compiled_relations[s_rname] = cloned_r
+                if cloned_r.status == OntologyStatus.APPROVED:
+                    seeded_approved_relations.add(s_rname)
+                compiled_rel_vecs[s_rname] = self.embedding_provider.embed_text(
+                    f"{s_rname} {cloned_r.description} {' '.join(cloned_r.synonyms)}"
+                )
+                for syn in [s_rname, *cloned_r.synonyms]:
+                    nr = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                    if nr:
+                        relation_alias_map[nr] = s_rname
+            for rk, rv in resolved_seed.relation_alias_to_canonical.items():
+                nr = rk.strip().upper().replace(" ", "_").replace("-", "_")
+                if nr and rv in compiled_relations:
+                    relation_alias_map[nr] = rv
+
+        def _endpoint_cats(cnames: Sequence[str]) -> set[UpperOntologyCategory]:
+            return {
+                compiled_classes[cn].upper_category
+                for cn in cnames
+                if cn in compiled_classes
+            }
 
         for r_cand in raw_relations:
             norm_pred = r_cand.raw_predicate.strip().upper().replace(" ", "_").replace("-", "_")
@@ -973,20 +1282,43 @@ class AutomatedOntologyInducer:
             is_func = r_cand.is_functional
             is_trans = r_cand.is_transitive
 
-            for canon_pred, (c_doms, c_rngs, c_desc, c_func, c_trans, syn_preds) in _CANONICAL_RELATION_EQUIVALENCES.items():
-                if norm_pred in syn_preds or norm_pred == canon_pred:
-                    matched_pred = canon_pred
-                    dom_classes = list(c_doms)
-                    rng_classes = list(c_rngs)
-                    desc = c_desc
-                    is_func = c_func
-                    is_trans = c_trans
-                    break
+            if norm_pred in relation_alias_map and relation_alias_map[norm_pred] in compiled_relations:
+                matched_pred = relation_alias_map[norm_pred]
+
+            if matched_pred is None:
+                for canon_pred, (c_doms, c_rngs, c_desc, c_func, c_trans, syn_preds) in _CANONICAL_RELATION_EQUIVALENCES.items():
+                    if norm_pred in syn_preds or norm_pred == canon_pred:
+                        matched_pred = canon_pred
+                        dom_classes = list(c_doms)
+                        rng_classes = list(c_rngs)
+                        desc = c_desc
+                        is_func = c_func
+                        is_trans = c_trans
+                        break
+
+            rel_vec: list[float] | None = None
+            if matched_pred is None and compiled_rel_vecs:
+                rel_vec = self.embedding_provider.embed_text(f"{norm_pred} {desc}")
+                cand_dom_cats = _endpoint_cats(dom_classes)
+                cand_rng_cats = _endpoint_cats(rng_classes)
+                best_r_sim = 0.0
+                for ex_rname, ex_rdef in compiled_relations.items():
+                    ex_dom_cats = _endpoint_cats(ex_rdef.domain_classes)
+                    ex_rng_cats = _endpoint_cats(ex_rdef.range_classes)
+                    if cand_dom_cats and ex_dom_cats and not (cand_dom_cats & ex_dom_cats):
+                        continue
+                    if cand_rng_cats and ex_rng_cats and not (cand_rng_cats & ex_rng_cats):
+                        continue
+                    sim = cosine_similarity(rel_vec, compiled_rel_vecs[ex_rname])
+                    if sim >= self.alignment_cosine_threshold and sim > best_r_sim:
+                        best_r_sim = sim
+                        matched_pred = ex_rname
 
             target_pred = matched_pred or norm_pred
             if target_pred not in compiled_relations:
                 compiled_relations[target_pred] = OntologyRelationDef(
                     predicate=target_pred,
+                    domain_path=r_cand.domain_path,
                     domain_classes=dom_classes,
                     range_classes=rng_classes,
                     description=desc,
@@ -997,10 +1329,23 @@ class AutomatedOntologyInducer:
                     support_chunk_count=1,
                     confidence=r_cand.confidence,
                 )
+                compiled_rel_vecs[target_pred] = (
+                    rel_vec
+                    if rel_vec is not None
+                    else self.embedding_provider.embed_text(f"{target_pred} {desc}")
+                )
             else:
                 existing_rel = compiled_relations[target_pred]
                 if r_cand.kb_id not in existing_rel.source_kb_ids:
                     existing_rel.source_kb_ids.append(r_cand.kb_id)
+                if r_cand.domain_path and not existing_rel.domain_path:
+                    existing_rel.domain_path = r_cand.domain_path
+                for dc in dom_classes:
+                    if dc and dc not in existing_rel.domain_classes:
+                        existing_rel.domain_classes.append(dc)
+                for rc in rng_classes:
+                    if rc and rc not in existing_rel.range_classes:
+                        existing_rel.range_classes.append(rc)
                 existing_rel.support_chunk_count += 1
 
             if norm_pred != target_pred and norm_pred not in compiled_relations[target_pred].synonyms:
@@ -1015,12 +1360,14 @@ class AutomatedOntologyInducer:
                 _, _, _, _, _, syn_preds = _CANONICAL_RELATION_EQUIVALENCES[pred_name]
                 for syn in syn_preds:
                     relation_alias_map[syn] = pred_name
-            if (
+            if pred_name in seeded_approved_relations:
+                rel_def.status = OntologyStatus.APPROVED
+            elif (
                 len(rel_def.source_kb_ids) >= self.min_kb_support
                 or rel_def.support_chunk_count >= self.min_chunk_support
             ):
                 rel_def.status = OntologyStatus.APPROVED
-            else:
+            elif rel_def.status != OntologyStatus.DEPRECATED:
                 rel_def.status = OntologyStatus.QUARANTINED_CANDIDATE
 
         tbox = EnterpriseCompiledTBox(

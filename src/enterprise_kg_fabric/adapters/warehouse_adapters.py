@@ -203,7 +203,7 @@ def _introspect_sqlite_conn_to_uc_tables(
     *,
     catalog_name: str,
     schema_name: str,
-    owner: str = "lakehouse-data-eng",
+    owner: str = "",
     default_properties: dict[str, str] | None = None,
     table_enrichments: dict[str, dict[str, Any]] | None = None,
     updated_at_ms: int | None = None,
@@ -279,28 +279,29 @@ def _introspect_sqlite_conn_to_uc_tables(
             **base_props,
             **{str(k): str(v) for k, v in (extra.get("properties") or {}).items()},
         }
-        out.append(
-            {
-                "name": tname,
-                "catalog_name": catalog_name,
-                "schema_name": schema_name,
-                "table_type": "VIEW" if str(ttype_raw).lower() == "view" else "MANAGED",
-                "data_source_format": "DELTA",
-                "storage_location": (
-                    f"abfss://unity-catalog@lakehouse.dfs.core.windows.net/"
-                    f"{catalog_name}/{schema_name}/{tname}"
-                ),
-                "owner": str(extra.get("owner") or owner),
-                "comment": str(
-                    extra.get("comment")
-                    or f"Unity Catalog Delta table {catalog_name}.{schema_name}.{tname}"
-                ),
-                "updated_at": int(extra.get("updated_at") or now_ms),
-                "properties": merged_props,
-                "columns": uc_cols,
-                "table_constraints": constraints,
-            }
-        )
+        eff_owner = str(extra.get("owner") if extra.get("owner") is not None else owner).strip()
+        tbl_dict: dict[str, Any] = {
+            "name": tname,
+            "catalog_name": catalog_name,
+            "schema_name": schema_name,
+            "table_type": "VIEW" if str(ttype_raw).lower() == "view" else "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": (
+                f"abfss://unity-catalog@lakehouse.dfs.core.windows.net/"
+                f"{catalog_name}/{schema_name}/{tname}"
+            ),
+            "comment": str(
+                extra.get("comment")
+                or f"Unity Catalog Delta table {catalog_name}.{schema_name}.{tname}"
+            ),
+            "updated_at": int(extra.get("updated_at") or now_ms),
+            "properties": merged_props,
+            "columns": uc_cols,
+            "table_constraints": constraints,
+        }
+        if eff_owner:
+            tbl_dict["owner"] = eff_owner
+        out.append(tbl_dict)
     return out
 
 
@@ -309,7 +310,7 @@ def introspect_sqlite_to_unity_catalog_tables(
     *,
     catalog_name: str = "lakehouse_prod",
     schema_name: str = "default",
-    owner: str = "lakehouse-data-eng",
+    owner: str = "",
     default_properties: dict[str, str] | None = None,
     table_enrichments: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -340,7 +341,7 @@ def ddl_to_unity_catalog_tables(
     *,
     catalog_name: str = "lakehouse_prod",
     schema_name: str = "default",
-    owner: str = "lakehouse-data-eng",
+    owner: str = "",
     default_properties: dict[str, str] | None = None,
     table_enrichments: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:

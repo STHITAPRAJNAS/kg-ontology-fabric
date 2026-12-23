@@ -4,17 +4,16 @@ import asyncio
 import json
 import os
 import sys
-import time
 from pathlib import Path
 
 _SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-import asyncpg
-from neo4j import AsyncGraphDatabase
+import asyncpg  # noqa: E402
+from neo4j import AsyncGraphDatabase  # noqa: E402
 
-from enterprise_kg_fabric import (
+from enterprise_kg_fabric import (  # noqa: E402
     EnterpriseKGOntologyService,
     GraphRAGQueryRequest,
     KBSourceType,
