@@ -22,6 +22,7 @@ from ..models import (
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
+    OntologyAuditEntry,
     QueryMissRecord,
     RetrievedChunkContext,
     SyncJobRecord,
@@ -58,6 +59,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_page_metadata",
     "kg_page_selection",
     "kg_query_misses",
+    "kg_concept_audit",
     "kg_concepts",
     "kg_concept_conflicts",
 }
@@ -467,6 +469,16 @@ CREATE TABLE IF NOT EXISTS kg_page_selection (
 CREATE INDEX IF NOT EXISTS idx_kg_page_selection_status
     ON kg_page_selection (tenant_id, kb_id, status);
 
+-- Reviews of OKF concepts and conflicts. Kept apart from the ontology's own audit trail, which is stored inside
+-- the ontology document, so that a review never rewrites the ontology.
+CREATE TABLE IF NOT EXISTS kg_concept_audit (
+    tenant_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    entry_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, entry_id)
+);
+
 CREATE TABLE IF NOT EXISTS kg_query_misses (
     tenant_id TEXT NOT NULL,
     miss_id TEXT NOT NULL,
@@ -546,6 +558,8 @@ ALTER TABLE kg_page_metadata ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_metadata FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_concept_audit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_concept_audit FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_query_misses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_query_misses FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_concepts ENABLE ROW LEVEL SECURITY;
@@ -723,6 +737,18 @@ CREATE POLICY rls_page_metadata_shared_read ON kg_page_metadata
     USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
         AND tenant_id = '__shared__'
+    );
+
+-- No shared-read policy: reviews belong to one tenant
+DROP POLICY IF EXISTS rls_concept_audit_tenant ON kg_concept_audit;
+CREATE POLICY rls_concept_audit_tenant ON kg_concept_audit
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
     );
 
 -- No shared-read policy: questions are never visible to another tenant
@@ -1080,6 +1106,13 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def append_concept_audit(self, entry: OntologyAuditEntry) -> None:
+        return None
+
+    async def list_concept_audit(self, tenant_id: str, limit: int = 200) -> list[OntologyAuditEntry]:
+        """Newest first."""
+        return []
+
     async def record_query_miss(self, miss: QueryMissRecord) -> None:
         return None
 
@@ -1290,6 +1323,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._page_selections: dict[tuple[str, str, str], Any] = {}
         self._concepts: dict[tuple[str, str], Any] = {}
         self._query_misses: dict[tuple[str, str], QueryMissRecord] = {}
+        self._concept_audit: list[OntologyAuditEntry] = []
         self._concept_embeddings: dict[tuple[str, str], list[float]] = {}
         self._concept_conflicts: dict[tuple[str, str], Any] = {}
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
@@ -1420,6 +1454,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             out.append(rec.model_copy(deep=True))
         out.sort(key=lambda c: (c.domain_path, c.concept_id))
         return out
+
+    async def append_concept_audit(self, entry: OntologyAuditEntry) -> None:
+        self._concept_audit.append(entry.model_copy(deep=True))
+
+    async def list_concept_audit(self, tenant_id: str, limit: int = 200) -> list[OntologyAuditEntry]:
+        rows = [e.model_copy(deep=True) for e in reversed(self._concept_audit) if e.tenant_id == tenant_id]
+        return rows[:limit]
 
     async def record_query_miss(self, miss: QueryMissRecord) -> None:
         self._query_misses[(miss.tenant_id, miss.miss_id)] = miss.model_copy(deep=True)
@@ -3209,6 +3250,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_metadata WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_selection WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_concept_audit WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_query_misses WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_concepts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_concept_conflicts WHERE tenant_id = $1", tenant_id)
@@ -4740,6 +4782,25 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 continue
             out.append(rec)
         return out
+
+    async def append_concept_audit(self, entry: OntologyAuditEntry) -> None:
+        async with self._scoped_conn(entry.tenant_id) as conn:
+            await conn.execute(
+                "INSERT INTO kg_concept_audit (tenant_id, entry_id, entry_json) VALUES ($1, $2, $3::jsonb)",
+                entry.tenant_id,
+                entry.entry_id,
+                entry.model_dump_json(),
+            )
+
+    async def list_concept_audit(self, tenant_id: str, limit: int = 200) -> list[OntologyAuditEntry]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT entry_json FROM kg_concept_audit WHERE tenant_id = $1 "
+                "ORDER BY created_at DESC, entry_id DESC LIMIT $2",
+                tenant_id,
+                int(limit),
+            )
+        return [OntologyAuditEntry.model_validate(json.loads(r["entry_json"]) if isinstance(r["entry_json"], str) else r["entry_json"]) for r in rows]
 
     async def record_query_miss(self, miss: QueryMissRecord) -> None:
         async with self._scoped_conn(miss.tenant_id) as conn:

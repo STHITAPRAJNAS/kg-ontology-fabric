@@ -1051,9 +1051,28 @@ class OntologyGovernanceService:
     async def get_ontology_audit_trail(
         self, tenant_id: str = "enterprise_default", limit: int = 100
     ) -> list[OntologyAuditEntry]:
-        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="reader")
+        safe_tenant, acls = self.security.enforce_principal(tenant_id, None, required_role="reader")
         tbox = await self.load_or_get_tbox(safe_tenant)
-        return list(reversed(tbox.audit_trail))[:limit]
+        entries = [*tbox.audit_trail, *await self.concept_audit_entries(safe_tenant, acls, limit=limit)]
+        return sorted(entries, key=lambda e: e.created_at, reverse=True)[:limit]
+
+    async def concept_audit_entries(
+        self, tenant_id: str, caller_acl_groups: list[str] | None, *, limit: int = 200
+    ) -> list[OntologyAuditEntry]:
+        """Reviews of OKF concepts and conflicts, without those whose concepts the caller may not see."""
+        entries = await self.vector_store.list_concept_audit(tenant_id, limit=limit)
+        if caller_acl_groups is None or not entries:
+            return entries
+        concepts = await self.vector_store.list_concepts(
+            tenant_id, caller_acl_groups=caller_acl_groups, include_shared=False
+        )
+        visible = {c.concept_id for c in concepts}
+        visible |= {
+            cf.conflict_id
+            for cf in await self.vector_store.list_concept_conflicts(tenant_id, include_shared=False)
+            if set(cf.concept_ids) <= visible
+        }
+        return [e for e in entries if e.concept_name in visible]
 
     # -------------------------------------------------------------------------
     # Blast Radius, Draft Proposals, ODCS/OSI Data Contracts & OKF Bundles
@@ -2053,9 +2072,15 @@ class OntologyGovernanceService:
         all_conflicts = await self.vector_store.list_concept_conflicts(
             safe_tenant, include_shared=include_shared
         )
+        reviews = await self.concept_audit_entries(safe_tenant, safe_acls)
         files = export_okf_bundle_files(
             tenant_id=safe_tenant,
-            tbox=tbox,
+            # A copy: the export adds the concept reviews to its change log, not to the ontology
+            tbox=tbox.model_copy(
+                update={
+                    "audit_trail": sorted([*tbox.audit_trail, *reviews], key=lambda e: e.created_at)
+                }
+            ),
             entities=entities,
             active_edges=active_edges,
             caller_acl_groups=safe_acls,

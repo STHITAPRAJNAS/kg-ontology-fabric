@@ -682,6 +682,7 @@ class EnterpriseKGOntologyService:
         page_selection: Any = None,
         llm_budget: Any = None,
         max_chunks_per_page: int = 12,
+        scope: str = "all",
     ) -> KGGraphBuildReport:
         return await self.ingestion.build_or_update_knowledge_graph(
             tenant_id=tenant_id,
@@ -700,6 +701,7 @@ class EnterpriseKGOntologyService:
             page_selection=page_selection,
             llm_budget=llm_budget,
             max_chunks_per_page=max_chunks_per_page,
+            scope=scope,
         )
 
     async def list_held_facts(

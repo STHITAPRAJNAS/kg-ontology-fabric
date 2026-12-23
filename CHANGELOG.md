@@ -11,7 +11,11 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - Questions look for a named concept first, check that there is enough evidence, fall back to vector search over the whole corpus, and say so when nothing answers. REST `POST /v1/search/concepts`, MCP `search_concepts` and `get_concept`.
 - Questions that no concept could answer raise the priority of the pages that did, once three different callers have asked.
 
+- Ontology and OKF concepts can be built apart: `scope` is `graph`, `okf` or `all` in `POST /v1/graph/build` and the MCP build tool.
+
 ### Fixed (2026-12-23)
+- **Reviewing a concept re-saved the whole ontology** to log the review, and could overwrite an ontology change made at the same moment. Reviews now have their own table, `kg_concept_audit`. The audit list no longer names concepts the caller may not see.
+- **Swapped facts** are turned round and checked again instead of being lost.
 - **Reversed facts.** qwen3:8b accepted "B depends on A" when the source said "A depends on B". A claim that passes is now asked about again without showing which way round it was. This adds LLM calls, and some correct facts now wait in the held list.
 - **Lost work.** When a call failed or the budget ran out while a concept was written or a fact was checked, the page counted as done until its next edit. The next build now continues it.
 - **Two builds of one tenant at the same time** added every fact again. They now wait for each other. See `KG_FABRIC_BUILD_LOCK_WAIT_SEC`.

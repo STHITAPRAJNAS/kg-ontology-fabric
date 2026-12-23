@@ -166,6 +166,19 @@ When a user or agent calls `POST /v1/rag/query` (or MCP `query_hybrid_graph_rag`
 
 A large wiki is mostly notes, news and old plans. Reading every chunk with an LLM is slow, and it fills the graph with noise. So the app chooses first.
 
+### Ontology, graph, concepts and OKF are four different things
+
+| Layer | Holds | Does not hold |
+|---|---|---|
+| Ontology | Kinds of things and the relations allowed between them | Data, text or pointers |
+| Graph | Actual things and facts, using those kinds. Each fact has its quote | Definitions |
+| Concepts | What a term means, one cited claim at a time, with links to the source pages | New kinds or relations |
+| OKF bundle | A package of the other three for people and agents. An export only reads | Anything of its own |
+
+Each can be made alone. `scope: "graph"` in `POST /v1/graph/build` makes the ontology and the facts, `scope: "okf"` writes the concepts, and `"all"` (the default) does both. Writing or reviewing a concept never changes the ontology.
+
+One link is still missing: a concept written from a wiki page points to that page, but not to the warehouse table that holds its data, or to its ontology class. Tables loaded from a catalog do carry a `resource` pointer.
+
 ### Writing
 
 1. **Assemble.** Chunks are put back into pages from their metadata (page ID, chunk order, title, permissions). LlamaIndex tables work as they are.

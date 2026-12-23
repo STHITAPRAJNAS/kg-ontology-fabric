@@ -369,6 +369,12 @@ class KGFabricMcpServer:
                         },
                         "llm_budget": {"type": "integer"},
                         "max_chunks_per_page": {"type": "integer", "default": 12},
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "graph", "okf"],
+                            "default": "all",
+                            "description": "graph: ontology and facts. okf: cited concepts only. all: both.",
+                        },
                         "reconcile_sagas_first": {"type": "boolean", "default": False},
                     },
                 },
@@ -1008,6 +1014,7 @@ class KGFabricMcpServer:
                 max_chunks_per_page=(
                     int(args["max_chunks_per_page"]) if args.get("max_chunks_per_page") is not None else 12
                 ),
+                scope=str(args.get("scope") or "all"),
             )
             return report.model_dump()
 
@@ -1569,6 +1576,7 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         page_selection: str | None = None,
         llm_budget: int | None = None,
         max_chunks_per_page: int = 12,
+        scope: str = "all",
         reconcile_sagas_first: bool = False,
     ) -> dict[str, Any]:
         """Builds or incrementally updates the tenant's Knowledge Graph via durable cross-store sagas."""
@@ -1588,6 +1596,7 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "page_selection": page_selection,
                 "llm_budget": llm_budget,
                 "max_chunks_per_page": max_chunks_per_page,
+                "scope": scope,
                 "reconcile_sagas_first": reconcile_sagas_first,
             },
         )

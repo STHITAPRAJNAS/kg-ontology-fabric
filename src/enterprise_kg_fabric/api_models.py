@@ -54,6 +54,9 @@ class BuildGraphRequest(BaseModel):
     page_selection: Literal["scored", "all"] | None = None
     llm_budget: int | None = Field(default=None, ge=0)
     max_chunks_per_page: int = Field(default=12, ge=1, le=500)
+    scope: Literal["all", "graph", "okf"] = Field(
+        default="all", description="graph: ontology and facts. okf: cited concepts only. all: both."
+    )
 
 
 class ResolveHeldFactRequest(BaseModel):

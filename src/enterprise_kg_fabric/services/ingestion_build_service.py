@@ -95,6 +95,8 @@ class BuildInProgressError(RuntimeError):
     """Another build of the same tenant did not finish in time."""
 
 
+BUILD_SCOPES = ("all", "graph", "okf")
+
 # Tenants whose build the current task is part of
 _BUILDING: ContextVar[frozenset[str]] = ContextVar("kg_fabric_building", default=frozenset())
 
@@ -1495,13 +1497,19 @@ class GraphIngestionAndBuildService:
         page_selection: Any = None,
         llm_budget: Any = None,
         max_chunks_per_page: int = 12,
+        scope: str = "all",
     ) -> KGGraphBuildReport:
         """
         Builds one tenant's graph and concepts. Builds of the same tenant run one after another, in
         all processes: two at once would each add the same facts. A build that waits longer than
         `KG_FABRIC_BUILD_LOCK_WAIT_SEC` (default 600) raises `BuildInProgressError`.
+
+        `scope` keeps the two products apart: "graph" makes the ontology and the facts, "okf" writes
+        the cited concepts, and "all" does both. "okf" never changes the ontology or the graph.
         """
         args = {k: v for k, v in locals().items() if k != "self"}
+        if scope not in BUILD_SCOPES:
+            raise ValueError(f"scope must be one of {', '.join(BUILD_SCOPES)}")
         # The caller's own tenant can differ from the argument, and the lock is for the real one
         tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
         held = _BUILDING.get()
@@ -1538,6 +1546,7 @@ class GraphIngestionAndBuildService:
         page_selection: Any = None,
         llm_budget: Any = None,
         max_chunks_per_page: int = 12,
+        scope: str = "all",
     ) -> KGGraphBuildReport:
         with otel_span("kg_fabric.build_or_update_knowledge_graph"):
             if tenant_id == SHARED_TENANT_ID and get_current_principal() is not None:
@@ -1581,6 +1590,8 @@ class GraphIngestionAndBuildService:
                 if page_selection in ("scored", "all")
                 else ("scored" if live_llm_active else "all")
             )
+            if scope == "okf":
+                eff_page_selection = "scored"  # concepts are only written from picked pages
             if eff_page_selection != "scored":
                 if not tbox.classes and not tbox.relations:
                     tbox, _ = await self.governance.induce_and_align_ontology(
@@ -1770,7 +1781,9 @@ class GraphIngestionAndBuildService:
                     {kid for kid, _ in selected_keys if kid not in set(tbox.covered_kb_ids)}
                 )
                 induce_pages_fn = getattr(self.governance, "induce_ontology_from_pages", None)
-                if uncovered_selected_kbs and callable(induce_pages_fn):
+                if scope == "okf":
+                    pass  # the ontology stays as it is
+                elif uncovered_selected_kbs and callable(induce_pages_fn):
                     uncovered_pages = [
                         pages_by_key[(kid, pid)]
                         for kid, pid in sorted(selected_keys)
@@ -1806,7 +1819,7 @@ class GraphIngestionAndBuildService:
                     for kid, pid in sorted(concept_page_keys)
                     if (kid, pid) in pages_by_key
                 ]
-                if selected_page_records and self._concepts_service is not None:
+                if selected_page_records and self._concepts_service is not None and scope != "graph":
                     concept_result = await self._concepts_service.build_concepts_from_pages(
                         safe_tenant,
                         selected_page_records,
@@ -1844,7 +1857,7 @@ class GraphIngestionAndBuildService:
                         await self.vector_store.save_page_selections(updated_sels)
 
                 # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
-                for kid, zm_docs in sorted(zero_model_kb_doc_ids.items()):
+                for kid, zm_docs in sorted(zero_model_kb_doc_ids.items() if scope != "okf" else ()):
                     zm_chunks = await self.vector_store.fetch_kb_chunks(
                         kid,
                         only_unindexed_or_changed=incremental,
@@ -1861,7 +1874,7 @@ class GraphIngestionAndBuildService:
 
                 # 2. Selected prose pages: prioritize headings, tables & named-entity chunks up to `max_chunks_per_page`.
                 #    Unselected pages keep existing facts unless their content hash changed since last watermark!
-                for (kid, pid), prec in sorted(pages_by_key.items()):
+                for (kid, pid), prec in sorted(pages_by_key.items() if scope != "okf" else ()):
                     wm_map = watermarks_by_kb.get(kid, {})
                     ordered_p_chunks = [
                         prose_chunks_by_id[cid]

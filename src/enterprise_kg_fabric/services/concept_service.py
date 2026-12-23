@@ -786,8 +786,7 @@ class ConceptService:
         updated.content_sha256 = updated.compute_meaning_sha256()
         await self.vector_store.save_concepts([updated])
 
-        tbox = await self.governance.load_or_get_tbox(safe_tenant)
-        tbox.audit_trail.append(
+        await self.vector_store.append_concept_audit(
             OntologyAuditEntry(
                 entry_id=f"aud_{uuid.uuid4().hex[:10]}",
                 tenant_id=safe_tenant,
@@ -799,11 +798,9 @@ class ConceptService:
                     f"domain={updated.domain_path}; version={updated.content_sha256[:12]}; "
                     f"note={note.strip()}"
                 ),
-                tbox_version=tbox.version,
                 created_at=stamp_iso,
             )
         )
-        await self.governance.save_and_publish_tbox(tbox)
         return updated
 
     async def _source_bodies(self, concept: ConceptRecord) -> dict[str, str]:
@@ -992,8 +989,7 @@ class ConceptService:
 
         await self.vector_store.save_concept_conflicts([updated_conf])
 
-        tbox = await self.governance.load_or_get_tbox(safe_tenant)
-        tbox.audit_trail.append(
+        await self.vector_store.append_concept_audit(
             OntologyAuditEntry(
                 entry_id=f"aud_{uuid.uuid4().hex[:10]}",
                 tenant_id=safe_tenant,
@@ -1005,9 +1001,7 @@ class ConceptService:
                     f"domains={','.join(covered_now)}; status={updated_conf.status}; "
                     f"concepts={','.join(updated_conf.concept_ids)}; note={note.strip()}"
                 ),
-                tbox_version=tbox.version,
                 created_at=now_iso,
             )
         )
-        await self.governance.save_and_publish_tbox(tbox)
         return updated_conf

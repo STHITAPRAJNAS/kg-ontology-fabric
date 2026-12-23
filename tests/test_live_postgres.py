@@ -238,3 +238,16 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
         await adm.close()
         assert await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback")) == []
         assert store.source_search_failures_total == 1
+
+
+@pytest.mark.asyncio
+async def test_concept_reviews_are_kept_per_tenant() -> None:
+    from enterprise_kg_fabric.models import OntologyAuditEntry
+
+    async with _Db() as db:
+        store = await db.app_store()
+        for tenant in ("t1", "t2"):
+            await store.append_concept_audit(
+                OntologyAuditEntry(entry_id="e1", tenant_id=tenant, action="CONCEPT_APPROVE", concept_kind="OKF_CONCEPT", concept_name=f"c-{tenant}")
+            )
+        assert [e.concept_name for e in await store.list_concept_audit("t1")] == ["c-t1"]
