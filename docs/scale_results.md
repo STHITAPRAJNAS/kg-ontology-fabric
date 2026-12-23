@@ -93,7 +93,22 @@ Tier XS (200 pages, seed 23) with qwen3:8b on an RTX 3080, graph in memory. 131 
 
 The counts are small. They show that the parts work with a real model, not how accurate it is.
 
-@@QA@@
+## Answer quality (generated questions)
+
+The questions were made from the planted facts, and qwen3:8b wrote and marked the answers. Commit `77cde5d`.
+
+| Way of finding evidence | XS (18 questions) | S (91 questions) | Mean evidence, S | Median retrieval, S |
+|---|---|---|---|---|
+| Hybrid search | 18 | 88 | 629 characters | 51 ms |
+| Graph, no concepts | 16 | 86 | 653 characters | 65 ms |
+| **Concept first** | 18 | 90 | 246 characters | 312 ms |
+| Concept first, random pages | 18 | 90 | 204 characters | 102 ms |
+
+- **No proven gain over hybrid search.** On S, concept first won 3 questions and lost 1: +2.2 points, 95% interval −2.2 to +6.6.
+- **No proven gain from choosing pages by score.** Random pages scored the same as selected pages.
+- **Less text, more time.** Concept first used about 60% less evidence text than hybrid search and took about six times as long to retrieve it.
+- The S index was built with the stand-in LLM. Only the answers and marks came from a real model.
+- The one answer marked wrong for concept first (voided card exposure) gives both teams' rules. It looks right, but the mark stands.
 
 ## Not proven
 
