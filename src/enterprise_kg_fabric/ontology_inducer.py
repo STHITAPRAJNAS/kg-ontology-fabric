@@ -38,6 +38,8 @@ class RawCandidateClass:
     properties: list[str] = field(default_factory=list)
     domain_path: str = ""
     evidence_page_ids: list[str] = field(default_factory=list)
+    # False when no cited text mentions the class: it may be proposed, but earns no support
+    grounded: bool = True
 
 
 @dataclass
@@ -385,6 +387,34 @@ _CANONICAL_RELATION_EQUIVALENCES: dict[str, tuple[list[str], list[str], str, boo
 }
 
 
+_GENERIC_CLASS_TOKENS = frozenset(
+    "entity record object item type class concept node def system service asset process event policy "
+    "standard contract agreement note audit rule spec specification metric data artifact document "
+    "model".split()
+)
+
+
+def _term_core_tokens(term: str) -> list[str]:
+    parts = [
+        t.lower()
+        for t in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+", term)
+        if len(t) >= 3
+    ]
+    return [t for t in parts if t not in _GENERIC_CLASS_TOKENS] or parts
+
+
+def _text_grounds_class(text: str, cls_name: str, syn_names: Sequence[str] = ()) -> bool:
+    """True when every distinguishing word of the class name, or of one synonym, is in `text`."""
+    page_words = set(re.findall(r"[a-z0-9]{3,}", text.lower()))
+    return any(
+        bool(req)
+        and all(
+            any(pw.startswith(tok[:5]) or tok.startswith(pw[:5]) for pw in page_words) for tok in req
+        )
+        for req in (_term_core_tokens(term) for term in [cls_name, *syn_names])
+    )
+
+
 class AutomatedOntologyInducer:
     """
     Bottom-Up Multi-KB Automated Ontology Induction & Alignment Engine:
@@ -708,6 +738,10 @@ class AutomatedOntologyInducer:
                                 chunk_id=sup_cid,
                                 confidence=0.88,
                                 domain_path=dom_path,
+                                grounded=any(
+                                    _text_grounds_class(c.text, name, syns)
+                                    for c in batch_map.get(sup_kb, [])
+                                ),
                             )
                         )
 
@@ -1205,8 +1239,8 @@ class AutomatedOntologyInducer:
                     domain_path=cand.domain_path,
                     description=matched_desc,
                     synonyms=[],
-                    source_kb_ids=[cand.kb_id],
-                    support_chunk_count=1,
+                    source_kb_ids=[cand.kb_id] if cand.grounded else [],
+                    support_chunk_count=1 if cand.grounded else 0,
                     confidence=cand.confidence,
                 )
                 compiled_class_vecs[target_name] = (
@@ -1216,11 +1250,11 @@ class AutomatedOntologyInducer:
                 )
             else:
                 existing = compiled_classes[target_name]
-                if cand.kb_id not in existing.source_kb_ids:
+                if cand.grounded and cand.kb_id not in existing.source_kb_ids:
                     existing.source_kb_ids.append(cand.kb_id)
                 if cand.domain_path and not existing.domain_path:
                     existing.domain_path = cand.domain_path
-                existing.support_chunk_count += 1
+                existing.support_chunk_count += int(cand.grounded)
                 existing.confidence = max(existing.confidence, cand.confidence)
 
             if cand.raw_name != target_name and cand.raw_name not in compiled_classes[target_name].synonyms:
@@ -1899,68 +1933,12 @@ class AutomatedOntologyInducer:
                 except Exception:
                     continue
 
-                _generic_cls_tokens = frozenset(
-                    {
-                        "entity",
-                        "record",
-                        "object",
-                        "item",
-                        "type",
-                        "class",
-                        "concept",
-                        "node",
-                        "def",
-                        "system",
-                        "service",
-                        "asset",
-                        "process",
-                        "event",
-                        "policy",
-                        "standard",
-                        "contract",
-                        "agreement",
-                        "note",
-                        "audit",
-                        "rule",
-                        "spec",
-                        "specification",
-                        "metric",
-                        "data",
-                        "artifact",
-                        "document",
-                        "model",
-                    }
-                )
-
-                def _term_core_tokens(term: str) -> list[str]:
-                    parts = [
-                        t.lower()
-                        for t in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+", term)
-                        if len(t) >= 3
-                    ]
-                    non_generic = [t for t in parts if t not in _generic_cls_tokens]
-                    return non_generic if non_generic else parts
-
                 def _page_grounds_class(
                     p_obj: PageRecord, cls_name: str, syn_names: Sequence[str]
                 ) -> bool:
-                    hay = f"{p_obj.title}\n{_get_page_text(p_obj)}".lower()
-                    page_words = re.findall(r"[a-z0-9]{3,}", hay)
-                    if not page_words:
-                        return False
-                    for candidate_term in [cls_name, *syn_names]:
-                        req_tokens = _term_core_tokens(candidate_term)
-                        if not req_tokens:
-                            continue
-                        if all(
-                            any(
-                                pw.startswith(tok[: min(len(tok), 5)]) or tok.startswith(pw[: min(len(pw), 5)])
-                                for pw in page_words
-                            )
-                            for tok in req_tokens
-                        ):
-                            return True
-                    return False
+                    return _text_grounds_class(
+                        f"{p_obj.title}\n{_get_page_text(p_obj)}", cls_name, syn_names
+                    )
 
                 for item in (payload.get("classes") or [])[:8]:
                     if not isinstance(item, dict):

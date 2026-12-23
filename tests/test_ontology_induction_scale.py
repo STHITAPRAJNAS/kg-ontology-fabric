@@ -518,3 +518,47 @@ def test_invented_compound_class_citing_real_pages_that_only_mention_generic_wor
     assert "PaymentServiceWarpDrive" not in tbox.classes
     assert "LedgerReconciliationJob" in tbox.classes
     assert tbox.classes["LedgerReconciliationJob"].status == OntologyStatus.APPROVED
+
+
+def test_kb_level_induction_does_not_approve_a_class_no_cited_text_mentions() -> None:
+    """Review 3, rest of R2: the older per-KB path must hold invented classes for a steward."""
+    embedder = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+
+    class _LLM(StructuredLLMExtractorAdapter):
+        def __init__(self) -> None:
+            super().__init__(provider="ollama", model_name="fake-qwen", use_live_llm=True)
+
+        def generate_text_sync(
+            self, prompt: str, system_prompt: str = "", *, json_format: object = None
+        ) -> str | None:
+            kbs = sorted(set(re.findall(r"\[kb=(\S+)", prompt)))
+            names = ("PaymentServiceWarpDrive", "SettlementWindow")
+            return json.dumps(
+                {"classes": [{"name": n, "description": n, "supporting_kb_ids": kbs} for n in names]}
+            )
+
+    inducer = AutomatedOntologyInducer(
+        embedding_provider=embedder,
+        min_kb_support_for_approval=2,
+        min_chunk_support_for_approval=2,
+        domain_pack="generic",
+        llm_extractor=_LLM(),
+    )
+    chunks = {
+        f"kb{i}": [
+            VectorChunkRecord(
+                chunk_id=f"c{i}",
+                kb_id=f"kb{i}",
+                tenant_id="t",
+                doc_id=f"d{i}",
+                text=f"The payment service honours the settlement window of region {i}.",
+                domain_tag="finance",
+            )
+        ]
+        for i in range(4)
+    }
+    tbox, _ = inducer.induce_enterprise_tbox(chunks, "t")
+    assert tbox.classes["SettlementWindow"].status == OntologyStatus.APPROVED
+    invented = tbox.classes["PaymentServiceWarpDrive"]
+    assert invented.status == OntologyStatus.QUARANTINED_CANDIDATE
+    assert invented.source_kb_ids == [] and invented.support_chunk_count == 0
