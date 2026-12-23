@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import logging
 import os
 import re
 from typing import Any
@@ -30,6 +31,8 @@ from .provenance_verifier import (
     build_source_locator_from_chunk_span,
     strip_contextual_prefix,
 )
+
+logger = logging.getLogger(__name__)
 
 # Reuse AsyncCircuitBreaker from the user's published `agentic-composite-memory` SDK when installed
 try:
@@ -378,37 +381,58 @@ class StructuredLLMExtractorAdapter:
         "additionalProperties": False,
     }
 
+    def _ollama_chat(
+        self, messages: list[dict[str, str]], json_format: dict[str, Any] | str | None
+    ) -> tuple[dict[str, Any], bool]:
+        """
+        One chat call. The second value is True when the prompt or the answer did not fit: Ollama
+        drops the start of a long prompt and stops a long answer without reporting an error.
+        """
+        import httpx
+
+        num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "8192")))
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "stream": False,
+            "think": False,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": num_ctx,
+                "num_predict": max(1024, num_ctx * 3 // 8),
+                "repeat_penalty": 1.05,
+            },
+            "messages": messages,
+        }
+        if json_format is not None:
+            body["format"] = json_format
+        resp = httpx.post(f"{self.ollama_base_url}/api/chat", timeout=self.ollama_timeout_sec, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+        used_in, used_out = int(data.get("prompt_eval_count") or 0), int(data.get("eval_count") or 0)
+        self.llm_usage["calls"] += 1
+        self.llm_usage["input_tokens"] += used_in
+        self.llm_usage["output_tokens"] += used_out
+        cut = data.get("done_reason") == "length" or used_in + used_out >= num_ctx
+        if cut:
+            self.llm_usage["truncated"] = self.llm_usage.get("truncated", 0) + 1
+            logger.warning(
+                "Ollama cut a request (%d tokens in, %d out, window %d). Raise KG_FABRIC_OLLAMA_NUM_CTX.",
+                used_in, used_out, num_ctx,
+            )
+        return data, cut
+
     def _call_ollama_structured(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
     ) -> _LLMStructuredExtractionPayload:
-        import httpx
-
-        num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "4096")))
-        resp = httpx.post(
-            f"{self.ollama_base_url}/api/chat",
-            timeout=self.ollama_timeout_sec,
-            json={
-                "model": self.model_name,
-                "stream": False,
-                "think": False,
-                "format": self._OLLAMA_EXTRACTION_SCHEMA,
-                "options": {
-                    "temperature": 0.0,
-                    "num_ctx": num_ctx,
-                    "num_predict": 1024,
-                    "repeat_penalty": 1.05,
-                },
-                "messages": [
-                    {"role": "system", "content": "You are a strict Knowledge Graph triple extractor."},
-                    {"role": "user", "content": self._build_extraction_prompt(chunk, tbox)},
-                ],
-            },
+        data, cut = self._ollama_chat(
+            [
+                {"role": "system", "content": "You are a strict Knowledge Graph triple extractor."},
+                {"role": "user", "content": self._build_extraction_prompt(chunk, tbox)},
+            ],
+            self._OLLAMA_EXTRACTION_SCHEMA,
         )
-        resp.raise_for_status()
-        data = resp.json()
-        self.llm_usage["calls"] += 1
-        self.llm_usage["input_tokens"] += int(data.get("prompt_eval_count") or 0)
-        self.llm_usage["output_tokens"] += int(data.get("eval_count") or 0)
+        if cut:
+            raise ValueError("Ollama cut the extraction request or its answer")
         raw = str((data.get("message") or {}).get("content") or "{}").strip()
         raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.S).strip()
         return _LLMStructuredExtractionPayload.model_validate_json(raw)
@@ -727,38 +751,14 @@ class StructuredLLMExtractorAdapter:
             return None
         try:
             if self.provider == "ollama":
-                import httpx
-
                 msgs: list[dict[str, str]] = []
                 if system_prompt:
                     msgs.append({"role": "system", "content": system_prompt})
                 msgs.append({"role": "user", "content": prompt})
-                num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "4096")))
-                req_body: dict[str, Any] = {
-                    "model": self.model_name,
-                    "stream": False,
-                    "think": False,
-                    "options": {
-                        "temperature": 0.0,
-                        "num_ctx": num_ctx,
-                        "num_predict": 1024,
-                        "repeat_penalty": 1.05,
-                    },
-                    "messages": msgs,
-                }
-                if json_format is not None:
-                    req_body["format"] = json_format
-                resp = httpx.post(
-                    f"{self.ollama_base_url}/api/chat",
-                    timeout=self.ollama_timeout_sec,
-                    json=req_body,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                self.llm_usage["calls"] += 1
-                self.llm_usage["input_tokens"] += int(data.get("prompt_eval_count") or 0)
-                self.llm_usage["output_tokens"] += int(data.get("eval_count") or 0)
+                data, cut = self._ollama_chat(msgs, json_format)
                 self.circuit_breaker.record_success()
+                if cut and json_format is not None:
+                    return None  # half a JSON document is not an answer
                 content = str((data.get("message") or {}).get("content") or "").strip()
                 content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.S).strip()
                 return content or None
