@@ -1028,8 +1028,12 @@ class GraphIngestionAndBuildService:
                 native_kb_dim=native_kb_dim,
                 audit_counts=self.pii_redaction_audit_counts,
             )
+            place: dict[str, int] = {}
             for chk in parsed:
                 chk.metadata["acl_groups"] = list(chk.acl_groups)
+                # Without its place in the page, a text cannot be put together again, and no concept
+                # can be written from it
+                chk.metadata["chunk_index"] = place[chk.doc_id] = place.get(chk.doc_id, -1) + 1
                 # Facts that came with the document count as content: an OKF file can change a
                 # relation, or a catalog a key, without changing a word of its text.
                 given = [chk.metadata.get(k) for k in ("structured_entities", "structured_triples")]

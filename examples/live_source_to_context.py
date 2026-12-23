@@ -85,7 +85,7 @@ async def main() -> int:
         check("four pages read", rep["added"] == 4, rep["warnings"])
         await wait(svc, "first build in the worker")
         check("graph has facts", await svc.graph_store.count_entities(T) > 0, await svc.graph_store.count_entities(T))
-        print("concepts:", [(c.title, c.status, c.acl_groups) for c in await svc.list_concepts(tenant_id=T)])
+        print("concepts:", [(c.title, c.status, c.acl_groups) for c in await svc.list_concepts(tenant_id=T)], flush=True)
         qs = [
             {"q": "What is the wire cutoff for domestic wires?", "answer": "17:00", "page": "Wire cutoff times", "groups": STAFF},
             {"q": "How fast must a sanctions hit be decided?", "answer": ["four hours", "4 hours"], "page": "Sanctions hits runbook", "groups": STAFF},
@@ -98,7 +98,11 @@ async def main() -> int:
         print(json.dumps({k: v for k, v in score.items() if k != "rows"}))
         for r in score["rows"]:
             print("  ", "ok  " if r["ok"] else "MISS", r["q"], {k: v for k, v in r.items() if k in {"answerable", "answer_in_context", "page_cited", "tokens", "ms"}})
-        check("the restricted number never reaches staff", "2,500" not in (await ask("fraud threshold new customers 2,500 dollars", STAFF)).text)
+        leak = await ask("fraud threshold for new customers in dollars", STAFF)
+        check("the restricted number never reaches staff", "2,500" not in leak.text and "Fraud Lab" not in leak.text, leak.text[:300] if "2,500" in leak.text else "")
+        concepts = await svc.list_concepts(tenant_id=T)
+        check("concepts were written", len(concepts) > 0)
+        check("a concept keeps the readers of its page", all(c.acl_groups == ["user:ann", "user:ann@acme.com"] for c in concepts if any(s.page_id == "3" for s in c.sources)))
 
         site.page("1", PAGES["1"][1].replace("17:00", "18:15"), PAGES["1"][0])
         site.limits["2"] = ("VIEW_RESTRICTED", [("read", "group", "risk")])

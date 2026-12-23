@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from enterprise_kg_fabric.models import (
     KBSourceType,
     PageMetadataMapping,
@@ -227,3 +229,20 @@ def test_page_without_source_date_leaves_updated_at_none() -> None:
     pages, _ = assemble_pages([c0], _reg())
     assert len(pages) == 1
     assert pages[0].updated_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_document_loaded_through_the_service_keeps_its_order() -> None:
+    from enterprise_kg_fabric.models import RawDocumentInput
+    from enterprise_kg_fabric.service import EnterpriseKGOntologyService
+
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=64)
+    text = "\n\n".join(f"## Part {n}\n\n" + f"Sentence {n} of the guide. " * 60 for n in range(5))
+    docs = [RawDocumentInput(doc_id=d, kb_id="kb", tenant_id="a", title=d, content=text, metadata={"chunk_index": 0}) for d in ("one", "two")]
+    await svc.ingest_raw_documents(docs)
+    chunks = await svc.vector_store.fetch_kb_chunks("kb", tenant_id="a")
+    pages, _ = assemble_pages(list(reversed(chunks)))
+    assert len(pages) == 2 and len(chunks) > 10 and all(p.order_reliable for p in pages)
+    for p in pages:
+        joined = page_text(p, chunks) if callable(page_text) else ""
+        assert [joined.index(f"Sentence {n} ") for n in range(5)] == sorted(joined.index(f"Sentence {n} ") for n in range(5))

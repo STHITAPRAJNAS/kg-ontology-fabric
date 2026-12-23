@@ -33,6 +33,7 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `KG_FABRIC_JWT_PRINCIPAL_CLAIMS` turns verified JWT claims into `group:` and `user:` tokens.
 
 ### Fixed (2026-12-23)
+- **Documents loaded through this service never became concepts.** Their pieces had no place number, so the page counted as unreliable. Load such documents again once after the upgrade. Tables from LlamaIndex were not affected.
 - **A background build ignored most of its settings**, such as `scope`, `kb_ids` and `llm_budget`.
 - **Running jobs were listed as failed** by other processes after 45 seconds.
 - **One broken source stopped the scheduled sync** of every tenant.

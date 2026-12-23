@@ -58,7 +58,8 @@ async def score_context(svc: Any, tenant_id: str, questions: list[dict[str, Any]
             row["ok"] = not pack.answerable
         else:
             text = f" {_norm(' '.join(i.text for i in pack.items))} "
-            row["answer_in_context"] = any(f" {_norm(a)} " in text or f" {_norm(a)}." in text for a in q["answer"])
+            wanted = [q["answer"]] if isinstance(q["answer"], str) else q["answer"]
+            row["answer_in_context"] = any(f" {_norm(a)} " in text or f" {_norm(a)}." in text for a in wanted)
             row["ok"] = pack.answerable and row["answer_in_context"]
         if q.get("page"):
             cited = {_norm(v) for i in pack.items for s in i.sources for v in s.model_dump().values() if isinstance(v, str) and v}
