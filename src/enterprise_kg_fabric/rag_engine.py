@@ -295,7 +295,7 @@ class EnterpriseHybridGraphRAGEngine:
             else None
         )
         if route_exp is not None:
-            evidence = concept_flow.concept_evidence(found.named)
+            evidence = concept_flow.concept_evidence(found.named, found.conflicts)
             if evidence:
                 resp = GraphRAGQueryResponse(
                     query=request.query,
@@ -335,7 +335,7 @@ class EnterpriseHybridGraphRAGEngine:
             )
             for c in resp.community_summaries_used
         ]
-        concepts = concept_flow.concept_evidence(found.named)
+        concepts = concept_flow.concept_evidence(found.named, found.conflicts)
         resp.evidence = [*concepts, *facts, *themes, *chunks]
         resp.concepts = found.cards
         resp.conflicts = found.conflicts

@@ -205,11 +205,37 @@ def concept_card(concept: ConceptRecord, *, conflict: bool = False, score: float
     )
 
 
-def concept_evidence(concepts: Sequence[ConceptRecord]) -> list[EvidenceItem]:
+def concept_evidence(
+    concepts: Sequence[ConceptRecord], conflicts: Sequence[ConceptConflict] = ()
+) -> list[EvidenceItem]:
+    """
+    The cited claims of each concept. A sentence that a visible conflict turns on comes first when no
+    claim holds it: the writer may have lost it, and without it the answer shows one side only.
+    """
     items: list[EvidenceItem] = []
+    disputed = [(cid, " ".join(q.split())) for cf in conflicts for cid, q in sorted(cf.quotes.items())]
     for c in concepts:
         sources = {s.source_id: s for s in c.sources}
         trust, stale = compute_concept_trust(c), is_concept_stale(c)
+        known = " ".join(" ".join(f"{clm.text} {clm.quote}".split()) for sec in c.sections for clm in sec.claims)
+        for quote in dict.fromkeys(q for cid, q in disputed if cid == c.concept_id and q):
+            if quote in known:
+                continue
+            items.append(
+                EvidenceItem(
+                    kind="concept",
+                    text=quote,
+                    citations=[
+                        EvidenceCitation(kb_id=s.kb_id, page_id=s.page_id, title=s.title, url=s.url, quote=quote)
+                        for s in c.sources
+                    ],
+                    trust=trust,
+                    status=c.status,
+                    stale=stale,
+                    domain_path=c.domain_path,
+                    concept_id=c.concept_id,
+                )
+            )
         for sec in c.sections:
             for clm in sec.claims:
                 src = sources.get(clm.source_id)

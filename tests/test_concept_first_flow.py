@@ -184,3 +184,19 @@ async def test_written_answer_keeps_only_cited_sentences() -> None:
 )
 def test_citation_filter(raw: str, kept: str) -> None:
     assert keep_cited_sentences(raw, 2) == kept
+
+
+@pytest.mark.asyncio
+async def test_disputed_sentence_is_evidence_even_when_the_writer_lost_it() -> None:
+    svc = await _service()
+    risk_id = "finance/risk/metric/settled-volume"
+    rec = await svc.vector_store.get_concept(T, risk_id)
+    filler = "The figure is refreshed at 2 in the morning."
+    rec.sections = [ConceptSection(heading="Details", claims=[ConceptClaim(text=filler, source_id="s1", quote=filler)])]
+    await svc.vector_store.save_concepts([rec])
+    r = await _ask(svc, "What is settled volume?")
+    ours = [e for e in r.evidence if e.concept_id == risk_id]
+    assert ours[0].text == RISK_TEXT, "the answer model sees evidence only, so the rule must be in it"
+    assert ours[0].citations[0].page_id == "settled-volume" and ours[0].domain_path == "finance/risk"
+    pay = [e.text for e in r.evidence if e.concept_id != risk_id]
+    assert pay.count(PAY_TEXT) == 1, "a sentence that is already a claim must not appear twice"
