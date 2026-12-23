@@ -155,10 +155,14 @@ CREATE TABLE IF NOT EXISTS kb_federation_registry (
     embedding_dim INTEGER NOT NULL,
     embedding_model_id TEXT NOT NULL,
     column_mapping JSONB NOT NULL,
+    default_acl_groups JSONB,
     owner_team TEXT NOT NULL,
     security_classification TEXT NOT NULL,
     registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE kb_federation_registry
+    ADD COLUMN IF NOT EXISTS default_acl_groups JSONB;
 
 CREATE TABLE IF NOT EXISTS kb_ingestion_watermarks (
     kb_id TEXT NOT NULL,
@@ -725,9 +729,16 @@ class PgVectorStorePort(ABC):
         acl_groups: Sequence[str],
         doc_id: str | None = None,
         table_fqn: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
     ) -> list[str]:
         """Updates `acl_groups` in-place on matching chunks without re-embedding; returns affected chunk_ids."""
         return []
+
+    async def inspect_legacy_source_acls(
+        self, registration: VectorKBRegistration
+    ) -> dict[str, dict[str, Any] | None]:
+        """Returns `{fabric_chunk_id: source_metadata_dict_or_None}` across every synced row of `registration`."""
+        return {}
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         return {}
@@ -873,6 +884,121 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._proposals: dict[tuple[str, str], Any] = {}
         self._build_sagas: dict[tuple[str, str], GraphBuildSagaRecord] = {}
         self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
+        self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
+        self._legacy_source_errors: dict[str, Exception] = {}
+        self.last_skipped_missing_acl: dict[str, int] = {}
+
+    def seed_legacy_source_rows(
+        self,
+        table_name: str,
+        rows: Sequence[dict[str, Any]],
+        *,
+        raise_on_read: Exception | None = None,
+    ) -> None:
+        """Test/emulator helper seeding an external legacy `pgvector` table (`id`, `doc_id`, `content`, `metadata`, `embedding`, `updated_at`)."""
+        self._legacy_source_tables[table_name] = [dict(r) for r in rows]
+        if raise_on_read is not None:
+            self._legacy_source_errors[table_name] = raise_on_read
+        else:
+            self._legacy_source_errors.pop(table_name, None)
+
+    async def reverse_hydrate_from_legacy_pgvector_table(
+        self,
+        registration: VectorKBRegistration,
+        *,
+        enforce_allowlist: bool = True,
+        since_updated_at: str | None = None,
+        compute_canonical: bool = True,
+        include_native_embedding: bool = True,
+    ) -> list[VectorChunkRecord]:
+        from ..acl import resolve_row_acl
+
+        if registration.table_name in self._legacy_source_errors:
+            raise self._legacy_source_errors[registration.table_name]
+        cm = registration.column_mapping
+        src_rows = list(self._legacy_source_tables.get(registration.table_name, []))
+        if cm.updated_at_column and since_updated_at:
+            src_rows = [
+                r
+                for r in src_rows
+                if str(r.get(cm.updated_at_column) or "") > since_updated_at
+            ]
+        skipped = 0
+        hydrated: list[VectorChunkRecord] = []
+        for r in src_rows:
+            raw_meta = r.get(cm.metadata_column)
+            meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else None
+            resolved_acls = resolve_row_acl(meta_dict, registration.default_acl_groups)
+            if resolved_acls is None:
+                skipped += 1
+                continue
+            txt = str(r.get(cm.text_column) or "")
+            raw_emb = r.get(cm.embedding_column) or []
+            native_vec = [float(x) for x in raw_emb] if include_native_embedding and raw_emb else []
+            canon_vec = (
+                self.embedding_provider.embed_text(txt, dim=self.canonical_dim)
+                if compute_canonical
+                else []
+            )
+            upd = (
+                str(r[cm.updated_at_column])
+                if cm.updated_at_column and r.get(cm.updated_at_column)
+                else utc_now_iso()
+            )
+            hydrated.append(
+                VectorChunkRecord(
+                    chunk_id=f"{registration.tenant_id}::{registration.kb_id}::{r[cm.id_column]}",
+                    kb_id=registration.kb_id,
+                    tenant_id=registration.tenant_id,
+                    domain_tag=registration.domain_tag,
+                    doc_id=str(r.get(cm.doc_id_column) or r[cm.id_column]),
+                    text=txt,
+                    native_embedding=native_vec,
+                    native_embedding_dim=len(native_vec) or registration.embedding_dim,
+                    canonical_embedding=canon_vec,
+                    acl_groups=resolved_acls,
+                    metadata=dict(meta_dict) if meta_dict is not None else {},
+                    updated_at=upd,
+                )
+            )
+        self.last_skipped_missing_acl[registration.kb_id] = skipped
+        return hydrated
+
+    async def find_deleted_source_chunk_ids(
+        self, kb: VectorKBRegistration, page_size: int = 10_000
+    ) -> list[str]:
+        if kb.table_name not in self._legacy_source_tables:
+            return []
+        cm = kb.column_mapping
+        live_ids = {
+            f"{kb.tenant_id}::{kb.kb_id}::{r[cm.id_column]}"
+            for r in self._legacy_source_tables[kb.table_name]
+            if cm.id_column in r
+        }
+        return [
+            cid
+            for cid, chk in self._kb_tables.get(kb.kb_id, {}).items()
+            if chk.tenant_id == kb.tenant_id and cid not in live_ids
+        ]
+
+    async def inspect_legacy_source_acls(
+        self, registration: VectorKBRegistration
+    ) -> dict[str, dict[str, Any] | None]:
+        cm = registration.column_mapping
+        src_by_cid: dict[str, dict[str, Any] | None] = {}
+        if registration.table_name in self._legacy_source_tables:
+            for r in self._legacy_source_tables[registration.table_name]:
+                if cm.id_column not in r:
+                    continue
+                cid = f"{registration.tenant_id}::{registration.kb_id}::{r[cm.id_column]}"
+                raw_m = r.get(cm.metadata_column)
+                src_by_cid[cid] = dict(raw_m) if isinstance(raw_m, dict) else None
+        out: dict[str, dict[str, Any] | None] = {}
+        for cid, chk in self._kb_tables.get(registration.kb_id, {}).items():
+            if chk.tenant_id != registration.tenant_id:
+                continue
+            out[cid] = src_by_cid.get(cid)
+        return out
 
     @staticmethod
     def _held_acl_visible(rec_acls: Sequence[str], caller_acls: Sequence[str] | None) -> bool:
@@ -1253,11 +1379,15 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         acl_groups: Sequence[str],
         doc_id: str | None = None,
         table_fqn: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
     ) -> list[str]:
-        normalized = sorted({str(g).strip() for g in acl_groups if str(g).strip()}) or ["public"]
+        normalized = sorted({str(g).strip().lower() for g in acl_groups if str(g).strip()}) or ["public"]
+        cid_allow = set(chunk_ids) if chunk_ids is not None else None
         affected: list[str] = []
         for cid, chk in self._kb_tables.get(kb_id, {}).items():
             if chk.tenant_id != tenant_id:
+                continue
+            if cid_allow is not None and cid not in cid_allow:
                 continue
             if doc_id is not None and chk.doc_id != doc_id:
                 continue
@@ -1699,6 +1829,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._alias_pools: dict[str, Any] = {}
         self._advisory_lock_conns: dict[int, Any] = {}
         self._source_id_types: dict[str, str] = {}
+        self.last_skipped_missing_acl: dict[str, int] = {}
         # async (tenant_id, query_text, existing_kbs) -> the existing KBs worth searching; set by the service
         self.kb_router: Any = None
         self.fanout_concurrency = max(1, int(os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "8")))
@@ -1807,8 +1938,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 INSERT INTO kb_federation_registry (
                     kb_id, tenant_id, domain_tag, source_type, postgres_dsn_alias,
                     schema_name, table_name, embedding_dim, embedding_model_id,
-                    column_mapping, owner_team, security_classification
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12)
+                    column_mapping, default_acl_groups, owner_team, security_classification
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13)
                 ON CONFLICT (kb_id) DO UPDATE SET
                     domain_tag = EXCLUDED.domain_tag,
                     source_type = EXCLUDED.source_type,
@@ -1816,7 +1947,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     table_name = EXCLUDED.table_name,
                     embedding_dim = EXCLUDED.embedding_dim,
                     embedding_model_id = EXCLUDED.embedding_model_id,
-                    column_mapping = EXCLUDED.column_mapping
+                    column_mapping = EXCLUDED.column_mapping,
+                    default_acl_groups = EXCLUDED.default_acl_groups
                 WHERE kb_federation_registry.tenant_id = EXCLUDED.tenant_id
                 """,
                 registration.kb_id,
@@ -1829,6 +1961,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 registration.embedding_dim,
                 registration.embedding_model_id,
                 json.dumps(registration.column_mapping.model_dump()),
+                (
+                    json.dumps(registration.default_acl_groups)
+                    if registration.default_acl_groups is not None
+                    else None
+                ),
                 registration.owner_team,
                 registration.security_classification,
             )
@@ -2133,12 +2270,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         acl_groups: Sequence[str],
         doc_id: str | None = None,
         table_fqn: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
     ) -> list[str]:
-        normalized = sorted({str(g).strip() for g in acl_groups if str(g).strip()}) or ["public"]
+        normalized = sorted({str(g).strip().lower() for g in acl_groups if str(g).strip()}) or ["public"]
         acls_json = json.dumps(normalized)
         async with self._scoped_conn(tenant_id) as conn:
             clauses = ["tenant_id = $1", "kb_id = $2"]
             params: list[Any] = [tenant_id, kb_id, acls_json]
+            if chunk_ids is not None:
+                params.append(list(chunk_ids))
+                clauses.append(f"chunk_id = ANY(${len(params)}::text[])")
             if doc_id is not None:
                 params.append(doc_id)
                 clauses.append(f"doc_id = ${len(params)}")
@@ -2266,6 +2407,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     embedding_dim=r["embedding_dim"],
                     embedding_model_id=r["embedding_model_id"],
                     column_mapping=json.loads(r["column_mapping"]),
+                    default_acl_groups=(
+                        self._parse_json_safe(r["default_acl_groups"])
+                        if ("default_acl_groups" in r and r["default_acl_groups"] is not None)
+                        else None
+                    ),
                     owner_team=r["owner_team"],
                     security_classification=r["security_classification"],
                 )
@@ -2628,22 +2774,32 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             else:
                 rows = await conn.fetch(f"{core_sql} FROM {schema_q}.{table_q}")
 
+        from ..acl import resolve_row_acl
+
         hydrated: list[VectorChunkRecord] = []
-        raw_texts = [str(r["txt"]) for r in rows]
+        skipped = 0
+        valid_rows: list[tuple[Any, dict[str, Any] | None, list[str]]] = []
+        for r in rows:
+            raw_meta = self._parse_json_safe(r["meta"]) if r["meta"] else None
+            meta_dict = raw_meta if isinstance(raw_meta, dict) else None
+            resolved_acls = resolve_row_acl(meta_dict, registration.default_acl_groups)
+            if resolved_acls is None:
+                skipped += 1
+                continue
+            valid_rows.append((r, meta_dict, resolved_acls))
+
+        raw_texts = [str(r["txt"]) for r, _, _ in valid_rows]
         canon_vecs = (
             self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim)
             if raw_texts and compute_canonical
             else [[] for _ in raw_texts]
         )
-        for r, canon_vec in zip(rows, canon_vecs):
+        for (r, meta_dict, resolved_acls), canon_vec in zip(valid_rows, canon_vecs):
             native_vec = (
                 self._parse_json_safe(r["emb"])
                 if include_native_embedding and r["emb"]
                 else []
             )
-            meta = self._parse_json_safe(r["meta"]) if r["meta"] else {}
-            # Row-level ACLs declared in the source metadata govern the chunk in the fabric too
-            src_acls = meta.get("acl_groups") if isinstance(meta, dict) else None
             text_val = str(r["txt"])
             hydrated.append(
                 VectorChunkRecord(
@@ -2656,12 +2812,54 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     native_embedding=[float(x) for x in native_vec],
                     native_embedding_dim=len(native_vec) or registration.embedding_dim,
                     canonical_embedding=canon_vec,
-                    acl_groups=[str(g) for g in src_acls] if isinstance(src_acls, list) and src_acls else ["public"],
-                    metadata=meta if isinstance(meta, dict) else {},
+                    acl_groups=resolved_acls,
+                    metadata=dict(meta_dict) if meta_dict is not None else {},
                     updated_at=str(r["upd_ts"]) if has_upd_col and r["upd_ts"] else utc_now_iso(),
                 )
             )
+        self.last_skipped_missing_acl[registration.kb_id] = skipped
         return hydrated
+
+    async def inspect_legacy_source_acls(
+        self, registration: VectorKBRegistration
+    ) -> dict[str, dict[str, Any] | None]:
+        cm = registration.column_mapping
+        validate_legacy_table_access(
+            schema_name=registration.schema_name,
+            table_name=registration.table_name,
+            column_names=[cm.id_column, cm.metadata_column],
+            allowed_patterns=self.allowed_legacy_tables,
+            enforce_allowlist=True,
+        )
+        async with self._scoped_conn(registration.tenant_id) as conn:
+            synced_rows = await conn.fetch(
+                "SELECT chunk_id FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2",
+                registration.tenant_id,
+                registration.kb_id,
+            )
+        prefix = f"{registration.tenant_id}::{registration.kb_id}::"
+        synced_cids = [str(r["chunk_id"]) for r in synced_rows if str(r["chunk_id"]).startswith(prefix)]
+        if not synced_cids:
+            return {}
+        row_ids = [cid[len(prefix) :] for cid in synced_cids]
+        src_type = await self._source_id_type(registration)
+        async with self._scoped_alias_conn(
+            registration.postgres_dsn_alias, registration.tenant_id
+        ) as conn:
+            src_rows = await conn.fetch(
+                f'SELECT "{cm.id_column}"::text AS cid, "{cm.metadata_column}" AS meta '
+                f'FROM "{registration.schema_name}"."{registration.table_name}" '
+                f'WHERE "{cm.id_column}" = ANY($1::text[]::{src_type}[])',
+                row_ids,
+            )
+        by_src_id: dict[str, dict[str, Any] | None] = {}
+        for sr in src_rows:
+            parsed = self._parse_json_safe(sr["meta"]) if sr["meta"] else None
+            by_src_id[str(sr["cid"])] = parsed if isinstance(parsed, dict) else None
+        return {
+            cid: by_src_id.get(cid[len(prefix) :])
+            for cid in synced_cids
+        }
 
     def _scrub(self, text: str) -> str:
         return self.reference_text_scrubber(text) if self.reference_text_scrubber else text

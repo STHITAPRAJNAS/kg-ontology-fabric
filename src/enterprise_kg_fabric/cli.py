@@ -158,7 +158,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output file path (prints to stdout when omitted; required for neo4j_csv .zip)",
     )
 
-    # 5. `kg-fabric version`
+    # 5. `kg-fabric repair-acls`
+    p_rep = sub.add_parser(
+        "repair-acls",
+        help="Audit and retract/update synced chunks from existing pgvector KBs lacking valid source acl_groups",
+    )
+    p_rep.add_argument("--tenant", required=True, help="Tenant ID to audit/repair")
+    p_rep.add_argument("--kb", default="", help="Optional single KB ID to audit/repair")
+    p_rep.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply retractions and ACL updates (defaults to dry-run report only)",
+    )
+
+    # 6. `kg-fabric version`
     sub.add_parser("version", help="Print installed kg-fabric version")
 
     return parser
@@ -391,6 +404,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.buffer.write(payload)
             else:
                 print(payload)
+        return 0
+
+    if args.command == "repair-acls":
+        import json as _json
+
+        from .service import EnterpriseKGOntologyService
+
+        svc = EnterpriseKGOntologyService.from_env()
+
+        async def _run_repair() -> dict[str, object]:
+            try:
+                return await svc.repair_legacy_acls(
+                    tenant_id=args.tenant,
+                    kb_id=args.kb.strip() or None,
+                    apply=bool(args.apply),
+                )
+            finally:
+                await svc.close()
+
+        rep_out = asyncio.run(_run_repair())
+        print(_json.dumps(rep_out, indent=2))
         return 0
 
     return 1
