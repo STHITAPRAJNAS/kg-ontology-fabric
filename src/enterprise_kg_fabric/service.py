@@ -573,6 +573,13 @@ class EnterpriseKGOntologyService:
             tenant_id=tenant_id, kb_id=kb_id, apply=apply
         )
 
+    async def import_page_metadata(
+        self, tenant_id: str, kb_id: str, records: Sequence[Any]
+    ) -> dict[str, Any]:
+        return await self.ingestion.import_page_metadata(
+            tenant_id=tenant_id, kb_id=kb_id, records=records
+        )
+
     async def ingest_raw_documents(
         self, documents: Sequence[RawDocumentInput], native_kb_dim: int = 768
     ) -> list[VectorChunkRecord]:

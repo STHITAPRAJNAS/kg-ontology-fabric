@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -118,15 +118,75 @@ class KBSourceType(str, Enum):
     MANAGED_RAW_DOC_KB = "MANAGED_RAW_DOC_KB"
 
 
+class PageMetadataMapping(BaseModel):
+    """Maps optional page-level metadata keys inside embedded vector chunk metadata."""
+
+    page_id: str | None = None
+    chunk_index: str | None = None
+    title: str | None = None
+    url: str | None = None
+    space: str | None = None
+    version: str | None = None
+    labels: str | None = None
+    ancestors: str | None = None
+    status: str | None = None
+    author: str | None = None
+    updated_at: str | None = None
+    view_count: str | None = None
+    inbound_links: str | None = None
+
+
+class ImportedPageMetadataRecord(BaseModel):
+    """Out-of-band Confluence/SharePoint page metadata & permissions stored in `kg_page_metadata`."""
+
+    tenant_id: str = "enterprise_default"
+    kb_id: str = ""
+    page_id: str
+    acl_groups: list[str] | None = None
+    version: str | None = None
+    updated_at: str | None = None
+    space: str | None = None
+    labels: list[str] | None = None
+    author: str | None = None
+    owner: str | None = None
+    view_count: int | None = None
+    inbound_links: int | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        self.page_id = self.page_id.strip()
+        if not self.page_id:
+            raise ValueError("`page_id` in ImportedPageMetadataRecord must be non-empty.")
+        if self.acl_groups is not None:
+            cleaned = sorted({str(g).strip().lower() for g in self.acl_groups if str(g).strip()})
+            if not cleaned:
+                raise ValueError("`acl_groups` in ImportedPageMetadataRecord cannot be an empty list.")
+            self.acl_groups = cleaned
+
+
 class VectorKBColumnMapping(BaseModel):
     """Maps heterogeneous legacy pgvector table columns into the unified reader contract."""
 
+    layout: Literal["custom", "llamaindex"] = "custom"
     id_column: str = "chunk_id"
     text_column: str = "content"
     embedding_column: str = "embedding"
     metadata_column: str = "metadata"
     doc_id_column: str = "doc_id"
     updated_at_column: str = "updated_at"
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.layout == "llamaindex":
+            explicit = self.model_fields_set
+            if "id_column" not in explicit:
+                self.id_column = "node_id"
+            if "text_column" not in explicit:
+                self.text_column = "text"
+            if "metadata_column" not in explicit:
+                self.metadata_column = "metadata_"
+            if "doc_id_column" not in explicit:
+                self.doc_id_column = ""
+            if "updated_at_column" not in explicit:
+                self.updated_at_column = ""
 
 
 class VectorKBRegistration(BaseModel):
@@ -155,6 +215,11 @@ class VectorKBRegistration(BaseModel):
     embedding_dim: int = Field(default=768, ge=16, le=4096)
     embedding_model_id: str = Field(default="text-embedding-004")
     column_mapping: VectorKBColumnMapping = Field(default_factory=VectorKBColumnMapping)
+    page_mapping: PageMetadataMapping = Field(default_factory=PageMetadataMapping)
+    acl_metadata_keys: list[str] = Field(
+        default_factory=list,
+        description="Optional metadata keys containing immutable principal IDs (e.g. SharePoint `allowed_group_ids`, `allowed_siteGroup_ids`, `allowed_user_ids`). Display-name keys are forbidden.",
+    )
     default_acl_groups: list[str] | None = Field(
         default=None,
         description=(
@@ -162,15 +227,40 @@ class VectorKBRegistration(BaseModel):
             "omits `metadata.acl_groups`. When None (default), rows without `acl_groups` are refused."
         ),
     )
+    acknowledge_no_page_restrictions: bool = Field(
+        default=False,
+        description="Required (and recorded in the governance audit trail) before applying space-wide `default_acl_groups` to a LlamaIndex table lacking per-page restrictions.",
+    )
     owner_team: str = Field(default="platform-engineering")
     security_classification: str = Field(default="INTERNAL")
     registered_at: str = Field(default_factory=utc_now_iso)
 
     def model_post_init(self, __context: Any) -> None:
+        from .acl import _token_prefix_for_metadata_key
+
         self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
+        cleaned_keys: list[str] = []
+        for k in self.acl_metadata_keys:
+            ks = str(k).strip()
+            if not ks:
+                continue
+            _token_prefix_for_metadata_key(ks)  # raises ValueError on *_display_names
+            if ks not in cleaned_keys:
+                cleaned_keys.append(ks)
+        self.acl_metadata_keys = cleaned_keys
         if self.default_acl_groups is not None:
             cleaned = sorted({str(g).strip().lower() for g in self.default_acl_groups if str(g).strip()})
             self.default_acl_groups = cleaned or None
+        if (
+            self.column_mapping.layout == "llamaindex"
+            and self.default_acl_groups is not None
+            and not self.acknowledge_no_page_restrictions
+        ):
+            raise ValueError(
+                "LlamaIndex tables (such as Confluence) do not carry page-level restrictions; "
+                "either import page permissions via `kg-fabric import-page-metadata` or set "
+                "`acknowledge_no_page_restrictions=True` (recorded in the audit trail)."
+            )
         if self.shared_across_tenants:
             self.tenant_id = SHARED_TENANT_ID
         elif self.tenant_id == SHARED_TENANT_ID:

@@ -305,6 +305,14 @@ class PropertyGraphStorePort(ABC):
         """
         return 0, 0
 
+    async def rekey_chunk_provenance(
+        self,
+        tenant_id: str,
+        old_to_new: dict[str, str],
+    ) -> tuple[int, int]:
+        """Replaces re-indexed source chunk IDs in-place on entity and edge `source_chunk_ids`."""
+        return 0, 0
+
     _QUERY_STOPWORDS: frozenset[str] = frozenset(
         {
             "what",
@@ -586,6 +594,35 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                 edges_to_delete.append(eid)
 
         return deleted_entity_ids, len(set(edges_to_delete))
+
+    async def rekey_chunk_provenance(
+        self,
+        tenant_id: str,
+        old_to_new: dict[str, str],
+    ) -> tuple[int, int]:
+        if not old_to_new:
+            return 0, 0
+        ent_updated = 0
+        edge_updated = 0
+        for ent in self._entities.get(tenant_id, {}).values():
+            if any(c in old_to_new for c in ent.source_chunk_ids):
+                new_cids: list[str] = []
+                for c in ent.source_chunk_ids:
+                    mapped = old_to_new.get(c, c)
+                    if mapped not in new_cids:
+                        new_cids.append(mapped)
+                ent.source_chunk_ids = new_cids
+                ent_updated += 1
+        for edge in self._edges.get(tenant_id, {}).values():
+            if any(c in old_to_new for c in edge.source_chunk_ids):
+                new_cids = []
+                for c in edge.source_chunk_ids:
+                    mapped = old_to_new.get(c, c)
+                    if mapped not in new_cids:
+                        new_cids.append(mapped)
+                edge.source_chunk_ids = new_cids
+                edge_updated += 1
+        return ent_updated, edge_updated
 
     async def purge_tenant(self, tenant_id: str) -> int:
         ent_count = len(self._entities.pop(tenant_id, {}))
@@ -1731,6 +1768,73 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                     updates=node_acl_updates,
                 )
         return deleted_entities, deleted_edges
+
+    async def rekey_chunk_provenance(
+        self,
+        tenant_id: str,
+        old_to_new: dict[str, str],
+    ) -> tuple[int, int]:
+        if not old_to_new:
+            return 0, 0
+        driver = self._get_driver()
+        old_ids = list(old_to_new.keys())
+        async with driver.session() as session:
+            res_n = await session.run(
+                """
+                MATCH (n:Entity {tenant_id: $tenant_id})
+                WHERE ANY(c IN coalesce(n.source_chunk_ids, []) WHERE c IN $old_ids)
+                RETURN n.entity_id AS entity_id, coalesce(n.source_chunk_ids, []) AS cids
+                """,
+                tenant_id=tenant_id,
+                old_ids=old_ids,
+            )
+            node_updates = []
+            for r in await res_n.data():
+                new_cids: list[str] = []
+                for c in r["cids"] or []:
+                    mapped = old_to_new.get(str(c), str(c))
+                    if mapped not in new_cids:
+                        new_cids.append(mapped)
+                node_updates.append({"entity_id": str(r["entity_id"]), "cids": new_cids})
+            if node_updates:
+                await session.run(
+                    """
+                    UNWIND $updates AS u
+                    MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
+                    SET n.source_chunk_ids = u.cids
+                    """,
+                    tenant_id=tenant_id,
+                    updates=node_updates,
+                )
+
+            res_e = await session.run(
+                """
+                MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
+                WHERE ANY(c IN coalesce(rel.source_chunk_ids, []) WHERE c IN $old_ids)
+                RETURN rel.edge_id AS edge_id, coalesce(rel.source_chunk_ids, []) AS cids
+                """,
+                tenant_id=tenant_id,
+                old_ids=old_ids,
+            )
+            edge_updates = []
+            for r in await res_e.data():
+                new_cids = []
+                for c in r["cids"] or []:
+                    mapped = old_to_new.get(str(c), str(c))
+                    if mapped not in new_cids:
+                        new_cids.append(mapped)
+                edge_updates.append({"edge_id": str(r["edge_id"]), "cids": new_cids})
+            if edge_updates:
+                await session.run(
+                    """
+                    UNWIND $updates AS u
+                    MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(t:Entity {tenant_id: $tenant_id})
+                    SET rel.source_chunk_ids = u.cids
+                    """,
+                    tenant_id=tenant_id,
+                    updates=edge_updates,
+                )
+        return len(node_updates), len(edge_updates)
 
     async def get_entity_by_id(
         self, tenant_id: str, entity_id: str, include_shared: bool = True

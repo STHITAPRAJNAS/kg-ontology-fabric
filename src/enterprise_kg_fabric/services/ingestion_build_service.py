@@ -409,21 +409,47 @@ class GraphIngestionAndBuildService:
                 self.security.require_platform_admin()
             if is_incoming_legacy:
                 cm = registration.column_mapping
+                req_cols = [
+                    cm.id_column,
+                    cm.text_column,
+                    cm.embedding_column,
+                    cm.metadata_column,
+                ]
+                if cm.doc_id_column:
+                    req_cols.append(cm.doc_id_column)
+                if cm.updated_at_column:
+                    req_cols.append(cm.updated_at_column)
                 validate_legacy_table_access(
                     schema_name=registration.schema_name,
                     table_name=registration.table_name,
-                    column_names=[
-                        cm.id_column,
-                        cm.doc_id_column,
-                        cm.text_column,
-                        cm.embedding_column,
-                        cm.metadata_column,
-                    ],
+                    column_names=req_cols,
                     allowed_patterns=getattr(self.vector_store, "allowed_legacy_tables", None),
                     enforce_allowlist=bool(is_pg and get_current_principal() is not None),
                 )
 
         await self.vector_store.register_kb(registration)
+        if registration.acknowledge_no_page_restrictions and registration.default_acl_groups:
+            from ..models import OntologyAuditEntry
+
+            principal = get_current_principal()
+            actor = principal.subject if principal is not None else "system"
+            tbox = await self.governance.load_or_get_tbox(safe_tenant)
+            tbox.audit_trail.append(
+                OntologyAuditEntry(
+                    entry_id=f"aud::kb_ack_no_restrictions::{registration.kb_id}::{len(tbox.audit_trail) + 1}",
+                    tenant_id=safe_tenant,
+                    action="ACKNOWLEDGE_NO_PAGE_RESTRICTIONS",
+                    concept_kind="KB",
+                    concept_name=registration.kb_id,
+                    actor=actor,
+                    reason=(
+                        f"Acknowledged space-wide default_acl_groups={registration.default_acl_groups} "
+                        f"on table '{registration.table_name}' without per-page source restrictions."
+                    ),
+                    tbox_version=tbox.version,
+                )
+            )
+            await self.vector_store.save_tbox(tbox)
         return registration
 
     async def register_vector_kbs_batch(
@@ -635,6 +661,48 @@ class GraphIngestionAndBuildService:
             )
             if skipped_cnt > 0:
                 skipped_missing_acl[kb.kb_id] = skipped_cnt
+
+            if legacy_chunks and not kb.column_mapping.updated_at_column:
+                missing_cids = set(await self.vector_store.find_deleted_source_chunk_ids(kb))
+                if missing_cids:
+                    existing_chunks = await self.vector_store.fetch_kb_chunks(
+                        kb.kb_id, tenant_id=tenant_id
+                    )
+                    existing_ids = {c.chunk_id for c in existing_chunks}
+                    missing_by_key: dict[tuple[str, str], list[VectorChunkRecord]] = {}
+                    for ex_c in existing_chunks:
+                        if ex_c.chunk_id in missing_cids:
+                            missing_by_key.setdefault(
+                                (ex_c.doc_id, ex_c.content_sha256), []
+                            ).append(ex_c)
+                    old_to_new: dict[str, VectorChunkRecord] = {}
+                    for inc_c in legacy_chunks:
+                        if inc_c.chunk_id in existing_ids:
+                            continue
+                        cand_list = missing_by_key.get((inc_c.doc_id, inc_c.content_sha256))
+                        if not cand_list:
+                            continue
+                        matched_old = cand_list.pop(0)
+                        rewritten = inc_c.model_copy(deep=True)
+                        if not reference_mode:
+                            res = self.pii_redactor.analyze_and_redact(rewritten.text)
+                            rewritten.text = res.scrubbed_text
+                        else:
+                            rewritten.metadata = {
+                                **rewritten.metadata,
+                                "storage": "reference",
+                                "acl_groups": list(rewritten.acl_groups),
+                            }
+                        old_to_new[matched_old.chunk_id] = rewritten
+                    if old_to_new:
+                        await self.vector_store.rekey_reindexed_chunks(
+                            tenant_id, kb.kb_id, old_to_new
+                        )
+                        await self.graph_store.rekey_chunk_provenance(
+                            tenant_id,
+                            {old_id: new_c.chunk_id for old_id, new_c in old_to_new.items()},
+                        )
+
             changed = (await self.retract_rows_deleted_at_source(tenant_id, kb))["retracted"]
             if not legacy_chunks:
                 if changed and self._clusters is not None:
@@ -716,8 +784,34 @@ class GraphIngestionAndBuildService:
             to_retract: list[str] = []
             grouped_updates: dict[tuple[str, ...], list[str]] = {}
 
+            page_meta_map = await self.vector_store.fetch_page_metadata_map(
+                safe_tenant, kb.kb_id
+            )
+            existing_by_cid = {
+                c.chunk_id: c
+                for c in await self.vector_store.fetch_kb_chunks(kb.kb_id, tenant_id=safe_tenant)
+            }
             for cid, src_meta in sorted(source_metas.items()):
-                resolved = resolve_row_acl(src_meta, kb.default_acl_groups)
+                ex_chk = existing_by_cid.get(cid)
+                page_id_val = ""
+                if isinstance(src_meta, dict):
+                    page_id_val = str(
+                        src_meta.get("page_id")
+                        or src_meta.get("file_id")
+                        or src_meta.get("ref_doc_id")
+                        or src_meta.get("document_id")
+                        or src_meta.get("doc_id")
+                        or ""
+                    ).strip()
+                if not page_id_val and ex_chk is not None:
+                    page_id_val = ex_chk.doc_id
+                imp_meta = page_meta_map.get(page_id_val)
+                resolved = resolve_row_acl(
+                    src_meta,
+                    kb.default_acl_groups,
+                    acl_metadata_keys=kb.acl_metadata_keys,
+                    page_acl_override=imp_meta.acl_groups if imp_meta is not None else None,
+                )
                 if resolved is None:
                     to_retract.append(cid)
                     continue
@@ -767,6 +861,78 @@ class GraphIngestionAndBuildService:
             "graph_entities_removed": graph_entities_removed,
             "graph_edges_removed": graph_edges_removed,
             "chunks_acl_updated": int(sync_report.get("chunks_updated", 0)),
+        }
+
+    async def import_page_metadata(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        records: Sequence[Any],
+    ) -> dict[str, Any]:
+        """
+        Stores out-of-band Confluence/SharePoint page metadata & permissions in RLS-protected
+        `kg_page_metadata` and updates any already-synced chunks for those pages in place without
+        re-embedding.
+        """
+        from ..adapters.pgvector_store import _overlay_imported_page_metadata
+        from ..models import ImportedPageMetadataRecord
+
+        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
+        normalized_records: list[ImportedPageMetadataRecord] = []
+        for item in records:
+            rec = (
+                item.model_copy(deep=True)
+                if isinstance(item, ImportedPageMetadataRecord)
+                else ImportedPageMetadataRecord.model_validate(item)
+            )
+            rec.tenant_id = safe_tenant
+            rec.kb_id = kb_id
+            normalized_records.append(rec)
+
+        saved = await self.vector_store.upsert_page_metadata(normalized_records)
+        by_page = {r.page_id: r for r in normalized_records}
+
+        existing_chunks = await self.vector_store.fetch_kb_chunks(kb_id, tenant_id=safe_tenant)
+        chunks_to_upsert: list[VectorChunkRecord] = []
+        acl_grants: list[dict[str, Any]] = []
+        for chk in existing_chunks:
+            pid = str(
+                chk.metadata.get("page_id")
+                or chk.metadata.get("file_id")
+                or chk.metadata.get("ref_doc_id")
+                or chk.doc_id
+            ).strip()
+            imp = by_page.get(pid)
+            if imp is None:
+                continue
+            updated_chk = chk.model_copy(deep=True)
+            updated_chk.metadata = _overlay_imported_page_metadata(updated_chk.metadata, imp)
+            if imp.updated_at:
+                updated_chk.updated_at = imp.updated_at
+            if imp.acl_groups is not None and sorted(updated_chk.acl_groups) != list(imp.acl_groups):
+                updated_chk.acl_groups = list(imp.acl_groups)
+                acl_grants.append(
+                    {
+                        "kb_id": kb_id,
+                        "acl_groups": list(imp.acl_groups),
+                        "chunk_ids": [updated_chk.chunk_id],
+                    }
+                )
+            chunks_to_upsert.append(updated_chk)
+
+        if chunks_to_upsert:
+            await self.vector_store.upsert_kb_chunks(kb_id, chunks_to_upsert)
+        if acl_grants:
+            await self.sync_acl_grants(
+                tenant_id=safe_tenant, grants=acl_grants, refresh_communities=False
+            )
+
+        return {
+            "tenant_id": safe_tenant,
+            "kb_id": kb_id,
+            "imported": saved,
+            "synced_chunks_updated": len(chunks_to_upsert),
+            "acl_grants_updated": len(acl_grants),
         }
 
     async def ingest_raw_documents(

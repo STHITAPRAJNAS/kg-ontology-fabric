@@ -17,6 +17,7 @@ from ..models import (
     EnterpriseCompiledTBox,
     GraphBuildSagaRecord,
     HeldFactRecord,
+    ImportedPageMetadataRecord,
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
@@ -52,7 +53,73 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_ontology_proposals",
     "kg_build_sagas",
     "kg_held_facts",
+    "kg_page_metadata",
 }
+
+
+def _extract_legacy_doc_and_page_id(
+    row: Any,
+    meta_dict: dict[str, Any] | None,
+    cm: Any,
+    page_mapping: Any | None = None,
+) -> tuple[str, str]:
+    doc_val = ""
+    if cm.doc_id_column:
+        try:
+            raw_d = row[cm.doc_id_column] if isinstance(row, dict) else row[cm.doc_id_column]
+            if raw_d is not None and str(raw_d).strip():
+                doc_val = str(raw_d).strip()
+        except (KeyError, IndexError, TypeError):
+            pass
+    if not doc_val and isinstance(meta_dict, dict):
+        for k in ("ref_doc_id", "document_id", "doc_id"):
+            v = meta_dict.get(k)
+            if v is not None and str(v).strip():
+                doc_val = str(v).strip()
+                break
+    if not doc_val:
+        raw_id = row[cm.id_column]
+        doc_val = str(raw_id).strip()
+
+    page_val = ""
+    explicit_page_key = getattr(page_mapping, "page_id", None) if page_mapping is not None else None
+    if isinstance(meta_dict, dict):
+        probe_keys = (
+            (explicit_page_key,)
+            if explicit_page_key
+            else ("page_id", "confluence_page_id", "file_id", "ref_doc_id", "document_id", "doc_id")
+        )
+        for pk in probe_keys:
+            if pk and meta_dict.get(pk) is not None and str(meta_dict[pk]).strip():
+                page_val = str(meta_dict[pk]).strip()
+                break
+    return doc_val, (page_val or doc_val)
+
+
+def _overlay_imported_page_metadata(
+    meta_dict: dict[str, Any] | None,
+    imported: ImportedPageMetadataRecord | None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(meta_dict) if isinstance(meta_dict, dict) else {}
+    if imported is None:
+        return merged
+    merged.setdefault("page_id", imported.page_id)
+    for field_name in (
+        "version",
+        "updated_at",
+        "space",
+        "labels",
+        "author",
+        "owner",
+        "view_count",
+        "inbound_links",
+    ):
+        val = getattr(imported, field_name)
+        if val is not None:
+            merged[field_name] = list(val) if isinstance(val, list) else val
+    if imported.acl_groups is not None:
+        merged["acl_groups"] = list(imported.acl_groups)
+    return merged
 
 
 def _read_tenant_ids(tenant_id: str, include_shared: bool = True) -> list[str]:
@@ -155,7 +222,10 @@ CREATE TABLE IF NOT EXISTS kb_federation_registry (
     embedding_dim INTEGER NOT NULL,
     embedding_model_id TEXT NOT NULL,
     column_mapping JSONB NOT NULL,
+    page_mapping JSONB,
+    acl_metadata_keys JSONB,
     default_acl_groups JSONB,
+    acknowledge_no_page_restrictions BOOLEAN NOT NULL DEFAULT FALSE,
     owner_team TEXT NOT NULL,
     security_classification TEXT NOT NULL,
     registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -163,6 +233,12 @@ CREATE TABLE IF NOT EXISTS kb_federation_registry (
 
 ALTER TABLE kb_federation_registry
     ADD COLUMN IF NOT EXISTS default_acl_groups JSONB;
+ALTER TABLE kb_federation_registry
+    ADD COLUMN IF NOT EXISTS page_mapping JSONB;
+ALTER TABLE kb_federation_registry
+    ADD COLUMN IF NOT EXISTS acl_metadata_keys JSONB;
+ALTER TABLE kb_federation_registry
+    ADD COLUMN IF NOT EXISTS acknowledge_no_page_restrictions BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS kb_ingestion_watermarks (
     kb_id TEXT NOT NULL,
@@ -343,6 +419,19 @@ CREATE INDEX IF NOT EXISTS idx_kg_held_facts_tenant_status
 CREATE INDEX IF NOT EXISTS idx_kg_held_facts_chunk
     ON kg_held_facts (tenant_id, kb_id, chunk_id);
 
+CREATE TABLE IF NOT EXISTS kg_page_metadata (
+    tenant_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    acl_groups JSONB,
+    metadata_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, kb_id, page_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_page_metadata_kb
+    ON kg_page_metadata (tenant_id, kb_id);
+
 -- Fail-Closed Row-Level Security (RLS) across all multi-tenant tables
 -- Enforced automatically for non-superuser app roles (`NOBYPASSRLS`) via `SET LOCAL app.current_tenant_id`
 ALTER TABLE kb_federation_registry ENABLE ROW LEVEL SECURITY;
@@ -356,6 +445,8 @@ ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_ontology_proposals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_build_sagas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_held_facts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_page_metadata ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_page_metadata FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -508,6 +599,25 @@ CREATE POLICY rls_held_facts_tenant ON kg_held_facts
     WITH CHECK (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_page_metadata_tenant ON kg_page_metadata;
+CREATE POLICY rls_page_metadata_tenant ON kg_page_metadata
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_page_metadata_shared_read ON kg_page_metadata;
+CREATE POLICY rls_page_metadata_shared_read ON kg_page_metadata
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
     );
 """.strip()
 
@@ -740,6 +850,24 @@ class PgVectorStorePort(ABC):
         """Returns `{fabric_chunk_id: source_metadata_dict_or_None}` across every synced row of `registration`."""
         return {}
 
+    async def upsert_page_metadata(
+        self, records: Sequence[ImportedPageMetadataRecord]
+    ) -> int:
+        return 0
+
+    async def fetch_page_metadata_map(
+        self, tenant_id: str, kb_id: str
+    ) -> dict[str, ImportedPageMetadataRecord]:
+        return {}
+
+    async def rekey_reindexed_chunks(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        old_to_new: dict[str, VectorChunkRecord],
+    ) -> int:
+        return 0
+
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         return {}
 
@@ -884,9 +1012,57 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._proposals: dict[tuple[str, str], Any] = {}
         self._build_sagas: dict[tuple[str, str], GraphBuildSagaRecord] = {}
         self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
+        self._page_metadata: dict[tuple[str, str, str], ImportedPageMetadataRecord] = {}
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
         self._legacy_source_errors: dict[str, Exception] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
+
+    async def upsert_page_metadata(
+        self, records: Sequence[ImportedPageMetadataRecord]
+    ) -> int:
+        for rec in records:
+            self._page_metadata[(rec.tenant_id, rec.kb_id, rec.page_id)] = rec.model_copy(deep=True)
+        return len(records)
+
+    async def fetch_page_metadata_map(
+        self, tenant_id: str, kb_id: str
+    ) -> dict[str, ImportedPageMetadataRecord]:
+        return {
+            pid: rec.model_copy(deep=True)
+            for (tid, kid, pid), rec in self._page_metadata.items()
+            if tid == tenant_id and kid == kb_id
+        }
+
+    async def rekey_reindexed_chunks(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        old_to_new: dict[str, VectorChunkRecord],
+    ) -> int:
+        if not old_to_new:
+            return 0
+        table = self._kb_tables.setdefault(kb_id, {})
+        moved = 0
+        for old_cid, new_chk in old_to_new.items():
+            old_chk = table.pop(old_cid, None)
+            if old_chk is None or old_chk.tenant_id != tenant_id:
+                continue
+            table[new_chk.chunk_id] = new_chk
+            old_wm = self._watermarks.pop((kb_id, old_cid), None)
+            if old_wm is not None:
+                self._watermarks[(kb_id, new_chk.chunk_id)] = KBWatermarkState(
+                    kb_id=kb_id,
+                    chunk_id=new_chk.chunk_id,
+                    content_sha256=old_wm.content_sha256,
+                    tbox_version=old_wm.tbox_version,
+                    extraction_version=old_wm.extraction_version,
+                    last_indexed_at=old_wm.last_indexed_at,
+                )
+            for (tid, _), hrec in self._held_facts.items():
+                if tid == tenant_id and hrec.kb_id == kb_id and hrec.chunk_id == old_cid:
+                    hrec.chunk_id = new_chk.chunk_id
+            moved += 1
+        return moved
 
     def seed_legacy_source_rows(
         self,
@@ -917,21 +1093,45 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             raise self._legacy_source_errors[registration.table_name]
         cm = registration.column_mapping
         src_rows = list(self._legacy_source_tables.get(registration.table_name, []))
+        if src_rows and cm.layout == "custom":
+            sample_cols = set(src_rows[0].keys())
+            if cm.id_column not in sample_cols:
+                if {"node_id", "text", "metadata_"}.issubset(sample_cols):
+                    raise ValueError(
+                        f"Table '{registration.table_name}' uses LlamaIndex columns (node_id, text, metadata_). "
+                        "Register it with column_mapping={'layout': 'llamaindex'} instead of switching silently."
+                    )
+                raise KeyError(
+                    f"Source table '{registration.table_name}' has no '{cm.id_column}' column."
+                )
         if cm.updated_at_column and since_updated_at:
             src_rows = [
                 r
                 for r in src_rows
                 if str(r.get(cm.updated_at_column) or "") > since_updated_at
             ]
+        page_meta_map = await self.fetch_page_metadata_map(
+            registration.tenant_id, registration.kb_id
+        )
         skipped = 0
         hydrated: list[VectorChunkRecord] = []
         for r in src_rows:
             raw_meta = r.get(cm.metadata_column)
             meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else None
-            resolved_acls = resolve_row_acl(meta_dict, registration.default_acl_groups)
+            doc_id_val, page_id_val = _extract_legacy_doc_and_page_id(
+                r, meta_dict, cm, registration.page_mapping
+            )
+            imp_meta = page_meta_map.get(page_id_val)
+            resolved_acls = resolve_row_acl(
+                meta_dict,
+                registration.default_acl_groups,
+                acl_metadata_keys=registration.acl_metadata_keys,
+                page_acl_override=imp_meta.acl_groups if imp_meta is not None else None,
+            )
             if resolved_acls is None:
                 skipped += 1
                 continue
+            merged_meta = _overlay_imported_page_metadata(meta_dict, imp_meta)
             txt = str(r.get(cm.text_column) or "")
             raw_emb = r.get(cm.embedding_column) or []
             native_vec = [float(x) for x in raw_emb] if include_native_embedding and raw_emb else []
@@ -943,7 +1143,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             upd = (
                 str(r[cm.updated_at_column])
                 if cm.updated_at_column and r.get(cm.updated_at_column)
-                else utc_now_iso()
+                else str(merged_meta.get("updated_at") or utc_now_iso())
             )
             hydrated.append(
                 VectorChunkRecord(
@@ -951,13 +1151,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                     kb_id=registration.kb_id,
                     tenant_id=registration.tenant_id,
                     domain_tag=registration.domain_tag,
-                    doc_id=str(r.get(cm.doc_id_column) or r[cm.id_column]),
+                    doc_id=doc_id_val,
                     text=txt,
                     native_embedding=native_vec,
                     native_embedding_dim=len(native_vec) or registration.embedding_dim,
                     canonical_embedding=canon_vec,
                     acl_groups=resolved_acls,
-                    metadata=dict(meta_dict) if meta_dict is not None else {},
+                    metadata=merged_meta,
                     updated_at=upd,
                 )
             )
@@ -1333,6 +1533,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._watermarks[key]
         for key in [k for k, r in self._held_facts.items() if k[0] == tenant_id and r.kb_id == kb_id]:
             del self._held_facts[key]
+        for key in [k for k in self._page_metadata if k[0] == tenant_id and k[1] == kb_id]:
+            del self._page_metadata[key]
         return removed_ids
 
     async def delete_document_chunks(self, tenant_id: str, kb_id: str, doc_id: str) -> list[str]:
@@ -1348,6 +1550,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             self._watermarks.pop((kb_id, cid), None)
         if to_delete:
             await self.delete_held_facts_for_chunks(tenant_id, to_delete, only_held=False)
+        self._page_metadata.pop((tenant_id, kb_id, doc_id), None)
         return to_delete
 
     async def delete_canonical_entity_embeddings(
@@ -1417,6 +1620,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._proposals = {k: v for k, v in self._proposals.items() if k[0] != tenant_id}
         self._build_sagas = {k: v for k, v in self._build_sagas.items() if k[0] != tenant_id}
         self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
+        self._page_metadata = {k: v for k, v in self._page_metadata.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -1939,8 +2143,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 INSERT INTO kb_federation_registry (
                     kb_id, tenant_id, domain_tag, source_type, postgres_dsn_alias,
                     schema_name, table_name, embedding_dim, embedding_model_id,
-                    column_mapping, default_acl_groups, owner_team, security_classification
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13)
+                    column_mapping, page_mapping, acl_metadata_keys, default_acl_groups,
+                    acknowledge_no_page_restrictions, owner_team, security_classification
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15,$16)
                 ON CONFLICT (kb_id) DO UPDATE SET
                     domain_tag = EXCLUDED.domain_tag,
                     source_type = EXCLUDED.source_type,
@@ -1949,7 +2154,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     embedding_dim = EXCLUDED.embedding_dim,
                     embedding_model_id = EXCLUDED.embedding_model_id,
                     column_mapping = EXCLUDED.column_mapping,
-                    default_acl_groups = EXCLUDED.default_acl_groups
+                    page_mapping = EXCLUDED.page_mapping,
+                    acl_metadata_keys = EXCLUDED.acl_metadata_keys,
+                    default_acl_groups = EXCLUDED.default_acl_groups,
+                    acknowledge_no_page_restrictions = EXCLUDED.acknowledge_no_page_restrictions
                 WHERE kb_federation_registry.tenant_id = EXCLUDED.tenant_id
                 """,
                 registration.kb_id,
@@ -1962,11 +2170,14 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 registration.embedding_dim,
                 registration.embedding_model_id,
                 json.dumps(registration.column_mapping.model_dump()),
+                json.dumps(registration.page_mapping.model_dump()),
+                json.dumps(registration.acl_metadata_keys),
                 (
                     json.dumps(registration.default_acl_groups)
                     if registration.default_acl_groups is not None
                     else None
                 ),
+                bool(registration.acknowledge_no_page_restrictions),
                 registration.owner_team,
                 registration.security_classification,
             )
@@ -1988,6 +2199,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1", kb_id)
             await conn.execute(
                 "DELETE FROM kg_held_facts WHERE tenant_id = $1 AND kb_id = $2",
+                tenant_id,
+                kb_id,
+            )
+            await conn.execute(
+                "DELETE FROM kg_page_metadata WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
             )
@@ -2018,6 +2234,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     tenant_id,
                     chunk_ids,
                 )
+            await conn.execute(
+                "DELETE FROM kg_page_metadata WHERE tenant_id = $1 AND kb_id = $2 AND page_id = $3",
+                tenant_id,
+                kb_id,
+                doc_id,
+            )
             return chunk_ids
 
     async def save_warehouse_connector(self, config: Any) -> None:
@@ -2374,6 +2596,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kg_ontology_proposals WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_build_sagas WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_page_metadata WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,
@@ -2408,10 +2631,25 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     embedding_dim=r["embedding_dim"],
                     embedding_model_id=r["embedding_model_id"],
                     column_mapping=json.loads(r["column_mapping"]),
+                    page_mapping=(
+                        self._parse_json_safe(r["page_mapping"])
+                        if ("page_mapping" in r and r["page_mapping"] is not None)
+                        else {}
+                    ),
+                    acl_metadata_keys=(
+                        self._parse_json_safe(r["acl_metadata_keys"])
+                        if ("acl_metadata_keys" in r and r["acl_metadata_keys"] is not None)
+                        else []
+                    ),
                     default_acl_groups=(
                         self._parse_json_safe(r["default_acl_groups"])
                         if ("default_acl_groups" in r and r["default_acl_groups"] is not None)
                         else None
+                    ),
+                    acknowledge_no_page_restrictions=bool(
+                        r["acknowledge_no_page_restrictions"]
+                        if "acknowledge_no_page_restrictions" in r
+                        else False
                     ),
                     owner_team=r["owner_team"],
                     security_classification=r["security_classification"],
@@ -2727,11 +2965,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         cm = registration.column_mapping
         col_list = [
             cm.id_column,
-            cm.doc_id_column,
             cm.text_column,
             cm.embedding_column,
             cm.metadata_column,
         ]
+        if cm.doc_id_column:
+            col_list.append(cm.doc_id_column)
         if cm.updated_at_column:
             col_list.append(cm.updated_at_column)
         validate_legacy_table_access(
@@ -2744,8 +2983,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         schema_q = f'"{registration.schema_name}"'
         table_q = f'"{registration.table_name}"'
         emb_select = f'"{cm.embedding_column}"::text AS emb, ' if include_native_embedding else ""
+        did_select = f'"{cm.doc_id_column}" AS did, ' if cm.doc_id_column else "NULL::text AS did, "
         core_sql = (
-            f'SELECT "{cm.id_column}" AS cid, "{cm.doc_id_column}" AS did, '
+            f'SELECT "{cm.id_column}" AS cid, {did_select}'
             f'"{cm.text_column}" AS txt, {emb_select}'
             f'"{cm.metadata_column}" AS meta'
         )
@@ -2753,16 +2993,24 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         async with self._scoped_alias_conn(
             registration.postgres_dsn_alias, registration.tenant_id
         ) as conn:
-            if cm.updated_at_column:
-                has_upd_col = bool(
-                    await conn.fetchval(
-                        "SELECT 1 FROM information_schema.columns "
-                        "WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
-                        registration.schema_name,
-                        registration.table_name,
-                        cm.updated_at_column,
-                    )
+            src_cols = {
+                str(r["column_name"])
+                for r in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = $1 AND table_name = $2",
+                    registration.schema_name,
+                    registration.table_name,
                 )
+            }
+            if src_cols and cm.layout == "custom" and cm.id_column not in src_cols:
+                if {"node_id", "text", "metadata_"}.issubset(src_cols):
+                    raise ValueError(
+                        f"Table '{registration.schema_name}.{registration.table_name}' uses LlamaIndex columns "
+                        "(node_id, text, metadata_). Register it with column_mapping={'layout': 'llamaindex'} "
+                        "instead of switching silently."
+                    )
+            if cm.updated_at_column:
+                has_upd_col = cm.updated_at_column in src_cols
             if has_upd_col:
                 sql_with_ts = f'{core_sql}, "{cm.updated_at_column}"::text AS upd_ts FROM {schema_q}.{table_q}'
                 if since_updated_at:
@@ -2777,25 +3025,41 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
         from ..acl import resolve_row_acl
 
+        page_meta_map = await self.fetch_page_metadata_map(
+            registration.tenant_id, registration.kb_id
+        )
         hydrated: list[VectorChunkRecord] = []
         skipped = 0
-        valid_rows: list[tuple[Any, dict[str, Any] | None, list[str]]] = []
+        valid_rows: list[tuple[Any, str, dict[str, Any], list[str]]] = []
         for r in rows:
             raw_meta = self._parse_json_safe(r["meta"]) if r["meta"] else None
             meta_dict = raw_meta if isinstance(raw_meta, dict) else None
-            resolved_acls = resolve_row_acl(meta_dict, registration.default_acl_groups)
+            row_map = {"did": r["did"], cm.id_column: r["cid"]}
+            if cm.doc_id_column:
+                row_map[cm.doc_id_column] = r["did"]
+            doc_id_val, page_id_val = _extract_legacy_doc_and_page_id(
+                row_map, meta_dict, cm, registration.page_mapping
+            )
+            imp_meta = page_meta_map.get(page_id_val)
+            resolved_acls = resolve_row_acl(
+                meta_dict,
+                registration.default_acl_groups,
+                acl_metadata_keys=registration.acl_metadata_keys,
+                page_acl_override=imp_meta.acl_groups if imp_meta is not None else None,
+            )
             if resolved_acls is None:
                 skipped += 1
                 continue
-            valid_rows.append((r, meta_dict, resolved_acls))
+            merged_meta = _overlay_imported_page_metadata(meta_dict, imp_meta)
+            valid_rows.append((r, doc_id_val, merged_meta, resolved_acls))
 
-        raw_texts = [str(r["txt"]) for r, _, _ in valid_rows]
+        raw_texts = [str(r["txt"]) for r, _, _, _ in valid_rows]
         canon_vecs = (
             self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim)
             if raw_texts and compute_canonical
             else [[] for _ in raw_texts]
         )
-        for (r, meta_dict, resolved_acls), canon_vec in zip(valid_rows, canon_vecs):
+        for (r, doc_id_val, merged_meta, resolved_acls), canon_vec in zip(valid_rows, canon_vecs):
             native_vec = (
                 self._parse_json_safe(r["emb"])
                 if include_native_embedding and r["emb"]
@@ -2808,14 +3072,18 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     kb_id=registration.kb_id,
                     tenant_id=registration.tenant_id,
                     domain_tag=registration.domain_tag,
-                    doc_id=str(r["did"]),
+                    doc_id=doc_id_val,
                     text=text_val,
                     native_embedding=[float(x) for x in native_vec],
                     native_embedding_dim=len(native_vec) or registration.embedding_dim,
                     canonical_embedding=canon_vec,
                     acl_groups=resolved_acls,
-                    metadata=dict(meta_dict) if meta_dict is not None else {},
-                    updated_at=str(r["upd_ts"]) if has_upd_col and r["upd_ts"] else utc_now_iso(),
+                    metadata=merged_meta,
+                    updated_at=(
+                        str(r["upd_ts"])
+                        if has_upd_col and r["upd_ts"]
+                        else str(merged_meta.get("updated_at") or utc_now_iso())
+                    ),
                 )
             )
         self.last_skipped_missing_acl[registration.kb_id] = skipped
@@ -3367,6 +3635,121 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 GraphBuildSagaRecord.model_validate(self._parse_json_safe(r["saga_json"]))
                 for r in rows
             ]
+
+    async def upsert_page_metadata(
+        self, records: Sequence[ImportedPageMetadataRecord]
+    ) -> int:
+        if not records:
+            return 0
+        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        for rec in records:
+            by_tenant.setdefault(rec.tenant_id, []).append(
+                (
+                    rec.tenant_id,
+                    rec.kb_id,
+                    rec.page_id,
+                    json.dumps(rec.acl_groups) if rec.acl_groups is not None else None,
+                    rec.model_dump_json(),
+                )
+            )
+        for tid, rows in by_tenant.items():
+            async with self._scoped_conn(tid) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO kg_page_metadata (
+                        tenant_id, kb_id, page_id, acl_groups, metadata_json, updated_at
+                    ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, NOW())
+                    ON CONFLICT (tenant_id, kb_id, page_id) DO UPDATE SET
+                        acl_groups = EXCLUDED.acl_groups,
+                        metadata_json = EXCLUDED.metadata_json,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                )
+        return len(records)
+
+    async def fetch_page_metadata_map(
+        self, tenant_id: str, kb_id: str
+    ) -> dict[str, ImportedPageMetadataRecord]:
+        tids = _read_tenant_ids(tenant_id, include_shared=True)
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT page_id, metadata_json
+                FROM kg_page_metadata
+                WHERE tenant_id = ANY($1::text[]) AND kb_id = $2
+                """,
+                tids,
+                kb_id,
+            )
+        return {
+            str(r["page_id"]): ImportedPageMetadataRecord.model_validate(
+                self._parse_json_safe(r["metadata_json"])
+            )
+            for r in rows
+        }
+
+    async def rekey_reindexed_chunks(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        old_to_new: dict[str, VectorChunkRecord],
+    ) -> int:
+        if not old_to_new:
+            return 0
+        async with self._scoped_conn(tenant_id) as conn:
+            wm_rows = await conn.fetch(
+                """
+                SELECT chunk_id, content_sha256, tbox_version, extraction_version, last_indexed_at
+                FROM kb_ingestion_watermarks
+                WHERE kb_id = $1 AND chunk_id = ANY($2::text[])
+                """,
+                kb_id,
+                list(old_to_new.keys()),
+            )
+            wm_by_old = {str(r["chunk_id"]): r for r in wm_rows}
+            await conn.execute(
+                "DELETE FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2 AND chunk_id = ANY($3::text[])",
+                tenant_id,
+                kb_id,
+                list(old_to_new.keys()),
+            )
+            await conn.execute(
+                "DELETE FROM kb_ingestion_watermarks WHERE kb_id = $1 AND chunk_id = ANY($2::text[])",
+                kb_id,
+                list(old_to_new.keys()),
+            )
+            for old_cid, new_chk in old_to_new.items():
+                await conn.execute(
+                    "UPDATE kg_held_facts SET chunk_id = $4, updated_at = NOW() "
+                    "WHERE tenant_id = $1 AND kb_id = $2 AND chunk_id = $3",
+                    tenant_id,
+                    kb_id,
+                    old_cid,
+                    new_chk.chunk_id,
+                )
+                old_wm = wm_by_old.get(old_cid)
+                if old_wm is not None:
+                    await conn.execute(
+                        """
+                        INSERT INTO kb_ingestion_watermarks (
+                            kb_id, chunk_id, content_sha256, tbox_version, extraction_version, last_indexed_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (kb_id, chunk_id) DO UPDATE SET
+                            content_sha256 = EXCLUDED.content_sha256,
+                            tbox_version = EXCLUDED.tbox_version,
+                            extraction_version = EXCLUDED.extraction_version,
+                            last_indexed_at = EXCLUDED.last_indexed_at
+                        """,
+                        kb_id,
+                        new_chk.chunk_id,
+                        old_wm["content_sha256"],
+                        old_wm["tbox_version"],
+                        old_wm["extraction_version"],
+                        old_wm["last_indexed_at"],
+                    )
+        await self.upsert_kb_chunks(kb_id, list(old_to_new.values()))
+        return len(old_to_new)
 
     async def save_held_facts(self, records: Sequence[HeldFactRecord]) -> int:
         if not records:

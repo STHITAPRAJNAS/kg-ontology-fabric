@@ -171,10 +171,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply retractions and ACL updates (defaults to dry-run report only)",
     )
 
-    # 6. `kg-fabric version`
+    # 6. `kg-fabric import-page-metadata`
+    p_imp = sub.add_parser(
+        "import-page-metadata",
+        help="Import Confluence/SharePoint page permissions & metadata JSONL into kg_page_metadata without re-embedding",
+    )
+    p_imp.add_argument("--tenant", required=True, help="Tenant ID owning the KB")
+    p_imp.add_argument("--kb", required=True, help="Registered KB ID")
+    p_imp.add_argument("--file", required=True, help="Path to JSONL file of page metadata records")
+
+    # 7. `kg-fabric version`
     sub.add_parser("version", help="Print installed kg-fabric version")
 
     return parser
+
+
+def _run_async_cli(coro_fn: object) -> object:
+    try:
+        asyncio.get_running_loop()
+        in_running_loop = True
+    except RuntimeError:
+        in_running_loop = False
+    if in_running_loop:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(coro_fn())).result()  # type: ignore[operator]
+    return asyncio.run(coro_fn())  # type: ignore[operator]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -423,8 +446,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             finally:
                 await svc.close()
 
-        rep_out = asyncio.run(_run_repair())
+        rep_out = _run_async_cli(_run_repair)
         print(_json.dumps(rep_out, indent=2))
+        return 0
+
+    if args.command == "import-page-metadata":
+        import json as _json
+        from pathlib import Path
+
+        from .models import ImportedPageMetadataRecord
+        from .service import EnterpriseKGOntologyService
+
+        jsonl_path = Path(args.file)
+        if not jsonl_path.is_file():
+            print(f"ERROR: Metadata JSONL file does not exist: {jsonl_path}", file=sys.stderr)
+            return 1
+        records: list[ImportedPageMetadataRecord] = []
+        for lineno, raw_line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = _json.loads(stripped)
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSONL line must be a JSON object.")
+                parsed.setdefault("tenant_id", args.tenant)
+                parsed.setdefault("kb_id", args.kb)
+                records.append(ImportedPageMetadataRecord.model_validate(parsed))
+            except Exception as exc:
+                print(f"ERROR: {jsonl_path}:{lineno}: {exc}", file=sys.stderr)
+                return 1
+
+        svc = EnterpriseKGOntologyService.from_env()
+
+        async def _run_import() -> dict[str, object]:
+            try:
+                return await svc.import_page_metadata(
+                    tenant_id=args.tenant,
+                    kb_id=args.kb,
+                    records=records,
+                )
+            finally:
+                await svc.close()
+
+        out_rep = _run_async_cli(_run_import)
+        print(_json.dumps(out_rep, indent=2))
         return 0
 
     return 1
