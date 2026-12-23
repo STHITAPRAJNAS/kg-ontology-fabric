@@ -67,6 +67,38 @@ This is a snapshot of files being edited, so some failures may be half-finished 
 
 ---
 
+## Review 3: 2026-12-23 10:25 UTC, commit `bb5be02`
+
+**149 tests pass, 0 fail. `ruff` passes.** Tasks 9-17 are committed. The new and changed tests I read were not weakened. Every issue below was reproduced on a clean export of the commit, not just read in the code.
+
+**Review 2 items:** N1, N2, N3 and N4 are fixed. N5 is much better: 65 varied cases were added, and the rule checker no longer catches every negated case by itself. R2 is only fixed in the cluster path: `induce_enterprise_tbox` still approves an invented class when the LLM names real KBs. Apply the same page check there, or stop approving from that path.
+
+### Blocking: fix before any more features
+
+| # | Problem | Evidence | Fix |
+|---|---|---|---|
+| C1 | **Restricted text leaks when a restricted source is deleted** | A concept had one `exec` source and one `public` source. After the `exec` page was deleted, the concept became `public`, but its `description` still held the restricted sentence. The stored conflict also showed that sentence as a quote to a public caller. | In `reconcile_concept_sources_and_acls`, never widen permissions on a kept concept. When a source is removed: keep the old, stricter permissions, set `draft`, and queue a rewrite from the remaining sources. Remove or rebuild conflict quotes, title, aliases and the search text and vector that came from that source. Do the same when a source's permissions are loosened. |
+| C2 | **Unchecked LLM text is published as the description** | The page said "excludes reversals". The LLM's description said "INCLUDES reversals and was approved by the CFO". It was kept, with no draft reason. `write()` uses `raw_desc` whenever the other claims pass. | Always use the first verified claim as the description. If a separate summary is wanted, run it through the same quote and claim checks. Treat section headings as untrusted too. |
+| C3 | **Long runbooks are cut short without warning** | A 60-step runbook came out with 22 steps and no draft reason, because each source is cut at 3,000 characters (`txt[:3000]`). | Process long pages in ordered parts. If any part of a source was not read, record it in `draft_reason`. For runbooks, compare step counts with the source and block approval on a mismatch. |
+| C4 | **Human review survives a content change** | In the C1 case, claims were removed but the concept stayed `stable` and `human-reviewed`. | When meaning changes, move `generated_at` forward and set `draft`, as the rebuild path already does. |
+
+### Should fix
+
+| # | Problem | Fix |
+|---|---|---|
+| C5 | A steward can find out that a hidden concept exists: a hidden ID returns 403, a missing one returns 404. | Return the same response for both. |
+| C6 | A resolved conflict stays resolved when the text behind it changes, because its ID uses only the two concept IDs. | Reopen it when either quote changes. |
+| C7 | Steward edits are saved without checking that each claim's source exists and that its quote is in that source. | Validate edits the same way as LLM claims. |
+
+Add a regression test for each. For C1, test `get_concept`, search, conflicts, export and MCP as a public caller.
+
+### Still not proven
+
+- **Nothing has run on a real PostgreSQL, Neo4j or LLM since the new tables and concept code were added.** Row-level security, migrations and concept search SQL are tested only with in-memory stores. Do this before Task 18.
+- Checkpoint 2 (a domain expert compares 50 pages) is still open.
+
+---
+
 ## Competitor bar
 
 Checked 2026-12-23: NVIDIA/auto-ontology `a460529`, NVIDIA/auto-ontology-eval `c970aba`, gogoymh/ontology-anything `83b10846`. Both are Apache-2.0. Pin these commits when comparing.
