@@ -1,0 +1,8 @@
+Official Open Knowledge Format (OKF v0.3) Conformance Scripts
+Repository: https://github.com/open-knowledge-format/open-knowledge-format
+Commit: dfef2d1572aba0f9a1b7d305f6cf02836b62cce1
+License: Apache-2.0 (see ./LICENSE)
+
+Copied verbatim from:
+- skills/okf-generate/scripts/validate.py -> validate.py
+- skills/okf-consume/scripts/scan.py -> scan.py

@@ -137,6 +137,7 @@ packages = ["src/enterprise_kg_fabric"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+exclude = ["tests/vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F"]
