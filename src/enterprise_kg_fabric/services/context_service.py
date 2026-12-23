@@ -74,7 +74,10 @@ class OntologyTerm(BaseModel):
 
 class ContextPack(BaseModel):
     query: str
-    answerable: bool = Field(description="False: there is not enough here to answer. Say so instead of guessing.")
+    answerable: bool = Field(
+        description="False: nothing here is about the question. Say so instead of guessing. True: these are the closest "
+        "passages. Check that they hold the answer, and say so if they do not."
+    )
     reason: str = ""
     items: list[ContextItem] = Field(default_factory=list)
     conflicts: list[ConceptConflict] = Field(default_factory=list)
@@ -105,6 +108,7 @@ class ContextService:
         base = GraphRAGQueryRequest(
             tenant_id=tenant, query=req.query, caller_acl_groups=acls, domain_filter=req.domain_filter,
             kb_filter=req.kb_filter, as_of_iso=req.as_of_iso, use_adaptive_routing=True, synthesize_with_llm=False,
+            top_k_chunks=min(50, max(8, req.max_tokens * CHARS_PER_TOKEN // 700)),  # about what fits
         )
         resp = await self.svc.query_graph_rag(base, llm=False)
         evidence = list(resp.evidence)

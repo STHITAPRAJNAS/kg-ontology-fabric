@@ -293,7 +293,14 @@ def chunk_evidence(
     chunks: Sequence[RetrievedChunkContext],
     reranker: PluggableCrossEncoderReranker,
 ) -> list[EvidenceItem]:
-    floor = evidence_threshold(reranker.engine_name)
+    """
+    The passages in the order of the search, or none when even the best one is about something else.
+    The limit applies to the best passage only: scores of single passages do not tell reliably whether
+    an answer is in them, and dropping each one below the limit lost most of the right documents.
+    """
+    best = max((chunk_relevance(query, c, reranker) for c in chunks), default=0.0)
+    if best < evidence_threshold(reranker.engine_name):
+        return []
     return [
         EvidenceItem(
             kind="chunk",
@@ -310,7 +317,6 @@ def chunk_evidence(
             domain_path=c.domain_tag,
         )
         for c in chunks
-        if chunk_relevance(query, c, reranker) >= floor
     ]
 
 

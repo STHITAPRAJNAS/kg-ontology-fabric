@@ -3,10 +3,13 @@
 # Scores are per reranker engine and are not comparable with each other.
 # Override the file with KG_FABRIC_RETRIEVAL_POLICY=/path/to/file.yaml
 evidence_thresholds:
-  # Share of the question's content words found in the chunk (0 to 1).
-  # 0.7 comes from the calibration half of the generated tier S questions
-  # (examples/scale/calibrate_threshold.py). Those questions reuse the page's wording, so set this
-  # again on real questions: people paraphrase, and a high value refuses more of them.
-  mmr_coverage_reranker: 0.7
-  # Sigmoid of the cross-encoder score (0 to 1). Not calibrated yet.
-  cross_encoder: 0.5
+  # Share of the question's content words found in the best chunk (0 to 1).
+  # On EnterpriseRAG-Bench (490 questions, 5,700 documents), 0.31 keeps 95% of the questions that have
+  # an answer and refuses 25% of those that have none. The value before, 0.7, came from generated
+  # questions that reuse the page's wording, and refused 87% of the questions that have an answer.
+  # So this limit only stops questions about something else. Whether the passages hold the answer is
+  # for the agent to judge.
+  mmr_coverage_reranker: 0.31
+  # Sigmoid of the cross-encoder score (0 to 1). For ms-marco-MiniLM-L-6-v2 on the same questions:
+  # keeps 95%, refuses 20%.
+  cross_encoder: 0.019

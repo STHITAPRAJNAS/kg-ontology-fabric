@@ -105,6 +105,30 @@ def _plan_lexemes(words: Sequence[tuple[str, float]], chunks: float, avg_len: fl
     return _LexicalPlan(terms, " | ".join(picked), max(1.0, avg_len))
 
 
+def _rank_weights() -> tuple[float, float]:
+    """
+    How much the vector and the keyword ranking count when they are merged. Keywords count three times
+    as much: on EnterpriseRAG-Bench with a small embedding model, equal weights found fewer of the
+    right documents than keywords alone. Try a lower KG_FABRIC_KEYWORD_WEIGHT with a strong model.
+    """
+    w = min(20.0, max(0.05, float(os.getenv("KG_FABRIC_KEYWORD_WEIGHT", "3"))))
+    return 2.2 / (1.0 + w), 2.2 * w / (1.0 + w)
+
+
+# Each further passage of one document counts this much of the one before it. Without it, half of the
+# first results repeat the same document.
+_SAME_DOCUMENT = 0.7
+
+
+def _spread_documents(hits: list[RetrievedChunkContext], top_k: int) -> list[RetrievedChunkContext]:
+    seen: dict[tuple[str, str], int] = {}
+    for h in sorted(hits, key=lambda x: (-x.rrf_score, x.chunk_id)):
+        doc = (h.kb_id, str(h.metadata.get("page_id") or h.doc_id or h.chunk_id))
+        h.rrf_score = round(h.rrf_score * _SAME_DOCUMENT ** seen.get(doc, 0), 5)
+        seen[doc] = seen.get(doc, 0) + 1
+    return sorted(hits, key=lambda x: (-x.rrf_score, x.chunk_id))[:top_k]
+
+
 def _citation_fields(metadata: Any) -> dict[str, Any]:
     """The part of a chunk's metadata that a search result needs to be cited."""
     if not isinstance(metadata, dict):
@@ -2805,6 +2829,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         lexical_scored.sort(key=lambda x: x[1], reverse=True)
 
         # 3. Scale-Invariant Reciprocal Rank Fusion (RRF, k=60) across all Model Groups + BM25
+        w_dense, w_lex = _rank_weights()
         rrf_k = 60.0
         rrf_scores: dict[str, float] = {}
         channels: dict[str, list[str]] = {}
@@ -2826,7 +2851,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             channel_tag = f"pgvector_native_{model_id}_{dim}d"
             for rank, (chk, _sim) in enumerate(group_scored[: max(top_k * 3, 15)], start=1):
                 chunk_lookup[chk.chunk_id] = chk
-                rrf_scores[chk.chunk_id] = rrf_scores.get(chk.chunk_id, 0.0) + (1.0 / (rrf_k + rank))
+                rrf_scores[chk.chunk_id] = rrf_scores.get(chk.chunk_id, 0.0) + (w_dense / (rrf_k + rank))
                 if channel_tag not in channels.setdefault(chk.chunk_id, []):
                     channels[chk.chunk_id].append(channel_tag)
 
@@ -2834,12 +2859,12 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             if lex_score <= 0:
                 continue
             chunk_lookup[chk.chunk_id] = chk
-            rrf_scores[chk.chunk_id] = rrf_scores.get(chk.chunk_id, 0.0) + (1.2 / (rrf_k + rank))
+            rrf_scores[chk.chunk_id] = rrf_scores.get(chk.chunk_id, 0.0) + (w_lex / (rrf_k + rank))
             if "pg_tsvector_bm25" not in channels.setdefault(chk.chunk_id, []):
                 channels[chk.chunk_id].append("pg_tsvector_bm25")
 
-        ranked_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)[:top_k]
-        return [
+        ranked_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)[: max(top_k * 4, 40)]
+        hits = [
             RetrievedChunkContext(
                 chunk_id=cid,
                 kb_id=chunk_lookup[cid].kb_id,
@@ -2852,6 +2877,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             )
             for cid in ranked_ids
         ]
+        return _spread_documents(hits, top_k)
 
     async def search_similar_entities(
         self,
@@ -5778,6 +5804,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         tids = _read_tenant_ids(tenant_id, include_shared)
         dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
         lex = await self._lexical_plan(tenant_id, query_text)
+        pool_k = max(top_k * 4, 40)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
@@ -5841,8 +5868,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                            COALESCE(d.text, l.text) AS text,
                            COALESCE(d.acl_groups, l.acl_groups) AS acl_groups,
                            COALESCE(d.metadata, l.metadata) AS metadata,
-                           COALESCE(1.0 / (60.0 + d.dense_rank), 0.0)
-                             + COALESCE(1.2 / (60.0 + l.lex_rank), 0.0) AS rrf_score,
+                           COALESCE($13::float8 / (60.0 + d.dense_rank), 0.0)
+                             + COALESCE($14::float8 / (60.0 + l.lex_rank), 0.0) AS rrf_score,
                            (d.dense_rank IS NOT NULL) AS hit_dense,
                            (l.lex_rank IS NOT NULL) AS hit_lex
                     FROM dense d
@@ -5855,15 +5882,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tids,
                 vec_str,
                 lex.candidates,
-                max(top_k * 4, 25),
+                pool_k,
                 kb_filter,
                 dom_exact,
-                top_k,
+                pool_k,
                 list(caller_acl_groups) if caller_acl_groups is not None else None,
                 dom_prefixes,
                 [q for q, _ in lex.terms],
                 [idf for _, idf in lex.terms],
                 lex.avg_len,
+                *_rank_weights(),
             )
             caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
             results: list[RetrievedChunkContext] = []
@@ -5897,11 +5925,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         metadata=_citation_fields(meta),
                     )
                 )
-                if len(results) >= top_k:
-                    break
 
         # Native-dimension vector fan-out over allowlisted legacy pgvector tables + RRF fusion
         # (Executed AFTER releasing the primary `_scoped_conn` above to prevent asyncpg pool exhaustion!)
+        spread = False
         if self.allowed_legacy_tables:
             try:
                 kbs = await self.list_registered_kbs(tenant_id=tenant_id, include_shared=include_shared)
@@ -6126,9 +6153,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 retrieval_channels=[chan_name],
                                 acl_groups=[str(g) for g in l_acls],
                             )
-                results = sorted(
-                    fused_map.values(), key=lambda x: x.rrf_score, reverse=True
-                )[:top_k]
+                results = _spread_documents(list(fused_map.values()), top_k)
+                spread = True
                 # Text is read (and scrubbed) only for what is returned: with hundreds of KBs the
                 # candidates outnumber the results by two orders of magnitude.
                 for res in results:
@@ -6136,7 +6162,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         res.text = self._scrub(res.text)
                 await self._resolve_reference_text(results, tenant_id=tenant_id, kbs=kbs)
 
-        return results
+        return results if spread else _spread_documents(results, top_k)
 
     async def search_similar_entities(
         self,
