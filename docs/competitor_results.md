@@ -9,7 +9,7 @@ Same sentences, same local model (qwen3:8b), one relation at a time. Each system
 | Sentences | System | True facts found | Sentences with a false fact |
 |---|---|---|---|
 | **New set (60)** | This project, first run | 20 of 30 (67%) | 0 of 60 |
-| | This project, four later runs | 19 of 30 (63%) | 1 of 60 |
+| | This project, five later runs | 19 of 30 (63%) | 1 of 60 |
 | | ontology-anything, one run | **29 of 30 (97%)** | 9 of 60 (15%) |
 | First set (120), used to improve this project | This project, before | 13 of 30 | 0 of 120 |
 | | This project, after | 22 of 30 | 1 of 120 |
@@ -17,7 +17,7 @@ Same sentences, same local model (qwen3:8b), one relation at a time. Each system
 
 **Neither wins.** The bar set in advance was fewer false facts *and* no more than 5 points behind on true ones. This project meets the first half only. It keeps out "might", "planned" and "no longer" statements, which make up all nine of the other tool's errors on the new set. It pays for that by leaving out one true fact in three. Those facts are often in the held list, where a person can approve them.
 
-The four later runs agree with each other, two on the same code as the first run and two after the ontology-file changes. All four turned round "The owner of client-file is Customer Data", which the first run got right. So the first result was one fact lucky, and the model does not answer the same way every time.
+The five later runs agree with each other: two on the same code as the first run, three after the ontology-file changes. All five turned round "The owner of client-file is Customer Data", which the first run got right. So the first result was one fact lucky, and the model does not answer the same way every time.
 
 Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its exact evidence check and `--check-direction`. Its authors use hosted models (Gemini 3 Flash and a decision model), not an 8B local one, so this says nothing about its published scores. The sentences are short, and the author of this project wrote them. Test C1 (its own benchmark and scorer) was not run.
 
