@@ -1503,12 +1503,6 @@ class GraphIngestionAndBuildService:
                 tenant_id=safe_tenant, kb_ids=kb_ids
             )
             tbox = await self.governance.load_or_get_tbox(safe_tenant)
-            if not tbox.classes and not tbox.relations:
-                tbox, _ = await self.governance.induce_and_align_ontology(
-                    tenant_id=safe_tenant, kb_ids=kb_ids
-                )
-
-            schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
             registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
             target_kb_filter = set(kb_ids) if kb_ids else None
             live_llm_active = bool(getattr(self.kg_extractor, "use_live_llm", False))
@@ -1517,6 +1511,30 @@ class GraphIngestionAndBuildService:
                 if page_selection in ("scored", "all")
                 else ("scored" if live_llm_active else "all")
             )
+            if eff_page_selection != "scored":
+                if not tbox.classes and not tbox.relations:
+                    tbox, _ = await self.governance.induce_and_align_ontology(
+                        tenant_id=safe_tenant, kb_ids=kb_ids
+                    )
+                elif tbox.covered_kb_ids:
+                    covered_set = set(tbox.covered_kb_ids)
+                    uncovered_candidates = [
+                        kb.kb_id
+                        for kb in registered_kbs
+                        if (target_kb_filter is None or kb.kb_id in target_kb_filter)
+                        and kb.kb_id not in covered_set
+                    ]
+                    uncovered_with_chunks: list[str] = []
+                    for kid in uncovered_candidates:
+                        if await self.vector_store.count_kb_chunks(kid, tenant_id=safe_tenant) > 0:
+                            uncovered_with_chunks.append(kid)
+                    if uncovered_with_chunks:
+                        tbox, _ = await self.governance.induce_and_align_ontology(
+                            tenant_id=safe_tenant,
+                            tbox_version=tbox.version or "1.0.0",
+                            kb_ids=uncovered_with_chunks,
+                        )
+            schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
 
             from ..llm_budget import LLMBudget
             from ..llm_extractor import ExtractionBudgetExhaustedError
@@ -1629,6 +1647,35 @@ class GraphIngestionAndBuildService:
                         )
                     elif sel.status == SelectionStatus.DEFERRED:
                         pages_deferred += 1
+
+                # Induce ontology per cluster for any KB with selected pages not yet in `tbox.covered_kb_ids`
+                uncovered_selected_kbs = sorted(
+                    {kid for kid, _ in selected_keys if kid not in set(tbox.covered_kb_ids)}
+                )
+                induce_pages_fn = getattr(self.governance, "induce_ontology_from_pages", None)
+                if uncovered_selected_kbs and callable(induce_pages_fn):
+                    uncovered_pages = [
+                        pages_by_key[(kid, pid)]
+                        for kid, pid in sorted(selected_keys)
+                        if kid in set(uncovered_selected_kbs)
+                    ]
+                    tbox, _ = await induce_pages_fn(
+                        safe_tenant,
+                        uncovered_pages,
+                        texts,
+                        active_budget,
+                        tbox_version=tbox.version or "1.0.0",
+                    )
+                    schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
+                    for r_kid in regs_by_id:
+                        watermarks_by_kb[r_kid] = await self.vector_store.fetch_watermarks_for_kb(
+                            r_kid
+                        )
+                elif not tbox.classes and not tbox.relations:
+                    tbox, _ = await self.governance.induce_and_align_ontology(
+                        tenant_id=safe_tenant, kb_ids=kb_ids
+                    )
+                    schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
 
                 # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
                 for kid, zm_docs in sorted(zero_model_kb_doc_ids.items()):

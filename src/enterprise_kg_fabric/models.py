@@ -423,6 +423,10 @@ class EnterpriseCompiledTBox(BaseModel):
         description="Monotonic schema compatibility epoch for chunk watermarks; only increments on breaking ontology changes, decoupling routine metadata/additive TBox edits from global re-extraction.",
     )
     induced_from_kb_count: int = 0
+    covered_kb_ids: list[str] = Field(
+        default_factory=list,
+        description="Distinct KB IDs whose pages/chunks have been covered by ontology induction.",
+    )
     sampled_centroid_chunks: int = 0
     total_corpus_chunks: int = 0
     classes: dict[str, OntologyClassDef] = Field(default_factory=dict)

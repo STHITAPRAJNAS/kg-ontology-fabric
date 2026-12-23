@@ -456,6 +456,86 @@ class OntologyGovernanceService:
             await self.save_and_publish_tbox(tbox)
             return tbox, report
 
+    async def induce_ontology_from_pages(
+        self,
+        tenant_id: str,
+        pages: Sequence[Any],
+        texts: Any,
+        budget: Any = None,
+        *,
+        tbox_version: str = "1.0.0",
+    ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]:
+        """
+        Clusters selected `PageRecord`s by top-level domain and runs `induce_from_clusters`
+        within `budget`, merging into any prior TBox while preserving steward decisions.
+        """
+        from ..page_clusterer import cluster_pages
+
+        with otel_span("kg_fabric.induce_ontology_from_pages"):
+            safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
+            page_list = list(pages)
+            prior_tbox = await self.load_or_get_tbox(safe_tenant)
+            if not page_list:
+                return prior_tbox, OntologyInductionReport(
+                    tenant_id=safe_tenant,
+                    tbox_version=prior_tbox.version or tbox_version,
+                    kbs_scanned=len(prior_tbox.covered_kb_ids),
+                    total_chunks_across_kbs=0,
+                    sampled_centroid_chunks=0,
+                    sampling_compression_ratio=0.0,
+                    raw_candidate_classes_discovered=0,
+                    aligned_approved_classes=sum(
+                        1 for c in prior_tbox.classes.values() if c.status == OntologyStatus.APPROVED
+                    ),
+                    quarantined_candidate_classes=sum(
+                        1
+                        for c in prior_tbox.classes.values()
+                        if c.status == OntologyStatus.QUARANTINED_CANDIDATE
+                    ),
+                    raw_candidate_relations_discovered=0,
+                    aligned_approved_relations=sum(
+                        1 for r in prior_tbox.relations.values() if r.status == OntologyStatus.APPROVED
+                    ),
+                    quarantined_candidate_relations=sum(
+                        1
+                        for r in prior_tbox.relations.values()
+                        if r.status == OntologyStatus.QUARANTINED_CANDIDATE
+                    ),
+                )
+
+            def _embed_and_cluster() -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]:
+                text_map = texts if isinstance(texts, dict) else dict(texts or {})
+                embed_inputs: list[str] = []
+                for p in page_list:
+                    comp = f"{p.kb_id}::{p.page_id}"
+                    body = str(text_map.get(comp, text_map.get(p.page_id, "")) or "")
+                    embed_inputs.append(f"{p.title}\n{body[:500]}".strip() or p.page_id)
+                batch_fn = getattr(self.embedding_provider, "embed_batch", None)
+                if callable(batch_fn):
+                    vecs = batch_fn(embed_inputs)
+                else:
+                    vecs = [self.embedding_provider.embed_text(t) for t in embed_inputs]
+                clusters = cluster_pages(page_list, vecs, target_size=8)
+                seed_anchor = (
+                    prior_tbox if (prior_tbox.classes or prior_tbox.relations) else None
+                )
+                return self.ontology_inducer.induce_from_clusters(
+                    clusters,
+                    page_list,
+                    budget,
+                    texts=text_map,
+                    seed_tbox=seed_anchor,
+                    tenant_id=safe_tenant,
+                    tbox_version=prior_tbox.version or tbox_version,
+                )
+
+            tbox, report = await run_blocking(_embed_and_cluster)
+            self._carry_over_prior_tbox(tbox, prior_tbox)
+            if prior_tbox.classes or prior_tbox.relations:
+                await self.apply_ontology_evolution(prior_tbox, tbox)
+            await self.save_and_publish_tbox(tbox)
+            return tbox, report
+
     @staticmethod
     def _carry_over_prior_tbox(
         new: EnterpriseCompiledTBox, prior: EnterpriseCompiledTBox | None
@@ -463,10 +543,44 @@ class OntologyGovernanceService:
         if prior is None:
             return
         new.extraction_schema_epoch = prior.extraction_schema_epoch
+        new.covered_kb_ids = sorted(set(new.covered_kb_ids) | set(prior.covered_kb_ids))
+        new.induced_from_kb_count = max(new.induced_from_kb_count, len(new.covered_kb_ids))
         for name, cls_def in prior.classes.items():
-            new.classes.setdefault(name, cls_def)
+            if name not in new.classes:
+                new.classes[name] = cls_def.model_copy(deep=True)
+            else:
+                cur_c = new.classes[name]
+                for kid in cls_def.source_kb_ids:
+                    if kid not in cur_c.source_kb_ids:
+                        cur_c.source_kb_ids.append(kid)
+                cur_c.support_chunk_count = max(
+                    cur_c.support_chunk_count, cls_def.support_chunk_count
+                )
+                for syn in cls_def.synonyms:
+                    if syn not in cur_c.synonyms:
+                        cur_c.synonyms.append(syn)
+                if cls_def.status == OntologyStatus.APPROVED:
+                    cur_c.status = OntologyStatus.APPROVED
+                elif cls_def.status == OntologyStatus.DEPRECATED:
+                    cur_c.status = OntologyStatus.DEPRECATED
         for name, rel_def in prior.relations.items():
-            new.relations.setdefault(name, rel_def)
+            if name not in new.relations:
+                new.relations[name] = rel_def.model_copy(deep=True)
+            else:
+                cur_r = new.relations[name]
+                for kid in rel_def.source_kb_ids:
+                    if kid not in cur_r.source_kb_ids:
+                        cur_r.source_kb_ids.append(kid)
+                cur_r.support_chunk_count = max(
+                    cur_r.support_chunk_count, rel_def.support_chunk_count
+                )
+                for syn in rel_def.synonyms:
+                    if syn not in cur_r.synonyms:
+                        cur_r.synonyms.append(syn)
+                if rel_def.status == OntologyStatus.APPROVED:
+                    cur_r.status = OntologyStatus.APPROVED
+                elif rel_def.status == OntologyStatus.DEPRECATED:
+                    cur_r.status = OntologyStatus.DEPRECATED
         for alias, canon in prior.class_alias_to_canonical.items():
             new.class_alias_to_canonical.setdefault(alias, canon)
         for alias, canon in prior.relation_alias_to_canonical.items():

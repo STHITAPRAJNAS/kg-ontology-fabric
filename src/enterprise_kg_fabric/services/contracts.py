@@ -85,6 +85,16 @@ class OntologyGovernanceContract(Protocol):
         kb_ids: list[str] | None = None,
     ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]: ...
 
+    async def induce_ontology_from_pages(
+        self,
+        tenant_id: str,
+        pages: Sequence[Any],
+        texts: Any,
+        budget: Any = None,
+        *,
+        tbox_version: str = "1.0.0",
+    ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]: ...
+
     def assess_ontology_compatibility(
         self,
         old_tbox: EnterpriseCompiledTBox,
