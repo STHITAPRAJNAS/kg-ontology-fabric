@@ -1899,6 +1899,69 @@ class AutomatedOntologyInducer:
                 except Exception:
                     continue
 
+                _generic_cls_tokens = frozenset(
+                    {
+                        "entity",
+                        "record",
+                        "object",
+                        "item",
+                        "type",
+                        "class",
+                        "concept",
+                        "node",
+                        "def",
+                        "system",
+                        "service",
+                        "asset",
+                        "process",
+                        "event",
+                        "policy",
+                        "standard",
+                        "contract",
+                        "agreement",
+                        "note",
+                        "audit",
+                        "rule",
+                        "spec",
+                        "specification",
+                        "metric",
+                        "data",
+                        "artifact",
+                        "document",
+                        "model",
+                    }
+                )
+
+                def _term_core_tokens(term: str) -> list[str]:
+                    parts = [
+                        t.lower()
+                        for t in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+", term)
+                        if len(t) >= 3
+                    ]
+                    non_generic = [t for t in parts if t not in _generic_cls_tokens]
+                    return non_generic if non_generic else parts
+
+                def _page_grounds_class(
+                    p_obj: PageRecord, cls_name: str, syn_names: Sequence[str]
+                ) -> bool:
+                    hay = f"{p_obj.title}\n{_get_page_text(p_obj)}".lower()
+                    page_words = re.findall(r"[a-z0-9]{3,}", hay)
+                    if not page_words:
+                        return False
+                    for candidate_term in [cls_name, *syn_names]:
+                        req_tokens = _term_core_tokens(candidate_term)
+                        if not req_tokens:
+                            continue
+                        if all(
+                            any(
+                                pw.startswith(tok[: min(len(tok), 5)]) or tok.startswith(pw[: min(len(pw), 5)])
+                                for pw in page_words
+                            )
+                            for tok in req_tokens
+                        ):
+                            return True
+                    return False
+
                 for item in (payload.get("classes") or [])[:8]:
                     if not isinstance(item, dict):
                         continue
@@ -1909,12 +1972,19 @@ class AutomatedOntologyInducer:
                     raw_ev = item.get("evidence_page_ids")
                     if not isinstance(raw_ev, list):
                         continue
+                    syns = [
+                        str(s).strip()
+                        for s in (item.get("synonyms") or [])
+                        if isinstance(item.get("synonyms"), list) and str(s).strip()
+                    ]
                     valid_pages: list[PageRecord] = []
                     valid_page_uids: list[str] = []
                     seen_uids: set[str] = set()
                     for pid_raw in raw_ev:
                         p_hit = prompt_page_map.get(str(pid_raw or "").strip())
                         if p_hit is None:
+                            continue
+                        if not _page_grounds_class(p_hit, cname, syns):
                             continue
                         uid = f"{p_hit.kb_id}::{p_hit.page_id}"
                         if uid not in seen_uids:
@@ -1933,11 +2003,6 @@ class AutomatedOntologyInducer:
                     )
                     ucat = cat_map.get(norm_cat, UpperOntologyCategory.SYSTEM_OR_ASSET)
                     desc = str(item.get("description") or f"Induced class {cname}")
-                    syns = [
-                        str(s).strip()
-                        for s in (item.get("synonyms") or [])
-                        if isinstance(item.get("synonyms"), list) and str(s).strip()
-                    ]
                     for p_hit in valid_pages:
                         first_cid = p_hit.chunk_ids[0] if p_hit.chunk_ids else p_hit.page_id
                         cand_c = RawCandidateClass(

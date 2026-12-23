@@ -12,7 +12,9 @@ _STOPWORDS = frozenset(
     "the and for with from into onto over under that this these those was were are been being".split()
 )
 
-# Multi-word and single-word negation cues sitting between endpoints (or directly negating the clause)
+# Multi-word and single-word clear negation cues sitting between endpoints (or directly negating the clause).
+# Constructions like "without", "except", "not only", and double negatives ("cannot ... without")
+# defer to `LLMClaimChecker` rather than triggering deterministic rejection.
 _BETWEEN_NEGATION_RE = re.compile(
     r"\b(?:"
     r"does\s+not|do\s+not|did\s+not|"
@@ -21,12 +23,22 @@ _BETWEEN_NEGATION_RE = re.compile(
     r"will\s+not|would\s+not|should\s+not|must\s+not|can\s+not|cannot|"
     r"doesn['\u2019]t|don['\u2019]t|didn['\u2019]t|isn['\u2019]t|aren['\u2019]t|"
     r"wasn['\u2019]t|weren['\u2019]t|hasn['\u2019]t|haven['\u2019]t|won['\u2019]t|can['\u2019]t|"
-    r"no\s+longer|never|not|without|except|nor|"
+    r"no\s+longer|never|not|nor|"
     r"independent\s+of|exempt\s+from|prohibited\s+from|free\s+from|lack(?:s|ed|ing)?"
     r")\b",
     re.IGNORECASE,
 )
 _LEADING_NEGATION_RE = re.compile(r"^\s*(?:neither|no|never)\b", re.IGNORECASE)
+_DEFER_TO_LLM_CONSTRUCTIONS_RE = re.compile(
+    r"\b(?:"
+    r"not\s+only\b|"
+    r"not\s+just\b|"
+    r"not\s+merely\b|"
+    r"(?:cannot|can['\u2019]t|can\s+not|could\s+not|couldn['\u2019]t|will\s+not|won['\u2019]t|"
+    r"do\s+not|does\s+not|did\s+not|never|not|unable\s+to|impossible)\b[^.;]{0,120}\b(?:without|unless|except)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 class ClaimVerdict(str, Enum):
@@ -79,6 +91,8 @@ class RuleClaimChecker:
         q_low = (claim.quote or "").strip().lower()
         if not q_low:
             return None
+        if _DEFER_TO_LLM_CONSTRUCTIONS_RE.search(q_low):
+            return None
         s_span = _find_endpoint_span(claim.subject, q_low)
         o_span = _find_endpoint_span(claim.object, q_low)
         if s_span is None or o_span is None:
@@ -86,8 +100,12 @@ class RuleClaimChecker:
         left_end = min(s_span[1], o_span[1])
         right_start = max(s_span[0], o_span[0])
         between = q_low[left_end:right_start] if right_start > left_end else ""
-        if between and _BETWEEN_NEGATION_RE.search(between):
-            return ClaimVerdict.CONTRADICTS
+        if between:
+            neg_hits = list(_BETWEEN_NEGATION_RE.finditer(between))
+            if len(neg_hits) >= 2:
+                return None
+            if len(neg_hits) == 1:
+                return ClaimVerdict.CONTRADICTS
         prefix = q_low[: min(s_span[0], o_span[0])]
         if _LEADING_NEGATION_RE.search(prefix):
             return ClaimVerdict.CONTRADICTS

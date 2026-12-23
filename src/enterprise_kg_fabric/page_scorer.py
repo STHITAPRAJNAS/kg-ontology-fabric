@@ -240,6 +240,45 @@ def _lookup_page_text(
     return str(texts[idx] or "") if idx < len(texts) else ""
 
 
+_WHOLE_PHRASE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _has_whole_phrase(haystack_low: str, phrase: str) -> bool:
+    """
+    Matches `phrase` on whole-word boundaries (allowing direct English plural `-s`/`-es`/`-ies`
+    only on the trailing word) so partial substrings like 'rate' in 'Corporate'/'Configuration'
+    or 'ratio' in 'Migration'/'Operations' or 'api' in 'Capital' NEVER false-match.
+    """
+    clean = phrase.strip().lower()
+    if not clean or not haystack_low:
+        return False
+    pat = _WHOLE_PHRASE_CACHE.get(clean)
+    if pat is None:
+        if not re.search(r"[a-z0-9]", clean):
+            pat = re.compile(re.escape(clean))
+        else:
+            prefix = r"(?<![a-z0-9])" if clean[0].isalnum() else ""
+            if clean[-1].isalpha() and len(clean) >= 3:
+                if clean.endswith("y") and len(clean) >= 4 and clean[-2] not in "aeiou":
+                    stem_expr = f"(?:{re.escape(clean)}|{re.escape(clean[:-1])}ies)"
+                else:
+                    stem_expr = f"{re.escape(clean)}(?:s|es)?"
+                suffix = r"(?![a-z0-9])"
+            elif clean[-1].isalnum():
+                stem_expr = re.escape(clean)
+                suffix = r"(?![a-z0-9])"
+            else:
+                stem_expr = re.escape(clean)
+                suffix = ""
+            pat = re.compile(f"{prefix}{stem_expr}{suffix}")
+        _WHOLE_PHRASE_CACHE[clean] = pat
+    return pat.search(haystack_low) is not None
+
+
+def _has_any_whole_phrase(haystack_low: str, phrases: Sequence[str]) -> bool:
+    return any(_has_whole_phrase(haystack_low, p) for p in phrases)
+
+
 def _classify_page(page: PageRecord, text: str, words: Sequence[str]) -> tuple[PageKind, str]:
     status_low = page.status.strip().lower()
     labels_low = {lbl.strip().lower() for lbl in page.labels if lbl.strip()}
@@ -251,49 +290,74 @@ def _classify_page(page: PageRecord, text: str, words: Sequence[str]) -> tuple[P
     if labels_low & _SKIP_LABELS:
         hit = sorted(labels_low & _SKIP_LABELS)[0]
         return PageKind.SKIP, f"skipped ({hit} label)"
-    if any(cue in title_low for cue in _SKIP_TITLE_CUES) or _MEETING_DATE_TITLE_RE.match(title_low):
+    if _has_any_whole_phrase(title_low, _SKIP_TITLE_CUES) or _MEETING_DATE_TITLE_RE.match(title_low):
         return PageKind.SKIP, "skipped (template or meeting notes)"
     if len(words) < 40:
         return PageKind.SKIP, f"skipped (under 40 words: {len(words)})"
 
     if (
         labels_low & {"metric", "kpi", "financial-metric"}
-        or any(k in title_low for k in ("metric", "kpi", "margin", "revenue", "volume", "rate", "ratio", "shrinkage", "turnover"))
-        or any(p in text_low for p in ("is calculated as", "is measured as", "numerator", "denominator", "formula:"))
+        or _has_any_whole_phrase(
+            title_low,
+            ("metric", "kpi", "margin", "revenue", "volume", "rate", "ratio", "shrinkage", "turnover"),
+        )
+        or _has_any_whole_phrase(
+            text_low, ("is calculated as", "is measured as", "numerator", "denominator", "formula:")
+        )
     ):
         return PageKind.METRIC, "classified as metric"
 
     if (
         labels_low & {"runbook", "playbook", "sop", "operations"}
-        or any(k in title_low for k in ("runbook", "playbook", "sop", "failover", "troubleshooting", "incident"))
-        or (len(re.findall(r"^\s*\d+\.\s+\S+", text, flags=re.M)) >= 3 and any(k in text_low for k in ("step", "verify", "rollback", "escalate", "drain", "restart")))
+        or _has_any_whole_phrase(
+            title_low, ("runbook", "playbook", "sop", "failover", "troubleshooting", "incident")
+        )
+        or (
+            len(re.findall(r"^\s*\d+\.\s+\S+", text, flags=re.M)) >= 3
+            and _has_any_whole_phrase(
+                text_low, ("step", "verify", "rollback", "escalate", "drain", "restart")
+            )
+        )
     ):
         return PageKind.RUNBOOK, "classified as runbook"
 
     if (
         labels_low & {"policy", "standard", "compliance", "governance"}
-        or any(k in title_low for k in ("policy", "standard", "compliance", "control", "mandate", "governance"))
-        or any(p in text_low for p in ("must not", "shall not", "is prohibited", "approval threshold", "compliance requirement"))
+        or _has_any_whole_phrase(
+            title_low, ("policy", "standard", "compliance", "control", "mandate", "governance")
+        )
+        or _has_any_whole_phrase(
+            text_low,
+            ("must not", "shall not", "is prohibited", "approval threshold", "compliance requirement"),
+        )
     ):
         return PageKind.POLICY, "classified as policy"
 
     if (
         labels_low & {"adr", "decision", "rfc"}
-        or any(k in title_low for k in ("adr-", "adr:", "decision record", "rfc-", "rfc:"))
+        or _has_any_whole_phrase(title_low, ("adr-", "adr:", "decision record", "rfc-", "rfc:"))
     ):
         return PageKind.DECISION, "classified as decision"
 
     if (
         labels_low & {"system", "service", "architecture", "component"}
-        or any(k in title_low for k in ("service", "system", "architecture", "database", "api", "engine", "pipeline"))
-        or any(p in text_low for p in ("depends on ", "deployed in ", "microservice", " SLA ", "upstream ", "downstream "))
+        or _has_any_whole_phrase(
+            title_low,
+            ("service", "system", "architecture", "database", "api", "engine", "pipeline"),
+        )
+        or _has_any_whole_phrase(
+            text_low,
+            ("depends on", "deployed in", "microservice", "sla", "upstream", "downstream"),
+        )
     ):
         return PageKind.SYSTEM, "classified as system"
 
     if (
         labels_low & {"definition", "glossary", "concept", "terminology"}
-        or any(k in title_low for k in ("definition", "glossary", "overview", "concept", "what is "))
-        or any(p in text_low for p in ("is defined as", "refers to", "denotes "))
+        or _has_any_whole_phrase(
+            title_low, ("definition", "glossary", "overview", "concept", "what is")
+        )
+        or _has_any_whole_phrase(text_low, ("is defined as", "refers to", "denotes"))
     ):
         return PageKind.DEFINITION, "classified as definition"
 
@@ -303,15 +367,19 @@ def _classify_page(page: PageRecord, text: str, words: Sequence[str]) -> tuple[P
 def _compute_concept_signal(page: PageRecord, text: str) -> tuple[float, str]:
     title_low = page.title.strip().lower()
     labels_low = {lbl.strip().lower() for lbl in page.labels if lbl.strip()}
-    if (labels_low & (_APPROVED_AUTHORITY_LABELS | {"definition", "glossary", "metric", "kpi", "runbook", "playbook", "system", "architecture", "adr"})) or any(
-        cue in title_low for cue in _TITLE_CONCEPT_CUES
-    ):
+    if (
+        labels_low
+        & (
+            _APPROVED_AUTHORITY_LABELS
+            | {"definition", "glossary", "metric", "kpi", "runbook", "playbook", "system", "architecture", "adr"}
+        )
+    ) or _has_any_whole_phrase(title_low, _TITLE_CONCEPT_CUES):
         return 1.0, "title/label concept cue"
     headings = [m.group(1).strip().lower() for m in _HEADING_LINE_RE.finditer(text)]
-    if any(any(cue in h for cue in _HEADING_CONCEPT_CUES) for h in headings):
+    if any(_has_any_whole_phrase(h, _HEADING_CONCEPT_CUES) for h in headings):
         return 0.6, "heading concept cue"
     text_low = text.lower()
-    if any(phrase in text_low for phrase in _BODY_CONCEPT_PHRASES):
+    if _has_any_whole_phrase(text_low, _BODY_CONCEPT_PHRASES):
         return 0.4, "definitional body phrase"
     return 0.0, ""
 
@@ -397,6 +465,9 @@ def _find_near_duplicates(
     ]
     shingles_list: list[set[int]] = [_shingle_hashes(words, k=5) for words in words_per_page]
     conflict_fps = [_conflict_fingerprint(words_per_page[i], raw_texts[i]) for i in range(n)]
+    acl_keys = [
+        tuple(sorted({g.strip().lower() for g in p.acl_groups if g.strip()})) for p in pages
+    ]
 
     # Rank pages by canonical preference: higher authority -> newer timestamp -> deterministic ID
     epoch_zero = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -437,6 +508,9 @@ def _find_near_duplicates(
     duplicate_of_idx: dict[int, int] = {}
     for wi, li in sorted(candidate_pairs, key=lambda pair: (rank_pos[pair[0]], rank_pos[pair[1]])):
         if li in duplicate_of_idx or wi in duplicate_of_idx:
+            continue
+        # Never deduplicate across different ACL visibility scopes!
+        if acl_keys[wi] != acl_keys[li]:
             continue
         # Never collapse pages whose numbers or negation/polarity words differ!
         if conflict_fps[wi] != conflict_fps[li]:

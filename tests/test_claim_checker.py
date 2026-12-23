@@ -54,14 +54,14 @@ def test_claim_cases_fixture_has_150_balanced_adversarial_examples() -> None:
         for ln in FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
-    assert len(rows) >= 150
+    assert len(rows) >= 210
     by_cat: dict[str, int] = {}
     for r in rows:
         cat = r["category"]
         by_cat[cat] = by_cat.get(cat, 0) + 1
         assert r["label"] in {"supports", "contradicts", "unclear"}
     for required_cat in ("supported", "negated", "reversed", "wrong_predicate", "hedged"):
-        assert by_cat.get(required_cat, 0) >= 30
+        assert by_cat.get(required_cat, 0) >= 42
 
 
 def test_rule_claim_checker_catches_negation_and_never_returns_supports() -> None:
@@ -84,6 +84,24 @@ def test_rule_claim_checker_catches_negation_and_never_returns_supports() -> Non
     assert rc.check_optional(pos) is None
     # RuleClaimChecker.check_batch NEVER emits SUPPORTS on its own
     assert rc.check_batch([neg, pos]) == [ClaimVerdict.CONTRADICTS, ClaimVerdict.UNCLEAR]
+
+    # Review 2 N4: "cannot start without" and "not only ... but also" must DEFER to LLM (None), not reject!
+    prereq = Claim(
+        subject="a-svc",
+        predicate="DEPENDS_ON",
+        predicate_description="Downstream runtime dependency",
+        object="b-db",
+        quote="a-svc cannot start without b-db.",
+    )
+    not_only = Claim(
+        subject="a-svc",
+        predicate="DEPENDS_ON",
+        predicate_description="Downstream runtime dependency",
+        object="b-db",
+        quote="a-svc not only depends on b-db but also on c-db.",
+    )
+    assert rc.check_optional(prereq) is None
+    assert rc.check_optional(not_only) is None
 
 
 def test_chained_claim_checker_order_and_malformed_llm_handling() -> None:

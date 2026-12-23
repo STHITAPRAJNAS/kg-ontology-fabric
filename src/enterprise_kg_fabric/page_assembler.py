@@ -465,7 +465,7 @@ def _assemble_single_kb_pages(
         upd_val = (
             str(agg_meta["updated_at"]).strip()
             if agg_meta.get("updated_at") is not None and str(agg_meta["updated_at"]).strip()
-            else (first.updated_at or None)
+            else None
         )
         rec = PageRecord(
             tenant_id=first.tenant_id,

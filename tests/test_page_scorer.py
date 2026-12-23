@@ -281,3 +281,67 @@ async def test_cli_score_pages_writes_csv_with_readable_reasons(
     assert rows[0]["kind"] in {"POLICY", "METRIC"}
     assert float(rows[0]["score"]) > 0.5
     assert rows[0]["reason"]
+
+
+def test_whole_word_title_matching_and_acl_scoped_deduplication_and_missing_date_staleness() -> None:
+    """
+    Review 2 N1, N2, N3 regression tests:
+      - N1: 'Corporate Travel', 'Laptop Configuration', 'Office Migration', 'Human Operations',
+        and 'Capital City Tips' must classify as OTHER (not METRIC or SYSTEM via 'rate'/'ratio'/'api').
+      - N2: Pages without `updated_at` must list `'staleness'` in `missing` (not score staleness=0.0).
+      - N3: Identical pages with different `acl_groups` must NOT deduplicate each other.
+    """
+    ordinary_body = (
+        "Employees travelling between regional hubs should book economy fares two weeks ahead "
+        "and retain itemized hotel receipts for reimbursement submission." * 3
+    )
+    false_friend_titles = [
+        "Corporate Travel",
+        "Laptop Configuration",
+        "Office Migration",
+        "Human Operations",
+        "Capital City Tips",
+    ]
+    pages = [
+        _page(f"p_ff_{i}", title=t, updated_at=None)
+        for i, t in enumerate(false_friend_titles)
+    ]
+    texts = {p.page_id: ordinary_body for p in pages}
+
+    # Add restricted vs public identical policy copies (N3)
+    shared_policy_body = (
+        "Quarterly inventory cycle counts are conducted across all distribution warehouses "
+        "during the final weekend of each fiscal period." + _PADDING_PROSE
+    )
+    p_restricted = _page(
+        "p_exec_only",
+        title="Inventory Cycle Count Policy",
+        space="GOV",
+        labels=["approved", "policy"],
+        updated_at=None,
+    ).model_copy(update={"acl_groups": ["exec_board"]})
+    p_public = _page(
+        "p_public_copy",
+        title="Inventory Cycle Count Policy",
+        space="RETAIL",
+        labels=["policy"],
+        updated_at=None,
+    ).model_copy(update={"acl_groups": ["public"]})
+    pages.extend([p_restricted, p_public])
+    texts["p_exec_only"] = shared_policy_body
+    texts["p_public_copy"] = shared_policy_body
+
+    scores = score_pages(pages, texts)
+    by_id = {s.page_id: s for s in scores}
+
+    for i in range(len(false_friend_titles)):
+        sc = by_id[f"p_ff_{i}"]
+        assert sc.kind == PageKind.OTHER
+        assert sc.signals["concept"] == 0.0
+        assert "staleness" in sc.missing
+        assert "staleness" not in sc.signals
+
+    # Different ACLs -> neither copy is marked duplicate_of the other!
+    assert by_id["p_exec_only"].duplicate_of is None
+    assert by_id["p_public_copy"].duplicate_of is None
+    assert by_id["p_public_copy"].signals["duplication"] == 0.0

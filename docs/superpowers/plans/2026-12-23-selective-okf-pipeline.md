@@ -296,7 +296,34 @@ class ChainedClaimChecker   # rules first, LLM for the rest
 
 # Milestone 3: Choose pages without an LLM
 
+### Task 6a: Read LlamaIndex tables
+
+Checked by running llama-index-core 0.14.26, llama-index-vector-stores-postgres 0.10.0, llama-index-readers-confluence 0.9.1 and llama-index-readers-microsoft-sharepoint 0.11.0.
+
+**Table:** `data_<index_name>` with columns `id`, `text`, `metadata_`, `node_id`, `embedding`. There is **no** `doc_id` or `updated_at` column. Today `reverse_hydrate_from_legacy_pgvector_table` selects `doc_id_column` as a real column, so a stock LlamaIndex table cannot be read without a view.
+
+**`metadata_` JSON:** the reader's own fields, plus `_node_content` (a JSON **string**), `_node_type`, `document_id`, `doc_id`, `ref_doc_id`. `_node_content` holds `relationships` (keys `"1"` source, `"2"` previous, `"3"` next), `start_char_idx`, `end_char_idx`. Its `text` is empty because the text is in the `text` column.
+
+| Reader | Fields it adds | Missing |
+|---|---|---|
+| Confluence | `title`, `page_id`, `status`, `url` | restrictions, version, space, labels, author, updated date, views |
+| SharePoint | `file_id`, `file_name`, `url`, `file_path`, and `allowed_<identity>_ids` and `_display_names` when permission metadata is on (the default) | version, updated date |
+
+**Files:** Modify `models.py` (`VectorKBColumnMapping`, `VectorKBRegistration`), `adapters/pgvector_store.py`, `acl.py`. Test `tests/test_llamaindex_tables.py`.
+
+- [ ] Add `layout: Literal["custom", "llamaindex"] = "custom"` to `VectorKBColumnMapping`. `llamaindex` sets `id_column="node_id"`, `text_column="text"`, `metadata_column="metadata_"`, and reads the document ID from `metadata_->>'ref_doc_id'`, then `document_id`, then `doc_id`. Validate names through `validate_legacy_table_access` as today. `kg-fabric` should suggest `llamaindex` when it finds these columns, not switch silently.
+- [ ] With no `updated_at` column there is no change date. Compare content hashes, and find deletions by missing `node_id`. Re-indexing gives every node a new ID, so match by `ref_doc_id` and content hash before treating a page as deleted and new.
+- [ ] Add `acl_metadata_keys: list[str]` to `VectorKBRegistration`. For SharePoint, use the `_ids` keys and write tokens such as `group:<id>`, `siteGroup:<id>`, `user:<id>`. Never use display names: they are not unique. Callers need the same tokens in their identity claims; document this.
+- [ ] Confluence rows from this reader carry **no restrictions**, so Task 1 refuses them unless `default_acl_groups` is set. A space-wide default would expose any page that has its own restrictions. Require page permissions from the import below, or an explicit `acknowledge_no_page_restrictions=True` on the registration, recorded in the audit log.
+- [ ] Add `kg-fabric import-page-metadata --tenant T --kb K --file pages.jsonl` to fill the gaps without re-embedding. Fields: `page_id` (required), `acl_groups`, `version`, `updated_at`, `space`, `labels`, `author`, `owner`, `view_count`, `inbound_links`. Store in `kg_page_metadata` with RLS. Imported permissions replace the default; a page missing from the file keeps the normal refusal rule.
+- [ ] Failing tests use rows created with real LlamaIndex classes when installed, and a saved JSON fixture otherwise, so CI needs no new dependency.
+- [ ] Commit: `feat: read LlamaIndex pgvector tables`
+
 ### Task 6: Rebuild pages from chunks
+
+**Order chunks this way:** (1) follow `previous` / `next` links; (2) an explicit chunk index; (3) `start_char_idx`; (4) none, so `order_reliable=False`. In tests, links restored the order every time, including Markdown splitting followed by sentence splitting, where `start_char_idx` was `None` for some chunks.
+
+**Do not trust offsets alone.** LlamaIndex finds them by searching for the chunk's text. On a 7,003-character page with repeated sentences, the last chunk's end offset was 843, and joining by offsets lost text. Use offsets to remove overlap only when the overlapping text really matches in both chunks; otherwise use the suffix/prefix match below. `order_reliable` is `True` only if the links form one unbroken chain or the indexes have no gaps.
 
 **Files:** Create `page_assembler.py`. Modify `models.py`. Test `tests/test_page_assembler.py`.
 
@@ -323,6 +350,9 @@ def page_text(page, chunks) -> str    # computed on demand, never stored for ref
 - [ ] Failing tests:
   - chunks supplied as 2, 0, 1 come back in order
   - 80 characters of overlap appear once; a legitimately repeated short line is kept (only trim an exact suffix/prefix match of 20–400 characters)
+  - shuffled LlamaIndex chunks come back in order from their links, including when `start_char_idx` is `None`
+  - a page of repeated sentences keeps all of its text
+  - a missing middle chunk (broken link) gives `order_reliable=False`
   - no order metadata gives `order_reliable=False`
   - mixed chunk permissions use `combine_acls`; a `None` result excludes the page and counts it in the report
   - no page ID falls back to `doc_id`
@@ -507,7 +537,14 @@ class ConceptGroup(BaseModel): domain_path; kind; title; page_ids; acl_groups; c
 
 **Files:** Create `services/concept_service.py`. Modify API routes, `mcp_server.py`, `okf_bundles.py`. Test `tests/test_concept_review_and_export.py`.
 
-- [ ] `review_concept(tenant_id, concept_id, action: Literal["approve", "reject", "edit"], note, edited_sections=None) -> ConceptRecord`, admin only. Take the reviewer from the signed-in principal, never from the request body. Approve sets `stable` and adds `{by: "human:<subject>", at: now}`. A service account is recorded as `process:<subject>`, which does not count as human review.
+- [ ] `review_concept(tenant_id, concept_id, action: Literal["approve", "reject", "edit"], note, edited_sections=None) -> ConceptRecord`, domain stewards only (see the role rules below). Take the reviewer from the signed-in principal, never from the request body. Approve sets `stable` and adds `{by: "human:<subject>", at: now}`. A service account is recorded as `process:<subject>`, which does not count as human review.
+- [ ] **Role rules (owner decision, 2026-12-23): domain stewards approve concepts.** Add a `steward` role and `AuthPrincipal.steward_domains: list[str]`, read from the JWT claim `steward_domains` and from API key metadata. A steward for `finance/payments` can review that domain and its subdomains, not `finance/risk`.
+  - Being an admin does not grant approval. `AuthPrincipal.has_role()` returns `True` for every admin, so check `"steward" in principal.roles` directly. Admins assign stewards; to approve, they need the steward role too.
+  - A steward must also be able to see every source of the concept.
+  - A conflict between two domains is resolved only when a steward of each domain agrees. One person may do both if they hold both domains.
+  - A steward role with no domains can approve nothing. Service accounts cannot be stewards.
+  - Record the steward, domain, time, note and concept version in the audit trail.
+- [ ] Failing tests: payments steward approves a payments concept (200) and is refused a risk concept (403); admin without the role is refused (403); steward with no domains is refused; a steward who cannot see one source is refused without learning that source exists; a cross-domain conflict stays `open` after one side agrees.
 - [ ] Endpoints: `GET /v1/concepts`, `GET /v1/concepts/{concept_id:path}`, `POST /v1/concepts/{concept_id:path}/review`, `GET /v1/concept-conflicts`, `POST /v1/concept-conflicts/{id}/resolve`.
 - [ ] Export: a concept replaces the generated page for a graph entity with the same `concept_id`. Its related graph facts appear as links. Conflicts appear in a `# Known differences` section only if the caller can see both concepts.
 - [ ] Failing tests: approve then scan shows `human-reviewed`; editing after approval drops the tier until someone approves again; a payments-only caller's export contains no trace of a restricted risk concept, including its title, conflict or index entry.
@@ -670,7 +707,7 @@ Two question sets: (a) 200 generated from `truth.json`, half held out; (b) **at 
 ```
 0 -> 1 -> 2 -> 3 --+
 0 -> 4 -> 5 -------+--> [Checkpoint 1]
-1 -> 6 -> 7 [Checkpoint 2] -> 8 -> 9 -> 10 -> 11
+1 -> 6a -> 6 -> 7 [Checkpoint 2] -> 8 -> 9 -> 10 -> 11
 3, 5, 9 -> 12 -> 13 -> 14 -> 15 -> 16
 15 -> 17 -> 18 -> 19 [Checkpoint 3]
 20 can start after 6. 21 needs 16 and 19. 22 needs 21. 23 last.
@@ -684,7 +721,7 @@ Two question sets: (a) 200 generated from `truth.json`, half held out; (b) **at 
 
 ## Questions for the owner
 
-1. Which of these does the Confluence vector table store: page ID, chunk order, URL, version, restrictions? Missing page ID or order blocks Task 14.
+1. **Partly answered 2026-12-23:** the owner expects LlamaIndex metadata. The standard Confluence reader gives page ID, title, status and URL, and LlamaIndex gives chunk order. It does **not** give restrictions, version or dates (Task 6a). Still to confirm on the real table: that it is a stock LlamaIndex table, and where page restrictions will come from.
 2. Which domain goes first, and who is its expert for Checkpoint 2 and the 30 questions?
-3. Who can approve a concept?
+3. ~~Who can approve a concept?~~ **Answered 2026-12-23:** domain stewards holding the `steward` role for that domain (Task 15).
 4. What is the LLM call limit per domain per build?

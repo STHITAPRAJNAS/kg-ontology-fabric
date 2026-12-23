@@ -219,3 +219,11 @@ def test_missing_page_id_falls_back_to_doc_id_and_same_page_id_in_two_kbs_stays_
     assert ("kb_a", "7") in by_key
     assert ("kb_b", "7") in by_key
     assert by_key[("kb_a", "7")].content_sha256 != by_key[("kb_b", "7")].content_sha256
+
+
+def test_page_without_source_date_leaves_updated_at_none() -> None:
+    """Review 2 N2: chunks without source date metadata must NOT inherit chunk ingestion timestamp."""
+    c0 = _chunk("c_nodate", text="Standard LlamaIndex chunk with no source modified date.", metadata={"page_id": "p_nodate", "chunk_index": 0})
+    pages, _ = assemble_pages([c0], _reg())
+    assert len(pages) == 1
+    assert pages[0].updated_at is None

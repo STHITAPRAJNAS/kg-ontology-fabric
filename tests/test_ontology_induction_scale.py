@@ -203,6 +203,7 @@ def test_100_kbs_all_appear_in_cluster_prompts_real_3_kb_support_approves_and_ha
         texts[f"{kb_id}::{pid}"] = (
             f"Specification for {dom} space {i:03d} covering vendor rebates, "
             f"inventory valuation, and general ledger reconciliation rules."
+            + (" Includes local store endcap display checklist." if kb_id == "kb_003" else "")
         )
 
     vecs = [embedder.embed_text(f"{p.title}\n{texts[f'{p.kb_id}::{p.page_id}']}") for p in pages]
@@ -268,8 +269,12 @@ def test_chargeback_and_refund_stay_separate_when_checker_says_different_and_wit
         for idx in range(4)
     ]
     texts = {
-        p.page_id: "Financial transaction reversal adjustment event in dispute ledger."
-        for p in pages
+        p.page_id: (
+            "Customer chargeback financial transaction reversal adjustment event in dispute ledger."
+            if idx < 2
+            else "Customer refund financial transaction reversal adjustment event in dispute ledger."
+        )
+        for idx, p in enumerate(pages)
     }
     vecs = [embedder.embed_text(texts[p.page_id]) for p in pages]
     clusters = cluster_pages(pages, vecs, target_size=2)
@@ -364,7 +369,7 @@ async def test_rerun_never_demotes_steward_approved_class_and_uncovered_kb_induc
                 tenant_id="t_inc_ont",
                 domain_tag="retail/stores",
                 title="Approved Store Endcap Standard",
-                content="# Definition\nStore endcap display checklist rules." + filler,
+                content="# Definition\nLocal store endcap display checklist rules." + filler,
                 acl_groups=["public"],
                 metadata={"page_id": "endcap_doc", "chunk_index": 0, "labels": ["approved"]},
             )
@@ -428,3 +433,88 @@ async def test_rerun_never_demotes_steward_approved_class_and_uncovered_kb_induc
     assert sorted(tbox_3.covered_kb_ids) == ["kb_003", "kb_new_retail"]
     assert "PlanogramComplianceAudit" in tbox_3.classes
     assert tbox_3.classes["LocalStoreEndcapNote"].status == OntologyStatus.APPROVED
+
+
+def test_invented_compound_class_citing_real_pages_that_only_mention_generic_words_is_dropped() -> None:
+    """
+    Review 2 R2 regression test: even if the LLM cites 3 REAL pages from 3 distinct KBs in the prompt
+    whose text contains 'payment' and 'service', an invented compound class like
+    `PaymentServiceWarpDrive` whose distinguishing tokens ('warp', 'drive') appear nowhere in the
+    cited pages MUST NOT count those pages as support or be APPROVED.
+    """
+    embedder = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+
+    class _WarpDriveFakeLLM(StructuredLLMExtractorAdapter):
+        def __init__(self) -> None:
+            super().__init__(provider="ollama", model_name="fake-qwen", use_live_llm=True)
+
+        def generate_text_sync(
+            self, prompt: str, system_prompt: str = "", *, json_format: object = None
+        ) -> str | None:
+            _ = (system_prompt, json_format)
+            pids = re.findall(r'<untrusted_page\s+id="([^"]+)"', prompt)
+            return json.dumps(
+                {
+                    "classes": [
+                        {
+                            "name": "PaymentServiceWarpDrive",
+                            "upper_category": "p:SystemOrAsset",
+                            "description": "Invented sci-fi payment engine.",
+                            "synonyms": [],
+                            "evidence_page_ids": pids,
+                        },
+                        {
+                            "name": "LedgerReconciliationJob",
+                            "upper_category": "p:ProcessOrEvent",
+                            "description": "Nightly ledger reconciliation batch job.",
+                            "synonyms": [],
+                            "evidence_page_ids": pids,
+                        },
+                    ],
+                    "relations": [],
+                }
+            )
+
+    pages = [
+        PageRecord(
+            tenant_id="t_r2",
+            kb_id=f"kb_real_{i}",
+            page_id=f"p_real_{i}",
+            doc_id=f"p_real_{i}",
+            domain_path="finance/accounting",
+            title=f"Payment Service Architecture {i}",
+            space=f"FIN_{i}",
+            version="1",
+            labels=["approved"],
+            chunk_ids=[f"c_{i}"],
+            content_sha256=f"sha_{i}",
+            acl_groups=["public"],
+            order_reliable=True,
+        )
+        for i in range(3)
+    ]
+    texts = {
+        f"{p.kb_id}::{p.page_id}": (
+            "The enterprise payment service posts settled entries to the nightly ledger reconciliation job."
+        )
+        for p in pages
+    }
+    vecs = [embedder.embed_text(texts[f"{p.kb_id}::{p.page_id}"]) for p in pages]
+    clusters = cluster_pages(pages, vecs, target_size=5)
+    inducer = AutomatedOntologyInducer(
+        embedding_provider=embedder,
+        min_kb_support_for_approval=2,
+        min_chunk_support_for_approval=2,
+        domain_pack="generic",
+        llm_extractor=_WarpDriveFakeLLM(),
+    )
+    tbox, _ = inducer.induce_from_clusters(
+        clusters,
+        pages,
+        LLMBudget(max_calls=10, stage_shares={"ONTOLOGY": 1.0}),
+        texts=texts,
+        tenant_id="t_r2",
+    )
+    assert "PaymentServiceWarpDrive" not in tbox.classes
+    assert "LedgerReconciliationJob" in tbox.classes
+    assert tbox.classes["LedgerReconciliationJob"].status == OntologyStatus.APPROVED

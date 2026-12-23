@@ -1493,6 +1493,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                 skipped += 1
                 continue
             merged_meta = _overlay_imported_page_metadata(meta_dict, imp_meta)
+            if cm.updated_at_column and r.get(cm.updated_at_column):
+                merged_meta.setdefault("updated_at", str(r[cm.updated_at_column]))
             txt = str(r.get(cm.text_column) or "")
             raw_emb = r.get(cm.embedding_column) or []
             native_vec = [float(x) for x in raw_emb] if include_native_embedding and raw_emb else []
@@ -3456,6 +3458,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 skipped += 1
                 continue
             merged_meta = _overlay_imported_page_metadata(meta_dict, imp_meta)
+            if has_upd_col and r["upd_ts"]:
+                merged_meta.setdefault("updated_at", str(r["upd_ts"]))
             valid_rows.append((r, doc_id_val, merged_meta, resolved_acls))
 
         raw_texts = [str(r["txt"]) for r, _, _, _ in valid_rows]
