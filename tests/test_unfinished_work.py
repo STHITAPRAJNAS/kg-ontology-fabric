@@ -175,3 +175,12 @@ async def test_builds_of_one_tenant_wait_for_each_other(monkeypatch: pytest.Monk
         await svc.build_or_update_knowledge_graph(tenant_id=T)
     monkeypatch.setattr(svc.vector_store, "try_acquire_advisory_lock", lock)
     await svc.build_or_update_knowledge_graph(tenant_id=T)
+
+
+@pytest.mark.asyncio
+async def test_the_budget_in_the_environment_limits_a_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KG_FABRIC_LLM_BUDGET_MAX_CALLS", "3")
+    llm = _LLM()
+    r = await (await _svc(llm)).build_or_update_knowledge_graph(tenant_id=T)
+    assert 0 < llm.total_calls <= 3
+    assert sum(r.llm_calls_by_stage.values()) == llm.total_calls

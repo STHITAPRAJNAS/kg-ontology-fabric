@@ -1613,6 +1613,9 @@ class GraphIngestionAndBuildService:
                 active_budget = llm_budget
             elif isinstance(llm_budget, int):
                 active_budget = LLMBudget(max_calls=max(0, llm_budget))
+            elif os.getenv("KG_FABRIC_LLM_BUDGET_MAX_CALLS", "").strip():
+                active_budget = LLMBudget.from_env()
+                llm_budget = active_budget
             else:
                 active_budget = LLMBudget(max_calls=10**9)
 

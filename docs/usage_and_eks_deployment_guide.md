@@ -133,7 +133,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_EXTRA_EMBEDDING_MODELS` | JSON map or `alias=provider:model[:dim],...` | Secondary native query encoders for zero-copy federated `pgvector` KBs (`KG_FABRIC_AUTO_RESOLVE_MODELS=true` auto-resolves known models) |
 | `KG_FABRIC_EXISTING_KB_STORAGE` | `reference` (default) · `copy` | `reference` keeps lightweight pointer rows (`92.8%` storage reduction) and queries legacy tables in place |
 | `KG_FABRIC_FANOUT_MAX_KBS` | Integer (`16` default, `0` = all) | Centroid-routed KB fan-out limit per query |
-| `KG_FABRIC_LLM_BUDGET_MAX_CALLS` | Integer (`500` default) | Most LLM calls one build may make. Unfinished pages continue in the next build |
+| `KG_FABRIC_LLM_BUDGET_MAX_CALLS` | Integer (no limit if unset) | Most LLM calls one build may make. Unfinished pages continue in the next build |
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS_PER_DOMAIN` / `KG_FABRIC_LLM_STAGE_SHARES` | Integer / JSON map | Limits per domain, and how the budget is divided between steps |
 | `KG_FABRIC_BUILD_LOCK_WAIT_SEC` | Seconds (`600` default) | How long a build waits for another build of the same tenant before it stops with an error. The lock is a PostgreSQL session lock, so do not put a transaction-mode connection pooler in front of the build pods |
 | `KG_FABRIC_OLLAMA_NUM_CTX` | Tokens (`8192` default) | Context window for Ollama. Raise it if the log says that a request was cut |

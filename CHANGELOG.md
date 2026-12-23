@@ -16,6 +16,7 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - **Lost work.** When a call failed or the budget ran out while a concept was written or a fact was checked, the page counted as done until its next edit. The next build now continues it.
 - **Two builds of one tenant at the same time** added every fact again. They now wait for each other. See `KG_FABRIC_BUILD_LOCK_WAIT_SEC`.
 - **Ollama cut long prompts and answers without an error.** The default window is now 8,192 tokens (`KG_FABRIC_OLLAMA_NUM_CTX`), and a cut answer is refused, logged and counted. This uses more GPU memory.
+- **`KG_FABRIC_LLM_BUDGET_MAX_CALLS` had no effect.** It now limits every build that is not given its own budget.
 - **LlamaIndex tables returned no search results** and no error. Failed table searches are now logged and counted.
 - **Restricted callers** could get too few results, because rows they may not see took the places of rows they may see.
 - **Concept lookups named concepts the caller may not see.** The links are now removed.
