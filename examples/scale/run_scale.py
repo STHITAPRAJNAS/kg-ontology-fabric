@@ -176,6 +176,14 @@ def p95(xs: list[float]) -> float:
     return round(statistics.quantiles(xs, n=20)[-1], 1) if len(xs) >= 20 else round(max(xs), 1)
 
 
+def registration(space: dict, dim: int, emb: Any) -> VectorKBRegistration:
+    return VectorKBRegistration(
+        kb_id=space["kb"], tenant_id=T, domain_tag=space["domain"], source_type=KBSourceType.EXISTING_PGVECTOR_KB,
+        table_name=f"data_{space['kb']}", embedding_dim=dim, embedding_model_id=getattr(emb, "model_name", "hash"),
+        column_mapping=VectorKBColumnMapping(layout="llamaindex"),
+    )  # fmt: skip
+
+
 async def make_service(app_dsn: str, llm: Any, emb: Any, dim: int, neo4j: str) -> EnterpriseKGOntologyService:
     store = PostgresPgVectorStoreAdapter(dsn=app_dsn, embedding_provider=emb, canonical_dim=dim, auto_init_schema=False, allowed_legacy_tables=["public.data_conf_*"])
     graph = (
@@ -185,7 +193,7 @@ async def make_service(app_dsn: str, llm: Any, emb: Any, dim: int, neo4j: str) -
     )
     return EnterpriseKGOntologyService(
         vector_store=store, graph_store=graph, embedding_provider=emb, canonical_embedding_dim=dim, llm_extractor=llm, use_live_llm=True,
-        domain_pack="unified", llm_concurrency=int(os.environ.get("KG_FABRIC_LLM_CONCURRENCY", "4")),
+        domain_pack="finance", llm_concurrency=int(os.environ.get("KG_FABRIC_LLM_CONCURRENCY", "4")),
     )  # fmt: skip
 
 
@@ -217,9 +225,7 @@ async def run(args: argparse.Namespace) -> int:
             bypass = await conn.fetchval("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
         rep.add("database role can bypass row-level security", bypass, "False", bypass is False)
         for sp in truth["spaces"]:
-            await svc.register_vector_kb(
-                VectorKBRegistration(kb_id=sp["kb"], tenant_id=T, domain_tag=sp["domain"], source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name=f"data_{sp['kb']}", embedding_dim=args.dim, embedding_model_id=getattr(emb, "model_name", "hash"), column_mapping=VectorKBColumnMapping(layout="llamaindex"))
-            )
+            await svc.register_vector_kb(registration(sp, args.dim, emb))
 
         budget = args.budget or round(len(pages) * 0.10 * 10)
         t0 = time.perf_counter()

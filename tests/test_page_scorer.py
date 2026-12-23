@@ -345,3 +345,23 @@ def test_whole_word_title_matching_and_acl_scoped_deduplication_and_missing_date
     assert by_id["p_exec_only"].duplicate_of is None
     assert by_id["p_public_copy"].duplicate_of is None
     assert by_id["p_public_copy"].signals["duplication"] == 0.0
+
+
+def test_short_page_counts_when_its_label_or_title_says_what_it_is() -> None:
+    """Glossary entries are often under 40 words. Found on the tier S corpus, calibration half."""
+    from enterprise_kg_fabric.page_assembler import PageRecord
+    from enterprise_kg_fabric.page_scorer import PageKind, score_pages
+
+    body = "Settled volume is the total of cleared payments for one day. It excludes reversals and test traffic."
+
+    def kind(title: str, labels: list[str], text: str = body) -> PageKind:
+        page = PageRecord(
+            tenant_id="t", kb_id="k", page_id="p", doc_id="p", domain_path="finance", title=title, labels=labels,
+            chunk_ids=["c"], content_sha256="h", acl_groups=["public"], order_reliable=True,
+        )  # fmt: skip
+        return score_pages([page], {"k::p": text})[0].kind
+
+    assert kind("Settled Volume", ["glossary"]) != PageKind.SKIP
+    assert kind("Settled Volume Definition", []) != PageKind.SKIP
+    assert kind("Lunch plans", []) == PageKind.SKIP
+    assert kind("Settled Volume Definition", [], "To be written.") == PageKind.SKIP

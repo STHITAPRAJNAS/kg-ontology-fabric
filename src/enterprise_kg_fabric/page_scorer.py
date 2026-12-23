@@ -91,6 +91,24 @@ _APPROVED_AUTHORITY_LABELS = frozenset(
         "gaap",
     }
 )
+_CONCEPT_LABELS = _APPROVED_AUTHORITY_LABELS | frozenset(
+    {
+        "metric",
+        "kpi",
+        "definition",
+        "glossary",
+        "concept",
+        "terminology",
+        "runbook",
+        "playbook",
+        "sop",
+        "system",
+        "service",
+        "architecture",
+        "component",
+        "compliance",
+    }
+)
 _UNOFFICIAL_SPACE_CUES = ("sandbox", "scratch", "personal", "draft", "archive", "test", "tmp")
 
 _TITLE_CONCEPT_CUES = (
@@ -294,7 +312,12 @@ def _classify_page(page: PageRecord, text: str, words: Sequence[str]) -> tuple[P
         return PageKind.SKIP, f"skipped ({hit} label)"
     if _has_any_whole_phrase(title_low, _SKIP_TITLE_CUES) or _MEETING_DATE_TITLE_RE.match(title_low):
         return PageKind.SKIP, "skipped (template or meeting notes)"
-    if len(words) < 40:
+    # Glossary entries and small policies are often short, so a short page with a clear label or
+    # title still counts. Without one there is too little to go on.
+    named_on_purpose = bool(labels_low & _CONCEPT_LABELS) or _has_any_whole_phrase(
+        title_low, _TITLE_CONCEPT_CUES
+    )
+    if len(words) < (12 if named_on_purpose else 40):
         return PageKind.SKIP, f"skipped (under 40 words: {len(words)})"
 
     if (

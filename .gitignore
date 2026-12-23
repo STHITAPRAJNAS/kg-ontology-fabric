@@ -17,3 +17,6 @@ htmlcov/
 Thumbs.db
 .SynologyWorkingDirectory/
 SynologyDrive/
+
+# Scale run output
+scale_out/

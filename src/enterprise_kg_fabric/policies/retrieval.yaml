@@ -3,7 +3,10 @@
 # Scores are per reranker engine and are not comparable with each other.
 # Override the file with KG_FABRIC_RETRIEVAL_POLICY=/path/to/file.yaml
 evidence_thresholds:
-  # Share of the question's content words found in the chunk (0 to 1)
-  mmr_coverage_reranker: 0.6
-  # Sigmoid of the cross-encoder score (0 to 1)
+  # Share of the question's content words found in the chunk (0 to 1).
+  # 0.7 comes from the calibration half of the generated tier S questions
+  # (examples/scale/calibrate_threshold.py). Those questions reuse the page's wording, so set this
+  # again on real questions: people paraphrase, and a high value refuses more of them.
+  mmr_coverage_reranker: 0.7
+  # Sigmoid of the cross-encoder score (0 to 1). Not calibrated yet.
   cross_encoder: 0.5
