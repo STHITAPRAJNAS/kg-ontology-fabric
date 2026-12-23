@@ -1121,6 +1121,26 @@ class AutomatedOntologyInducer:
                 if nk and av in compiled_classes:
                     class_alias_map[nk] = av
 
+        for p_cls in getattr(self.domain_pack, "seeded_classes", ()) or ():
+            if p_cls.class_name not in compiled_classes:
+                cloned_pc = p_cls.model_copy(
+                    deep=True, update={"status": OntologyStatus.APPROVED}
+                )
+                compiled_classes[cloned_pc.class_name] = cloned_pc
+            else:
+                compiled_classes[p_cls.class_name].status = OntologyStatus.APPROVED
+                if p_cls.external_ref and not compiled_classes[p_cls.class_name].external_ref:
+                    compiled_classes[p_cls.class_name].external_ref = p_cls.external_ref
+            seeded_approved_classes.add(p_cls.class_name)
+            cur_pc = compiled_classes[p_cls.class_name]
+            compiled_class_vecs[p_cls.class_name] = self.embedding_provider.embed_text(
+                f"{p_cls.class_name} {cur_pc.description} {' '.join(cur_pc.synonyms)}"
+            )
+            for syn in [p_cls.class_name, *p_cls.synonyms]:
+                nk = self._norm_key(syn)
+                if nk:
+                    class_alias_map[nk] = p_cls.class_name
+
         # Pre-compute embeddings for canonical equivalence centroids (Cloud/SRE pack only)
         class_equivalences = (
             _CANONICAL_CLASS_EQUIVALENCES if self.domain_pack.name == "cloud_sre" else {}
@@ -1249,6 +1269,24 @@ class AutomatedOntologyInducer:
                 nr = rk.strip().upper().replace(" ", "_").replace("-", "_")
                 if nr and rv in compiled_relations:
                     relation_alias_map[nr] = rv
+
+        for p_rel in getattr(self.domain_pack, "seeded_relations", ()) or ():
+            if p_rel.predicate not in compiled_relations:
+                cloned_pr = p_rel.model_copy(
+                    deep=True, update={"status": OntologyStatus.APPROVED}
+                )
+                compiled_relations[cloned_pr.predicate] = cloned_pr
+            else:
+                compiled_relations[p_rel.predicate].status = OntologyStatus.APPROVED
+            seeded_approved_relations.add(p_rel.predicate)
+            cur_pr = compiled_relations[p_rel.predicate]
+            compiled_rel_vecs[p_rel.predicate] = self.embedding_provider.embed_text(
+                f"{p_rel.predicate} {cur_pr.description} {' '.join(cur_pr.synonyms)}"
+            )
+            for syn in [p_rel.predicate, *p_rel.synonyms]:
+                nr = syn.strip().upper().replace(" ", "_").replace("-", "_")
+                if nr:
+                    relation_alias_map[nr] = p_rel.predicate
 
         def _endpoint_cats(cnames: Sequence[str]) -> set[UpperOntologyCategory]:
             return {
@@ -2381,6 +2419,8 @@ class OWLSHACLCompiler:
                 g.add((c_uri, RDFS.subClassOf, UPPER_NS[u_name]))
             g.add((c_uri, RDFS.label, Literal(cls_name)))
             g.add((c_uri, RDFS.comment, Literal(cls_def.description)))
+            if cls_def.external_ref and cls_def.external_ref.startswith(("http://", "https://", "urn:")):
+                g.add((c_uri, RDFS.seeAlso, URIRef(cls_def.external_ref)))
             for syn in cls_def.synonyms:
                 g.add((c_uri, OWL.equivalentClass, ENT_NS[OWLSHACLCompiler._safe_iri_local(syn)]))
 

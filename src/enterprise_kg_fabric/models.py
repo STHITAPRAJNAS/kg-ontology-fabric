@@ -336,6 +336,10 @@ class OntologyClassDef(BaseModel):
         description="Optional parent ontology class (`rdfs:subClassOf` / OKF `extends`) when a subdomain specializes a parent domain class.",
     )
     description: str = ""
+    external_ref: str = Field(
+        default="",
+        description="Optional verified published external standard identifier/IRI (e.g. FIBO, ISO 20022, Schema.org). Empty unless verified.",
+    )
     synonyms: list[str] = Field(default_factory=list)
     required_properties: list[str] = Field(default_factory=list)
     source_kb_ids: list[str] = Field(default_factory=list)
@@ -359,6 +363,10 @@ class OntologyRelationDef(BaseModel):
     domain_classes: list[str] = Field(default_factory=list)
     range_classes: list[str] = Field(default_factory=list)
     description: str = ""
+    external_ref: str = Field(
+        default="",
+        description="Optional verified published external standard identifier/IRI (e.g. FIBO, ISO 20022, Schema.org). Empty unless verified.",
+    )
     synonyms: list[str] = Field(default_factory=list)
     is_functional: bool = False
     is_transitive: bool = False
