@@ -62,6 +62,7 @@ from ..models import (
 from ..multimodal_ingestor import MultimodalDocumentIngestor
 from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..quality_auditor import KGQualityAuditor
+from ..query_demand import build_query_miss, miss_logging_enabled
 from ..rag_engine import EnterpriseHybridGraphRAGEngine
 from ..vector_clustering import (
     EmbeddingProvider,
@@ -183,6 +184,9 @@ class GraphQueryAndRetrievalService:
             "global_searches_total": 0,
             "answerability_checks_total": 0,
             "quality_audits_total": 0,
+            "concept_misses_total": 0,
+            "unanswerable_total": 0,
+            "query_miss_log_failures_total": 0,
         }
         self._last_quality_scores: dict[str, float] = {}
 
@@ -288,7 +292,25 @@ class GraphQueryAndRetrievalService:
                 else str(resp.route_taken)
             )
             self._record_route_latency(route_key, elapsed_ms)
+            if resp.fallback_reason:
+                await self._record_miss(scoped_req, resp, p.subject if p is not None else "local")
             return resp
+
+    async def _record_miss(
+        self, request: GraphRAGQueryRequest, resp: GraphRAGQueryResponse, caller: str
+    ) -> None:
+        """Best effort: a full disk must not turn an answered question into an error."""
+        self._metrics["concept_misses_total"] += 1
+        self._metrics["unanswerable_total"] += int(not resp.answerable)
+        if not miss_logging_enabled():
+            return
+        try:
+            await self.vector_store.record_query_miss(
+                build_query_miss(request, resp, caller=caller, scrub=self.pii_redactor.scrub)
+            )
+        except Exception:
+            self._metrics["query_miss_log_failures_total"] += 1
+            logger.warning("Could not record a query miss", exc_info=True)
 
     async def check_answerable(
         self, request: AnswerabilityCheckRequest
@@ -1449,6 +1471,15 @@ class GraphQueryAndRetrievalService:
             "# HELP kg_fabric_quality_audits_total Total KG quality scorecard audits run",
             "# TYPE kg_fabric_quality_audits_total counter",
             f"kg_fabric_quality_audits_total {snap['quality_audits_total']}",
+            "# HELP kg_fabric_concept_misses_total Questions that no concept answered",
+            "# TYPE kg_fabric_concept_misses_total counter",
+            f"kg_fabric_concept_misses_total {snap['concept_misses_total']}",
+            "# HELP kg_fabric_unanswerable_total Questions refused for lack of evidence",
+            "# TYPE kg_fabric_unanswerable_total counter",
+            f"kg_fabric_unanswerable_total {snap['unanswerable_total']}",
+            "# HELP kg_fabric_query_miss_log_failures_total Concept misses that could not be stored",
+            "# TYPE kg_fabric_query_miss_log_failures_total counter",
+            f"kg_fabric_query_miss_log_failures_total {snap['query_miss_log_failures_total']}",
             "# HELP kg_fabric_dlq_records_cached Current DLQ failed chunk count",
             "# TYPE kg_fabric_dlq_records_cached gauge",
             f"kg_fabric_dlq_records_cached {snap['dlq_records_cached']}",

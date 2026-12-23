@@ -508,6 +508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         from .page_assembler import assemble_pages, page_text
         from .page_scorer import score_pages, write_page_scores_csv
+        from .query_demand import demanded_pages
         from .service import EnterpriseKGOntologyService
 
         demand_qs: list[str] = []
@@ -535,17 +536,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         resolve_reference_text=True,
                     )
                     all_chunks.extend(chks)
-                miss_qs: list[str] = []
-                fetch_misses = getattr(svc.vector_store, "list_promoted_demand_questions", None)
-                if callable(fetch_misses):
-                    miss_qs = list(await fetch_misses(args.tenant))
                 pages, _ = assemble_pages(all_chunks, regs_by_id)
+                demand_pages = await demanded_pages(svc.vector_store, args.tenant, pages)
                 chunk_map = {c.chunk_id: c for c in all_chunks}
                 texts = {f"{p.kb_id}::{p.page_id}": page_text(p, chunk_map) for p in pages}
                 scores = score_pages(
                     pages,
                     texts,
-                    demand_questions=[*demand_qs, *miss_qs],
+                    demand_questions=demand_qs,
+                    demand_pages=demand_pages,
                     embedding_provider=svc.embedding_provider,
                 )
                 titles = {(p.kb_id, p.page_id): p.title for p in pages}

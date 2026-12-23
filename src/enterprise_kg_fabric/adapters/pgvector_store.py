@@ -7,7 +7,7 @@ import os
 import re
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Sequence
 
 from ..models import (
@@ -21,6 +21,7 @@ from ..models import (
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
+    QueryMissRecord,
     RetrievedChunkContext,
     SyncJobRecord,
     SyncJobStatus,
@@ -55,6 +56,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_held_facts",
     "kg_page_metadata",
     "kg_page_selection",
+    "kg_query_misses",
     "kg_concepts",
     "kg_concept_conflicts",
 }
@@ -454,6 +456,19 @@ CREATE TABLE IF NOT EXISTS kg_page_selection (
 CREATE INDEX IF NOT EXISTS idx_kg_page_selection_status
     ON kg_page_selection (tenant_id, kb_id, status);
 
+CREATE TABLE IF NOT EXISTS kg_query_misses (
+    tenant_id TEXT NOT NULL,
+    miss_id TEXT NOT NULL,
+    caller_hash TEXT NOT NULL,
+    chunk_keys JSONB NOT NULL DEFAULT '[]'::jsonb,
+    miss_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, miss_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_query_misses_created
+    ON kg_query_misses (tenant_id, created_at);
+
 CREATE TABLE IF NOT EXISTS kg_concepts (
     tenant_id TEXT NOT NULL,
     concept_id TEXT NOT NULL,
@@ -520,6 +535,8 @@ ALTER TABLE kg_page_metadata ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_metadata FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_query_misses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_query_misses FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_concepts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_concepts FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_concept_conflicts ENABLE ROW LEVEL SECURITY;
@@ -695,6 +712,18 @@ CREATE POLICY rls_page_metadata_shared_read ON kg_page_metadata
     USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
         AND tenant_id = '__shared__'
+    );
+
+-- No shared-read policy: questions are never visible to another tenant
+DROP POLICY IF EXISTS rls_query_misses_tenant ON kg_query_misses;
+CREATE POLICY rls_query_misses_tenant ON kg_query_misses
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
     );
 
 DROP POLICY IF EXISTS rls_page_selection_tenant ON kg_page_selection;
@@ -1040,6 +1069,19 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def record_query_miss(self, miss: QueryMissRecord) -> None:
+        return None
+
+    async def list_query_misses(self, tenant_id: str, limit: int = 1000) -> list[QueryMissRecord]:
+        return []
+
+    async def list_miss_callers(self, tenant_id: str) -> dict[tuple[str, str], set[str]]:
+        """`(kb_id, chunk_id)` of text that answered concept misses, with the callers who asked."""
+        return {}
+
+    async def prune_query_misses(self, tenant_id: str, *, max_age_days: int) -> int:
+        return 0
+
     async def has_concepts(
         self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None
     ) -> bool:
@@ -1236,6 +1278,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._page_metadata: dict[tuple[str, str, str], ImportedPageMetadataRecord] = {}
         self._page_selections: dict[tuple[str, str, str], Any] = {}
         self._concepts: dict[tuple[str, str], Any] = {}
+        self._query_misses: dict[tuple[str, str], QueryMissRecord] = {}
         self._concept_embeddings: dict[tuple[str, str], list[float]] = {}
         self._concept_conflicts: dict[tuple[str, str], Any] = {}
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
@@ -1366,6 +1409,45 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             out.append(rec.model_copy(deep=True))
         out.sort(key=lambda c: (c.domain_path, c.concept_id))
         return out
+
+    async def record_query_miss(self, miss: QueryMissRecord) -> None:
+        self._query_misses[(miss.tenant_id, miss.miss_id)] = miss.model_copy(deep=True)
+
+    async def list_query_misses(self, tenant_id: str, limit: int = 1000) -> list[QueryMissRecord]:
+        rows = [m for (tid, _), m in self._query_misses.items() if tid == tenant_id]
+        rows.sort(key=lambda m: (m.created_at, m.miss_id), reverse=True)
+        return [m.model_copy(deep=True) for m in rows[:limit]]
+
+    async def list_miss_callers(self, tenant_id: str) -> dict[tuple[str, str], set[str]]:
+        out: dict[tuple[str, str], set[str]] = {}
+        for (tid, _), miss in self._query_misses.items():
+            if tid == tenant_id:
+                for key in miss.chunk_keys:
+                    kb_id, chunk_id = key.split("::", 1)
+                    out.setdefault((kb_id, chunk_id), set()).add(miss.caller_hash)
+        return out
+
+    async def prune_query_misses(self, tenant_id: str, *, max_age_days: int) -> int:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        old = [
+            k
+            for k, m in self._query_misses.items()
+            if k[0] == tenant_id and datetime.fromisoformat(m.created_at.replace("Z", "+00:00")) <= cutoff
+        ]
+        for k in old:
+            del self._query_misses[k]
+        return len(old)
+
+    def _forget_misses_for(
+        self, tenant_id: str, kb_id: str, chunk_ids: Sequence[str] | None = None
+    ) -> None:
+        gone = None if chunk_ids is None else {f"{kb_id}::{cid}" for cid in chunk_ids}
+        for key, miss in list(self._query_misses.items()):
+            if key[0] == tenant_id and any(
+                ck in gone if gone is not None else ck.startswith(f"{kb_id}::")
+                for ck in miss.chunk_keys
+            ):
+                del self._query_misses[key]
 
     async def has_concepts(
         self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None
@@ -1993,6 +2075,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._held_facts[key]
         for key in [k for k in self._page_metadata if k[0] == tenant_id and k[1] == kb_id]:
             del self._page_metadata[key]
+        self._forget_misses_for(tenant_id, kb_id)
         for key in [k for k in self._page_selections if k[0] == tenant_id and k[1] == kb_id]:
             del self._page_selections[key]
         return removed_ids
@@ -2011,6 +2094,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         if to_delete:
             await self.delete_held_facts_for_chunks(tenant_id, to_delete, only_held=False)
         self._page_metadata.pop((tenant_id, kb_id, doc_id), None)
+        self._forget_misses_for(tenant_id, kb_id, to_delete)
         for key in [
             k
             for k, sel in self._page_selections.items()
@@ -2092,6 +2176,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
         self._page_metadata = {k: v for k, v in self._page_metadata.items() if k[0] != tenant_id}
         self._page_selections = {k: v for k, v in self._page_selections.items() if k[0] != tenant_id}
+        self._query_misses = {k: v for k, v in self._query_misses.items() if k[0] != tenant_id}
         self._concepts = {k: v for k, v in self._concepts.items() if k[0] != tenant_id}
         self._concept_embeddings = {k: v for k, v in self._concept_embeddings.items() if k[0] != tenant_id}
         self._concept_conflicts = {k: v for k, v in self._concept_conflicts.items() if k[0] != tenant_id}
@@ -2701,6 +2786,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb_id,
             )
             await conn.execute(
+                "DELETE FROM kg_query_misses WHERE tenant_id = $1 AND EXISTS ("
+                "SELECT 1 FROM jsonb_array_elements_text(chunk_keys) AS k WHERE starts_with(k, $2))",
+                tenant_id,
+                f"{kb_id}::",
+            )
+            await conn.execute(
                 "DELETE FROM kb_federation_registry WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
@@ -2738,6 +2829,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenant_id,
                 kb_id,
                 doc_id,
+            )
+            await conn.execute(
+                "DELETE FROM kg_query_misses WHERE tenant_id = $1 AND chunk_keys ?| $2::text[]",
+                tenant_id,
+                [f"{kb_id}::{cid}" for cid in chunk_ids],
             )
             return chunk_ids
 
@@ -3097,6 +3193,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_metadata WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_selection WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_query_misses WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_concepts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_concept_conflicts WHERE tenant_id = $1", tenant_id)
             return {
@@ -4627,6 +4724,58 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 continue
             out.append(rec)
         return out
+
+    async def record_query_miss(self, miss: QueryMissRecord) -> None:
+        async with self._scoped_conn(miss.tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO kg_query_misses (tenant_id, miss_id, caller_hash, chunk_keys, miss_json)
+                VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)
+                ON CONFLICT (tenant_id, miss_id) DO NOTHING
+                """,
+                miss.tenant_id,
+                miss.miss_id,
+                miss.caller_hash,
+                json.dumps(miss.chunk_keys),
+                miss.model_dump_json(),
+            )
+
+    async def list_query_misses(self, tenant_id: str, limit: int = 1000) -> list[QueryMissRecord]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT miss_json FROM kg_query_misses WHERE tenant_id = $1 "
+                "ORDER BY created_at DESC, miss_id DESC LIMIT $2",
+                tenant_id,
+                int(limit),
+            )
+        return [QueryMissRecord.model_validate(self._parse_json_safe(r["miss_json"])) for r in rows]
+
+    async def list_miss_callers(self, tenant_id: str) -> dict[tuple[str, str], set[str]]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT key, array_agg(DISTINCT caller_hash) AS callers
+                FROM kg_query_misses, jsonb_array_elements_text(chunk_keys) AS key
+                WHERE tenant_id = $1
+                GROUP BY key
+                """,
+                tenant_id,
+            )
+        return {
+            (r["key"].split("::", 1)[0], r["key"].split("::", 1)[1]): set(r["callers"]) for r in rows
+        }
+
+    async def prune_query_misses(self, tenant_id: str, *, max_age_days: int) -> int:
+        async with self._scoped_conn(tenant_id) as conn:
+            return int(
+                await conn.fetchval(
+                    "WITH d AS (DELETE FROM kg_query_misses WHERE tenant_id = $1 "
+                    "AND created_at <= NOW() - make_interval(days => $2) RETURNING 1) SELECT count(*) FROM d",
+                    tenant_id,
+                    int(max_age_days),
+                )
+                or 0
+            )
 
     async def has_concepts(
         self, tenant_id: str, *, caller_acl_groups: Sequence[str] | None = None

@@ -105,6 +105,44 @@ class KGFabricMcpServer:
                 },
             },
             {
+                "name": "search_concepts",
+                "title": "Search Reviewed Business Concepts",
+                "description": (
+                    "Finds definitions, metrics, policies, runbooks and key systems by name or topic. "
+                    "Returns short cards with trust, freshness and conflict labels. Open one with "
+                    "get_concept. If nothing fits, use query_hybrid_graph_rag."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 5},
+                        "domain_filter": {"type": "array", "items": {"type": "string"}},
+                        "include_drafts": {"type": "boolean", "default": True},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "get_concept",
+                "title": "Open One Business Concept In Full",
+                "description": (
+                    "Returns one concept with every cited claim and its sources, as data and as OKF "
+                    "Markdown. A concept you may not see and one that does not exist look the same."
+                ),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant_id": {"type": "string", "default": "enterprise_default"},
+                        "concept_id": {"type": "string", "description": "From a search_concepts card"},
+                    },
+                    "required": ["concept_id"],
+                },
+            },
+            {
                 "name": "discover_knowledge",
                 "title": "Discover What The Organisation Knows About A Topic",
                 "description": (
@@ -793,6 +831,8 @@ class KGFabricMcpServer:
             if "caller_acl_groups" in args or tool_name in {
                 "query_hybrid_graph_rag",
                 "query_graph_rag",
+                "search_concepts",
+                "get_concept",
                 "check_answerable",
                 "search_vector_chunks",
                 "discover_knowledge",
@@ -816,6 +856,33 @@ class KGFabricMcpServer:
             clean_args = {k: v for k, v in args.items() if v is not None}
             res = await self.service.query_graph_rag(GraphRAGQueryRequest(**clean_args))
             return res.model_dump()
+
+        if tool_name == "search_concepts":
+            cards = await self.service.search_concepts(
+                args.get("tenant_id") or "enterprise_default",
+                str(args["query"]),
+                caller_acl_groups=args.get("caller_acl_groups"),
+                domain_filter=args.get("domain_filter"),
+                top_k=max(1, min(int(args.get("top_k", 5)), 20)),
+                include_drafts=bool(args.get("include_drafts", True)),
+            )
+            return {"concepts": [c.model_dump() for c in cards], "count": len(cards)}
+
+        if tool_name == "get_concept":
+            from .concept_writer import render_concept_markdown  # imports this package's version
+
+            rec = await self.service.get_concept(
+                args.get("tenant_id") or "enterprise_default",
+                str(args["concept_id"]),
+                caller_acl_groups=args.get("caller_acl_groups"),
+            )
+            if rec is None:
+                return {"concept": None, "markdown": "", "error": "Concept not found."}
+            return {
+                "concept": rec.model_dump(mode="json"),
+                "markdown": render_concept_markdown(rec),
+                "error": None,
+            }
 
         if tool_name == "check_answerable":
             res = await self.service.check_answerable(AnswerabilityCheckRequest(**args))
@@ -1278,6 +1345,36 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "domain_filter": domain_filter,
                 "as_of_iso": as_of_iso,
             },
+        )
+
+    @fastmcp.tool()
+    async def search_concepts(
+        query: str,
+        tenant_id: str = "enterprise_default",
+        top_k: int = 5,
+        domain_filter: list[str] | None = None,
+        include_drafts: bool = True,
+    ) -> dict[str, Any]:
+        """Finds business concepts (definitions, metrics, policies, runbooks, systems) as short cards."""
+        return await mcp_engine.call_tool(
+            "search_concepts",
+            {
+                "tenant_id": tenant_id,
+                "query": query,
+                "top_k": top_k,
+                "domain_filter": domain_filter,
+                "include_drafts": include_drafts,
+            },
+        )
+
+    @fastmcp.tool()
+    async def get_concept(
+        concept_id: str,
+        tenant_id: str = "enterprise_default",
+    ) -> dict[str, Any]:
+        """Opens one concept from search_concepts with every cited claim and source."""
+        return await mcp_engine.call_tool(
+            "get_concept", {"tenant_id": tenant_id, "concept_id": concept_id}
         )
 
     @fastmcp.tool()

@@ -123,7 +123,16 @@ def select_pages(
     selected_keys: set[tuple[str, str]] = set()
     selected_reasons: dict[tuple[str, str], str] = {}
 
-    # 1. Per-space minimum guarantee
+    # 1. Pages that real people needed and no concept covered, for up to a third of the budget
+    demanded = [s for s in eligible if s.proven_demand > 0]
+    demanded.sort(key=lambda s: (-s.proven_demand, -s.score, s.kb_id, s.page_id))
+    for cand in demanded[: math.ceil(main_slots / 3)]:
+        selected_keys.add((cand.kb_id, cand.page_id))
+        selected_reasons[(cand.kb_id, cand.page_id)] = (
+            f"asked for by {cand.proven_demand} callers"
+        )
+
+    # 2. Per-space minimum guarantee
     if min_per_space > 0 and main_slots > 0:
         # Round-robin across sorted spaces so even under a tight `max_pages` cap spaces share fairly
         sorted_spaces = sorted(eligible_by_space.keys())
@@ -141,7 +150,7 @@ def select_pages(
             if len(selected_keys) >= main_slots:
                 break
 
-    # 2. Global top-score fill up to `main_slots`
+    # 3. Global top-score fill up to `main_slots`
     for cand in eligible:
         if len(selected_keys) >= main_slots:
             break
@@ -150,7 +159,7 @@ def select_pages(
             selected_keys.add(ckey)
             selected_reasons[ckey] = "top global score"
 
-    # 3. Exploration sample from unselected non-duplicate pages (sorted by ID for input-order invariance)
+    # 4. Exploration sample from unselected non-duplicate pages (sorted by ID for input-order invariance)
     exploration_pool = sorted(
         [
             s
@@ -165,7 +174,7 @@ def select_pages(
         picked = rng.sample(exploration_pool, k=min(explore_slots, len(exploration_pool)))
         exploration_keys = {(p.kb_id, p.page_id) for p in picked}
 
-    # 4. Materialize deterministic PageSelection records
+    # 5. Materialize deterministic PageSelection records
     out: list[PageSelection] = []
     for sc in ordered_scores:
         ckey = (sc.kb_id, sc.page_id)

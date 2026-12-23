@@ -2,7 +2,7 @@
 
 **Practical, ACL-aware GraphRAG and quote-verified ontology fabric over existing heterogeneous enterprise knowledge — without copying your vector tables.**
 
-`enterprise-kg-ontology-fabric` connects existing PostgreSQL `pgvector` tables (even across incompatible `384d`–`1536d` embedding models), data warehouses (`Databricks`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), and raw files (Markdown, PDFs/Office via Docling, source code, CSVs, transcripts, and OKF/ODCS/OSI specs) into a governed ontology (W3C OWL 2 / SHACL) and bi-temporal OpenCypher knowledge graph (`Neo4j 5` / `Amazon Neptune`), served via **CLI (`kg-fabric`), FastAPI REST, Python SDK, and 27 MCP tools**.
+`enterprise-kg-ontology-fabric` connects existing PostgreSQL `pgvector` tables (even across incompatible `384d`–`1536d` embedding models), data warehouses (`Databricks`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), and raw files (Markdown, PDFs/Office via Docling, source code, CSVs, transcripts, and OKF/ODCS/OSI specs) into a governed ontology (W3C OWL 2 / SHACL) and bi-temporal OpenCypher knowledge graph (`Neo4j 5` / `Amazon Neptune`), served via **CLI (`kg-fabric`), FastAPI REST, Python SDK, and 29 MCP tools**.
 
 ---
 
@@ -124,7 +124,7 @@ Every storage, model, warehouse, verification, and serialization boundary is def
 | **Extraction & Quote Verification** | Zero-model deterministic (`--offline` / AST / SQL / CSV / OKF), Local GPU `Ollama` (`qwen3:8b`), `Anthropic` (`claude-haiku-5-5`), `Google Gemini`, `OpenAI`/vLLM, `AWS Bedrock` — gated by `QuoteProvenanceVerifier` (`--verifier exact` default, `fuzzy`, or `off`) + RLS `kg_held_facts` quarantine. |
 | **Federated Embedding Spaces** | Multi-model native fan-out (`nomic-embed-text`, `all-MiniLM-L6-v2`, `BAAI/bge-small-en-v1.5`, `OpenAI`, `Gemini`, `Bedrock`, or offline `hash`) via `FederatedEmbeddingModelRouter`. |
 | **Retrieval Routes & `p95` Budgets** | `FACTUAL_VECTOR` (`1,800 ms`), `STRUCTURED_AGGREGATION` (`2,000 ms`), `GLOBAL_SENSEMAKING` (`2,000 ms`), `LOCAL_MULTIHOP_PPR` (`2,500 ms`), `HYBRID_DRIFT` (`2,800 ms`) — with calibrated confidence & deterministic low-confidence fallback. |
-| **Exports & Agent Surfaces** | `okf` / `okf_zip` (bidirectional Git Markdown bundles), `property_graph` JSON (`held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `osi.yaml`, `graphml`, `neo4j_csv`, `mermaid`, FastAPI REST, and **27 MCP Tools** (HTTP + `stdio`). |
+| **Exports & Agent Surfaces** | `okf` / `okf_zip` (bidirectional Git Markdown bundles), `property_graph` JSON (`held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `osi.yaml`, `graphml`, `neo4j_csv`, `mermaid`, FastAPI REST, and **29 MCP Tools** (HTTP + `stdio`). |
 
 ---
 

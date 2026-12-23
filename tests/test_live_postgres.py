@@ -147,3 +147,48 @@ async def test_deleting_a_restricted_source_does_not_leak_from_postgres() -> Non
         async with store._scoped_conn("t") as conn:
             row = await conn.fetchrow("SELECT * FROM kg_concepts")
         assert "Falcon" not in str(dict(row))  # also covers search_text, tsv and concept_json
+
+
+@pytest.mark.asyncio
+async def test_query_misses_roundtrip_group_by_caller_and_follow_deletes() -> None:
+    from enterprise_kg_fabric.models import QueryMissRecord
+
+    async with _Db() as db:
+        store = await db.app_store()
+        for i, who in enumerate(["a", "a", "b"]):
+            await store.record_query_miss(
+                QueryMissRecord(miss_id=str(i), tenant_id="t1", question="q", caller_hash=who, chunk_keys=["kb::c1"])
+            )
+        await store.record_query_miss(
+            QueryMissRecord(miss_id="9", tenant_id="t2", question="other tenant", caller_hash="z", chunk_keys=["kb::c1"])
+        )
+        assert await store.list_miss_callers("t1") == {("kb", "c1"): {"a", "b"}}
+        assert len(await store.list_query_misses("t1")) == 3
+        assert await store.prune_query_misses("t1", max_age_days=1) == 0
+        assert await store.prune_query_misses("t1", max_age_days=0) == 3
+        assert len(await store.list_query_misses("t2")) == 1
+        await store.purge_tenant("t2")
+        assert await store.list_query_misses("t2") == []
+
+
+@pytest.mark.asyncio
+async def test_concept_first_flow_on_postgres() -> None:
+    from enterprise_kg_fabric.concept_models import ConceptConflict
+    from enterprise_kg_fabric.models import GraphRAGQueryRequest
+
+    async with _Db() as db:
+        store = await db.app_store()
+        svc = EnterpriseKGOntologyService(vector_store=store, canonical_embedding_dim=64)
+        a = _concept("t1", "settled-volume", ["pay"], "Settled volume excludes reversals.")
+        b = _concept("t1", "settled-volume", ["risk"], "Settled volume includes reversals.").model_copy(
+            update={"concept_id": "finance/risk/metric/settled-volume", "domain_path": "finance/risk"}
+        )
+        await store.save_concepts([a, b])
+        await store.save_concept_conflicts(
+            [ConceptConflict(conflict_id="cf", tenant_id="t1", concept_ids=[a.concept_id, b.concept_id], summary="s", quotes={a.concept_id: "x", b.concept_id: "y"})]
+        )
+        for acls, n_concepts, n_conflicts in ((["pay", "risk"], 2, 1), (["pay"], 1, 0), (["hr"], 0, 0)):
+            r = await svc.query_graph_rag(
+                GraphRAGQueryRequest(tenant_id="t1", query="What is settled volume?", caller_acl_groups=acls)
+            )
+            assert (len(r.concepts), len(r.conflicts)) == (n_concepts, n_conflicts)

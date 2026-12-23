@@ -886,6 +886,23 @@ class ConceptCard(BaseModel):
     score: float
 
 
+class QueryMissRecord(BaseModel):
+    """A question no concept answered. Holds no caller identity and no unredacted text."""
+
+    miss_id: str
+    tenant_id: str
+    question: str
+    caller_hash: str
+    domain: str = ""
+    route: str = ""
+    fallback_reason: str = ""
+    chunk_keys: list[str] = Field(
+        default_factory=list, description="`kb_id::chunk_id` of the text that answered, best first"
+    )
+    acl_groups: list[str] | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class GraphRAGQueryResponse(BaseModel):
     query: str
     tenant_id: str
@@ -913,6 +930,17 @@ class GraphRAGQueryResponse(BaseModel):
             "'no_concept' when only raw text did, 'insufficient_evidence' when nothing did."
         ),
     )
+
+
+class ConceptSearchRequest(BaseModel):
+    """Concept lookup by name or topic. Returns cards, not full pages."""
+
+    tenant_id: str = "enterprise_default"
+    query: str
+    top_k: int = Field(default=5, ge=1, le=20)
+    domain_filter: list[str] | None = None
+    include_drafts: bool = True
+    caller_acl_groups: list[str] | None = None
 
 
 class ChunkSearchRequest(BaseModel):

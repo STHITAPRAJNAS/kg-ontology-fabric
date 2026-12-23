@@ -188,6 +188,8 @@ class PageScore(BaseModel):
     missing: list[str] = Field(default_factory=list)
     duplicate_of: str | None = None
     reasons: list[str] = Field(default_factory=list)
+    # Distinct callers whose question this page answered when no concept could
+    proven_demand: int = 0
 
 
 def _parse_utc(raw: datetime | str | None) -> datetime | None:
@@ -539,11 +541,14 @@ def score_pages(
     now: datetime | str | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     page_embeddings: dict[tuple[str, str], list[float]] | None = None,
+    demand_pages: Mapping[tuple[str, str], int] | None = None,
 ) -> list[PageScore]:
     """
     Classifies, de-duplicates, and scores assembled pages in `[0, 1]` with zero LLM calls.
     Missing positive signals rescale the denominator by present weights so missing telemetry
     (e.g. absent `view_count` or `inbound_links`) never masquerades as zero usage.
+    `demand_pages` holds pages whose raw text answered real questions that no concept could, with
+    the number of distinct callers. Such a page gets full demand.
     """
     if not pages:
         return []
@@ -617,12 +622,18 @@ def score_pages(
         reasons: list[str] = [kind_reason]
 
         # 1. demand (0.25)
-        if q_vecs:
+        askers = (demand_pages or {}).get((p.kb_id, p.page_id), 0)
+        if askers:
+            signals["demand"] = 1.0
+            reasons.append(f"answered questions from {askers} callers that no concept covered")
+        elif q_vecs:
             best_cos = max(cosine_similarity(p_vecs[i], qv) for qv in q_vecs)
             dem_sig = min(1.0, max(0.0, (best_cos - 0.5) / 0.4))
             signals["demand"] = round(dem_sig, 4)
             if dem_sig >= 0.5:
                 reasons.append(f"strong question demand ({dem_sig:.2f})")
+        elif demand_pages:
+            signals["demand"] = 0.0
         else:
             missing.append("demand")
 
@@ -717,6 +728,7 @@ def score_pages(
                 missing=missing,
                 duplicate_of=dup_of,
                 reasons=reasons,
+                proven_demand=askers,
             )
         )
 

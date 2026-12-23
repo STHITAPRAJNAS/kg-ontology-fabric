@@ -74,7 +74,7 @@ flowchart LR
     end
 
     subgraph P5["5. Retrieval, Agents & Export"]
-        RAG["Adaptive 5-Route GraphRAG\n27 MCP Tools · REST · OKF/OSI Export"]
+        RAG["Adaptive 5-Route GraphRAG\n29 MCP Tools · REST · OKF/OSI Export"]
     end
 
     P1 --> P2
@@ -157,7 +157,7 @@ When a user or agent calls `POST /v1/rag/query` (or MCP `query_hybrid_graph_rag`
 | **`GLOBAL_SENSEMAKING`** | Macro `"across all / enterprise-wide"` query | Build-time persisted Leiden/Louvain `kg_community_summaries` (with unauthorized member entities stripped per caller ACL) + supporting vector RRF passages |
 | **`HYBRID_DRIFT`** | Macro theme + specific asset | Primes with top ABAC-filtered Leiden community summaries AND drills down into local HippoRAG 2 subgraph facts and passages |
 
-- **Agent & Developer Surfaces**: Every capability is exposed simultaneously via **Python SDK** (`EnterpriseKGOntologyService`), **FastAPI REST** (`kg-fabric serve`), **27 MCP Tools** (`POST /mcp` HTTP + `kg-fabric mcp --transport stdio` parity), and the **`GET /ui` Governance Console**.
+- **Agent & Developer Surfaces**: Every capability is exposed simultaneously via **Python SDK** (`EnterpriseKGOntologyService`), **FastAPI REST** (`kg-fabric serve`), **29 MCP Tools** (`POST /mcp` HTTP + `kg-fabric mcp --transport stdio` parity), and the **`GET /ui` Governance Console**.
 - **Continuous Quality Scorecard (`GET /v1/quality/report`, MCP `audit_kg_quality`)**: Scores the ontology and graph from `0–100` across 4 dimensions—TBox SHACL & utilization (`25 pts`), extraction provenance & deterministic or LLM-as-a-Judge faithfulness (`25 pts`), entity resolution duplicate/sibling health (`20 pts`), and graph modularity & cross-KB bridge coverage (`30 pts`).
 
 ---

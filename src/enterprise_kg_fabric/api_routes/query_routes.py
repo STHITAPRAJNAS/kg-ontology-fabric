@@ -18,6 +18,8 @@ from ..models import (
     AnswerabilityCheckRequest,
     AnswerabilityCheckResponse,
     ChunkSearchRequest,
+    ConceptCard,
+    ConceptSearchRequest,
     EntitySearchMatch,
     EntitySearchRequest,
     EvalSuiteReport,
@@ -55,6 +57,21 @@ def register_query_and_retrieval_routes(
         req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
         req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
         return await svc.query_graph_rag(req)
+
+    @app.post("/v1/search/concepts", response_model=list[ConceptCard])
+    async def search_concepts(
+        req: ConceptSearchRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[ConceptCard]:
+        p = unwrap_principal(principal)
+        return await svc.search_concepts(
+            enforcer.enforce_tenant(p, req.tenant_id),
+            req.query,
+            caller_acl_groups=enforcer.enforce_acl_groups(p, req.caller_acl_groups),
+            domain_filter=req.domain_filter,
+            top_k=req.top_k,
+            include_drafts=req.include_drafts,
+        )
 
     @app.post("/v1/rag/check-answerable", response_model=AnswerabilityCheckResponse)
     async def check_answerable_endpoint(

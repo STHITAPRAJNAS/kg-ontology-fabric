@@ -1575,6 +1575,7 @@ class GraphIngestionAndBuildService:
             if eff_page_selection == "scored":
                 from ..page_assembler import PageRecord, assemble_pages, page_text
                 from ..page_scorer import PageKind, score_pages
+                from ..query_demand import demanded_pages, miss_retention_days
                 from ..page_selection import SelectionStatus, select_pages
 
                 regs_by_id = {
@@ -1610,14 +1611,14 @@ class GraphIngestionAndBuildService:
                 texts = {
                     f"{p.kb_id}::{p.page_id}": page_text(p, prose_chunks_by_id) for p in pages
                 }
-                miss_qs: list[str] = []
-                fetch_misses = getattr(self.vector_store, "list_promoted_demand_questions", None)
-                if callable(fetch_misses):
-                    miss_qs = list(await fetch_misses(safe_tenant))
+                await self.vector_store.prune_query_misses(
+                    safe_tenant, max_age_days=miss_retention_days()
+                )
+                demand_pages = await demanded_pages(self.vector_store, safe_tenant, pages)
                 scores = score_pages(
                     pages,
                     texts,
-                    demand_questions=miss_qs,
+                    demand_pages=demand_pages,
                     embedding_provider=self.embedding_provider,
                 )
                 # Bound max_pages by 50% extraction share when an explicit integer/budget ceiling was provided

@@ -1749,9 +1749,9 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
         assert code == 200 and ent_detail["entity"]["canonical_name"] == "checkout-svc-01"
         assert "aurora-secret-merger" not in str(ent_detail)
 
-        # 6. stdio FastMCP server 27-tool parity with HTTP KGFabricMcpServer
+        # 6. stdio FastMCP server 29-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 27
+        assert len(http_tool_names) == 29
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()
