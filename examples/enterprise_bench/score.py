@@ -5,7 +5,8 @@ How many of the right documents does each way of searching find? No LLM is used.
 
 `recall@5` counts the documents behind the first 5 passages, as the published study does
 (arXiv 2607.26497). `recall@10 documents` counts the first 10 different documents.
-`bm25` is a control outside this service: the bm25s package over the same passages.
+`bm25` and `llamaindex` are controls outside this service, over the same passages: the bm25s package,
+and LlamaIndex on PostgreSQL (needs llama-index-vector-stores-postgres).
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import statistics
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 T = "bench"
 
@@ -29,6 +31,59 @@ def summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     kinds = sorted({r["type"] for r in rows})
     out["by_type_r5"] = {k: round(100 * statistics.mean(r["r5"] for r in rows if r["type"] == k), 1) for k in kinds}
     return out
+
+
+async def llamaindex(svc: Any) -> Any:
+    """
+    LlamaIndex as its guides set it up on PostgreSQL: vector and text search in PGVectorStore, merged
+    by QueryFusionRetriever. It gets the same passages and vectors, without permissions.
+    """
+    import asyncpg
+    from llama_index.core import VectorStoreIndex
+    from llama_index.core.base.embeddings.base import BaseEmbedding
+    from llama_index.core.llms.mock import MockLLM
+    from llama_index.core.retrievers import QueryFusionRetriever
+    from llama_index.core.schema import TextNode
+    from llama_index.vector_stores.postgres import PGVectorStore
+
+    st = svc.vector_store
+    dim = st.canonical_dim
+
+    class Same(BaseEmbedding):
+        def _get_query_embedding(self, query: str) -> list[float]:
+            return st.embedding_provider.embed_text(query, dim=dim)
+
+        async def _aget_query_embedding(self, query: str) -> list[float]:
+            return self._get_query_embedding(query)
+
+        def _get_text_embedding(self, text: str) -> list[float]:
+            return self._get_query_embedding(text)
+
+    u = urlsplit(st.dsn)
+    store = PGVectorStore.from_params(
+        host=u.hostname, port=str(u.port), user=u.username, password=u.password, database=u.path[1:], table_name="li", embed_dim=dim,
+        hybrid_search=True, text_search_config="english", hnsw_kwargs={"hnsw_m": 16, "hnsw_ef_construction": 64, "hnsw_ef_search": 100, "hnsw_dist_method": "vector_cosine_ops"},
+    )
+    conn = await asyncpg.connect(st.dsn)
+    if not await conn.fetchval("SELECT to_regclass('data_li')"):
+        store.add([TextNode(id_="seed", text="seed", embedding=[1.0] + [0.0] * (dim - 1))])  # makes its table
+        await conn.execute("DELETE FROM data_li")
+        await conn.execute(
+            "INSERT INTO data_li (text, metadata_, node_id, embedding) SELECT text, json_build_object('page_id', metadata->>'page_id'), "
+            "chunk_id, canonical_embedding FROM unified_rag_chunks WHERE tenant_id = $1", T, timeout=None,
+        )
+        await conn.execute("ANALYZE data_li")
+    await conn.close()
+    index = VectorStoreIndex.from_vector_store(store, embed_model=Same())
+    both = QueryFusionRetriever(
+        [index.as_retriever(similarity_top_k=40), index.as_retriever(vector_store_query_mode="sparse", similarity_top_k=40, sparse_top_k=40)],
+        llm=MockLLM(), num_queries=1, mode="reciprocal_rerank", similarity_top_k=40, use_async=False,
+    )
+
+    async def run(q: str) -> list[str]:
+        return [n.node.metadata["page_id"] for n in both.retrieve(q)]
+
+    return run
 
 
 async def main() -> int:
@@ -74,6 +129,8 @@ async def main() -> int:
             return [page[i] for i in hits[0]]
 
         ways["bm25"] = bm25
+    if "llamaindex" in a.ways:
+        ways["llamaindex"] = await llamaindex(svc)
     await hybrid("warm up")
     for name in a.ways.split(","):
         out = []

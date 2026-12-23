@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -71,13 +72,13 @@ class LlamaIndexHierarchicalNodeParser:
     def __init__(
         self,
         embedding_provider: EmbeddingProvider,
-        max_chunk_chars: int = 650,
+        max_chunk_chars: int | None = None,
         chunk_overlap_chars: int = 80,
         canonical_embedding_dim: int = 256,
         pii_redactor: Any | None = None,
     ):
         self.embedding_provider = embedding_provider
-        self.max_chunk_chars = max_chunk_chars
+        self.max_chunk_chars = max_chunk_chars or max(200, int(os.getenv("KG_FABRIC_CHUNK_CHARS", "650")))
         self.chunk_overlap_chars = chunk_overlap_chars
         self.canonical_embedding_dim = canonical_embedding_dim
         self.pii_redactor = pii_redactor
@@ -113,10 +114,19 @@ class LlamaIndexHierarchicalNodeParser:
         doc_struct_triples = doc.metadata.get("structured_triples")
         page_breaks = [m.start() for m in re.finditer(r"\f|<!--\s*page:\s*\d+\s*-->", scrubbed_content, re.I)]
 
+        above: list[tuple[int, str]] = []  # headings with nothing of their own under them
         for sec_idx, section in enumerate(raw_sections):
             sec_clean = section.strip()
             if not sec_clean:
                 continue
+            level = len(sec_clean) - len(sec_clean.lstrip("#"))
+            above = [(n, h) for n, h in above if n < level]
+            if level and "\n" not in sec_clean:
+                nxt = next((s.strip() for s in raw_sections[sec_idx + 1 :] if s.strip()), "")
+                if len(nxt) - len(nxt.lstrip("#")) > level:
+                    # A heading alone is no passage. It goes into the section path of what follows.
+                    above.append((level, sec_clean.lstrip("#").strip()))
+                    continue
             lines = sec_clean.splitlines()
             first_ln = lines[0].strip()
             if first_ln.startswith("#"):
@@ -125,7 +135,8 @@ class LlamaIndexHierarchicalNodeParser:
                 header_line = first_ln.strip("=").strip()
             else:
                 header_line = doc.title
-            section_path = f"{doc.title} > {header_line}" if header_line != doc.title else doc.title
+            names = [h for h in (*(h for _, h in above), header_line) if h != doc.title]
+            section_path = " > ".join([doc.title, *names])
 
             raw_paras = [p.strip() for p in re.split(r"\n\s*\n", sec_clean) if p.strip()]
             paragraphs: list[str] = []
@@ -153,6 +164,8 @@ class LlamaIndexHierarchicalNodeParser:
                 else:
                     sub_chunks.append(buffer)
                     overlap = buffer[-self.chunk_overlap_chars :] if len(buffer) > self.chunk_overlap_chars else ""
+                    if overlap and not buffer[-self.chunk_overlap_chars - 1].isspace():
+                        overlap = overlap.partition(" ")[2]  # start with a whole word
                     buffer = f"{overlap}\n{para}".strip()
             if buffer:
                 sub_chunks.append(buffer)

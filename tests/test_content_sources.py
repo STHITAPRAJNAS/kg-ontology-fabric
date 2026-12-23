@@ -667,3 +667,23 @@ async def test_an_adapter_from_outside() -> None:
             await s.sources.register(_cfg(options={"api_token": "x"}))
     finally:
         _KINDS.pop("my_wiki")
+
+
+def test_passages_have_whole_words_no_bare_headings_and_the_set_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    words = " ".join(f"alphabet{i}" for i in range(400))
+    text = f"# Guide\n\n## Rules\n\n### Limits\n\n{words[:600]}\n\n{words[600:1200]}\n\n## Empty\n\n## Last\n\nThe end."
+    doc = RawDocumentInput(doc_id="d", kb_id="k", tenant_id="t", title="Guide", content=text)
+
+    def split(chars: str) -> list:
+        monkeypatch.setenv("KG_FABRIC_CHUNK_CHARS", chars)
+        return EnterpriseKGOntologyService.from_env().ingestion.node_parser.parse_documents_batch([doc])
+
+    small, large = split("650"), split("2000")
+    assert len(small) > len(large)
+    bodies = [c.text.split("] ", 1)[1] for c in small]
+    assert "## Rules" not in bodies and "# Guide" not in bodies and "## Empty" in bodies, "an empty section stays findable"
+    assert small[0].section_path == "Guide > Rules > Limits"
+    second = bodies[1].split()[0]
+    assert second.startswith("alphabet") and second in words.split()

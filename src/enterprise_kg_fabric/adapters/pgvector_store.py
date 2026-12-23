@@ -5691,7 +5691,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     # ---- BM25 -------------------------------------------------------------------------
 
     _LEX_SAMPLE = 50_000
-    _LEX_CANDIDATES = 30_000
+    # On 5,700 benchmark documents, 2,000 found 2.5 points fewer of the right ones and 10,000 no more
+    _LEX_CANDIDATES = 5_000
     _LEX_MAX_AGE_SEC = 3600.0
 
     async def refresh_search_stats(self, tenant_id: str) -> None:
@@ -5801,7 +5802,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 ),
                 -- Candidates hold at least one of the rarer words. All words count in the score.
                 cand AS MATERIALIZED (
-                    SELECT c.chunk_id, c.tsv
+                    -- `||` unpacks the stored words once. Otherwise every word of the question unpacks them again
+                    SELECT c.chunk_id, c.tsv || ''::tsvector AS tsv
                     FROM unified_rag_chunks c
                     WHERE $3::text <> ''
                       AND c.tsv @@ $3::text::tsquery

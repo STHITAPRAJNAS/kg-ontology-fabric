@@ -202,7 +202,6 @@ class GraphIngestionAndBuildService:
             embedding_provider=self.embedding_provider,
             canonical_embedding_dim=canonical_embedding_dim,
             pii_redactor=self.pii_redactor,
-            max_chunk_chars=max(200, int(os.getenv("KG_FABRIC_CHUNK_CHARS", "650"))),
         )
         self.kg_extractor = kg_extractor or StructuredLLMExtractorAdapter(
             use_live_llm=use_live_llm,
