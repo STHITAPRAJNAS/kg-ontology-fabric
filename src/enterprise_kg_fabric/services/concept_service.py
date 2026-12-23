@@ -3,14 +3,16 @@ OKF Concept orchestration, domain-steward review, and dual-steward conflict reso
 """
 from __future__ import annotations
 
+import copy
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from ..acl import combine_acls
 from ..adapters.pgvector_store import PgVectorStorePort
 from ..auth import AuthPrincipal, get_current_principal, principal_is_domain_steward
+from ..call_watch import CallWatch
 from ..concept_matcher import match_concepts
 from ..concept_models import (
     ConceptClaim,
@@ -258,6 +260,41 @@ class ConceptService:
             now_dt = max(known) + timedelta(milliseconds=1)
         return _format_utc(now_dt)
 
+    async def _retire_absorbed(
+        self,
+        tenant_id: str,
+        existing: Sequence[ConceptRecord],
+        current_ids: Collection[str],
+        home_of_page: Mapping[tuple[str, str], str],
+    ) -> None:
+        """
+        Removes a concept whose pages have all moved to other concepts, for example when two pages
+        are found to explain one term. One that a person reviewed is kept as deprecated.
+        """
+        for old in existing:
+            if old.concept_id in current_ids or old.status == "deprecated" or not old.sources:
+                continue
+            homes = {home_of_page.get((s.kb_id, s.page_id)) for s in old.sources}
+            if None in homes:
+                continue
+            for home in homes:
+                if await self.vector_store.get_concept(tenant_id, str(home)) is None:
+                    break  # the replacement is not written yet
+            else:
+                if any(v.by.startswith("human:") for v in old.verified):
+                    await self.vector_store.save_concepts(
+                        [
+                            old.model_copy(
+                                update={
+                                    "status": "deprecated",
+                                    "superseded_by": sorted(str(h) for h in homes)[0],
+                                }
+                            )
+                        ]
+                    )
+                else:
+                    await self.vector_store.delete_concept(tenant_id, old.concept_id)
+
     async def pages_awaiting_rewrite(self, tenant_id: str) -> set[tuple[str, str]]:
         """Pages behind concepts that stay restricted until they are rebuilt from current text."""
         concepts = await self.vector_store.list_concepts(
@@ -291,6 +328,7 @@ class ConceptService:
         prior_page_signatures: Mapping[tuple[str, str], tuple[str, str]] | None = None,
         all_tenant_pages: Mapping[tuple[str, str], PageRecord] | None = None,
         known_kinds: Mapping[tuple[str, str], ResolvedKind] | None = None,
+        unfinished_pages: Collection[tuple[str, str]] = (),
     ) -> dict[str, Any]:
         """
         Matches selected pages into `ConceptGroup`s, filters via `PromotionPolicy.decide_okf`,
@@ -299,6 +337,9 @@ class ConceptService:
 
         Pages the rules could not classify are sorted by the LLM once. `known_kinds` brings back
         earlier answers, and new ones are returned as `resolved_kinds` for the caller to store.
+
+        `open_pages` in the result names pages whose work is unfinished, because a call failed or the
+        budget ran out. The caller passes them back as `unfinished_pages` in the next build.
         """
         # 1. Always apply ACL changes and source deletions FIRST with 0 LLM calls!
         await self.reconcile_concept_sources_and_acls(tenant_id, current_pages=all_tenant_pages)
@@ -353,7 +394,9 @@ class ConceptService:
                 queued_for_tenant.add(ex_c.concept_id)
 
         if prior_page_signatures is not None and (existing_list or prior_page_signatures):
-            changed_keys: set[tuple[str, str]] = set(newly_eligible)
+            changed_keys: set[tuple[str, str]] = set(newly_eligible) | (
+                set(unfinished_pages) & {(p.kb_id, p.page_id) for p in page_list}
+            )
             for p in page_list:
                 key = (p.kb_id, p.page_id)
                 prev_sig = prior_page_signatures.get(key)
@@ -377,6 +420,14 @@ class ConceptService:
         # Identify queued-split old concept rows so once their split replacements are written, the hidden stub is removed
         split_stubs_to_delete: list[str] = list(queued_for_tenant)
 
+        watch = CallWatch(self.llm_extractor, budget)
+        writer = copy.copy(self.writer)
+        if writer.llm_extractor is not None:
+            writer.llm_extractor = watch.llm_for(writer.llm_extractor)
+
+        current_ids: set[str] = set()
+        home_of_page: dict[tuple[str, str], str] = {}
+
         def _match_and_write() -> tuple[list[ConceptRecord], list[ConceptConflict], int]:
             groups, conflicts = match_concepts(
                 named_pages,
@@ -386,9 +437,15 @@ class ConceptService:
                 llm_extractor=self.llm_extractor,
                 budget=budget,
                 changed_page_keys=changed_page_keys,
+                watch=watch,
             )
             pages_by_key = {f"{p.kb_id}::{p.page_id}": p for p in page_list}
             pages_by_bare = {p.page_id: p for p in page_list}
+            for g in groups:
+                current_ids.add(g.concept_id)
+                for tok in g.page_ids:
+                    if (hit := pages_by_key.get(tok) or pages_by_bare.get(tok)) is not None:
+                        home_of_page[(hit.kb_id, hit.page_id)] = g.concept_id
 
             written: list[ConceptRecord] = []
             skipped_unchanged = 0
@@ -438,8 +495,12 @@ class ConceptService:
                     skipped_unchanged += 1
                     continue
 
-                new_rec = self.writer.write(grp, page_list, texts, budget)
-                if new_rec is None:
+                before = watch.mark()
+                new_rec = writer.write(grp, page_list, texts, watch.budget)
+                watch.note(before, [(p.kb_id, p.page_id) for p in grp_pages])
+                if watch.mark() != before:
+                    continue  # half a concept must not replace a whole one
+                if new_rec is None or (prior is None and not new_rec.sections):
                     continue
 
                 if prior is not None:
@@ -473,6 +534,7 @@ class ConceptService:
                         continue  # not replaced yet: keep it hidden and queued
                     await self.vector_store.delete_concept(tenant_id, stub_cid)
                 self.queued_splits.get(tenant_id, set()).discard(stub_cid)
+        await self._retire_absorbed(tenant_id, existing_list, current_ids, home_of_page)
         if detected_conflicts:
             # Preserve existing resolution status when conflict pair was already resolved/accepted
             existing_confs = {
@@ -503,6 +565,7 @@ class ConceptService:
             "concepts_skipped_unchanged": skipped_cnt,
             "conflicts_found": len(detected_conflicts),
             "resolved_kinds": new_kinds,
+            "open_pages": watch.open_pages,
         }
 
     async def list_concepts(

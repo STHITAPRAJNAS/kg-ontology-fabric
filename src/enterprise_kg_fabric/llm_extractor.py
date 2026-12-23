@@ -596,24 +596,32 @@ class StructuredLLMExtractorAdapter:
                 quote_grounded_candidates.append((t, s_cls, pred, o_cls, v_out))
 
             if quote_grounded_candidates:
+                check_refused = check_failed = False
+
                 def _budgeted_claim_gen(
                     prompt: str,
                     system_prompt: str = "",
                     *,
                     json_format: dict[str, Any] | str | None = None,
                 ) -> str | None:
+                    nonlocal check_refused, check_failed
                     if budget is not None and not budget.reserve(LLMStage.CLAIM_CHECK, chunk.domain_tag):
+                        check_refused = True
                         return None
                     import inspect as _insp
 
-                    if (
-                        json_format is not None
-                        and "json_format" in _insp.signature(self.generate_text_sync).parameters
-                    ):
-                        return self.generate_text_sync(
-                            prompt, system_prompt, json_format=json_format
+                    takes_format = "json_format" in _insp.signature(self.generate_text_sync).parameters
+                    try:
+                        raw = (
+                            self.generate_text_sync(prompt, system_prompt, json_format=json_format)
+                            if json_format is not None and takes_format
+                            else self.generate_text_sync(prompt, system_prompt)
                         )
-                    return self.generate_text_sync(prompt, system_prompt)
+                    except Exception:
+                        check_failed = True
+                        raise
+                    check_failed = check_failed or not raw
+                    return raw
 
                 eff_checker: ClaimChecker = self.claim_checker or ChainedClaimChecker(
                     rule_checker=RuleClaimChecker(),
@@ -632,6 +640,15 @@ class StructuredLLMExtractorAdapter:
                     for (t, _s_cls, pred, _o_cls, v_out) in quote_grounded_candidates
                 ]
                 verdicts = eff_checker.check_batch(claims_to_check)
+                # A fact nobody checked is not an unclear fact. Leave the chunk for the next build.
+                if check_refused:
+                    raise ExtractionBudgetExhaustedError(
+                        f"LLM budget ran out while checking claims of chunk '{chunk.chunk_id}'."
+                    )
+                if check_failed:
+                    raise ExtractionUnavailableError(
+                        f"No answer while checking claims of chunk '{chunk.chunk_id}'."
+                    )
                 if len(verdicts) != len(quote_grounded_candidates):
                     verdicts = [ClaimVerdict.UNCLEAR] * len(quote_grounded_candidates)
 

@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .call_watch import CallWatch
 from .acl import combine_acls
 from .concept_conflicts import detect_rule_conflict, detect_variant_conflict_llm
 from .concept_models import (
@@ -95,18 +96,6 @@ def _similar_pairs(vecs: Sequence[Sequence[float]], threshold: float) -> set[tup
             near = np.flatnonzero(block[row] >= threshold)
             _keep(i, [(float(block[row, j]), int(j)) for j in near if j != i])
     return pairs
-
-
-def _adjudicate_pairs_llm(
-    pairs: Sequence[tuple[int, int, PageRecord, str, PageRecord, str]],
-    llm_extractor: Any,
-    budget: LLMBudget | None,
-) -> dict[tuple[int, int], str]:
-    """Confirms candidate pairs in small batches. Pairs without an answer are left out."""
-    out: dict[tuple[int, int], str] = {}
-    for start in range(0, len(pairs), _PAIRS_PER_CALL):
-        out.update(_adjudicate_batch_llm(pairs[start : start + _PAIRS_PER_CALL], llm_extractor, budget))
-    return out
 
 
 def _adjudicate_batch_llm(
@@ -224,10 +213,14 @@ def match_concepts(
     budget: LLMBudget | None = None,
     similarity_threshold: float = 0.86,
     changed_page_keys: set[tuple[str, str]] | None = None,
+    watch: CallWatch | None = None,
 ) -> tuple[list[ConceptGroup], list[ConceptConflict]]:
     """
     Matches selected pages into ACL-safe `ConceptGroup`s and flags cross-space `ConceptConflict`s.
+    `watch` collects the pages whose questions got no answer.
     """
+    watch = watch or CallWatch(llm_extractor, budget)
+    llm_extractor, budget = watch.llm, watch.budget
     page_list = list(pages)
     if not page_list:
         return [], []
@@ -306,7 +299,12 @@ def match_concepts(
         if changed_page_keys is not None
         else candidate_pairs
     )
-    llm_verdicts = _adjudicate_pairs_llm(llm_pairs_to_check, llm_extractor, budget)
+    llm_verdicts: dict[tuple[int, int], str] = {}
+    for start in range(0, len(llm_pairs_to_check), _PAIRS_PER_CALL):
+        batch = llm_pairs_to_check[start : start + _PAIRS_PER_CALL]
+        before = watch.mark()
+        llm_verdicts.update(_adjudicate_batch_llm(batch, llm_extractor, budget))
+        watch.note(before, [(p.kb_id, p.page_id) for item in batch for p in (item[2], item[4])])
 
     same_edges: list[tuple[int, int]] = []
     variant_page_pairs: list[tuple[int, int]] = []
@@ -496,6 +494,7 @@ def match_concepts(
                 if page_idx_to_group_idx.get(idx) in {gi, gj}
             )
         ):
+            before = watch.mark()
             conf = detect_variant_conflict_llm(
                 tenant_id=tenant_id,
                 concept_id_a=ga.concept_id,
@@ -507,6 +506,14 @@ def match_concepts(
                 domain=ga.domain_path,
                 llm_extractor=llm_extractor,
                 budget=budget,
+            )
+            watch.note(
+                before,
+                [
+                    (eligible[i][0].kb_id, eligible[i][0].page_id)
+                    for i, g in page_idx_to_group_idx.items()
+                    if g in {gi, gj}
+                ],
             )
         if conf is not None:
             conflicts_by_id[conf.conflict_id] = conf

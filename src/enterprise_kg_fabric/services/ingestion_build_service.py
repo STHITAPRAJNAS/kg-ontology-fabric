@@ -5,8 +5,10 @@ import hashlib
 import logging
 import os
 import re
+import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -87,6 +89,14 @@ def _is_saga_stale(updated_at_iso: str, stale_timeout_sec: float) -> bool:
         return (datetime.now(timezone.utc) - dt).total_seconds() >= stale_timeout_sec
     except Exception:
         return True
+
+
+class BuildInProgressError(RuntimeError):
+    """Another build of the same tenant did not finish in time."""
+
+
+# Tenants whose build the current task is part of
+_BUILDING: ContextVar[frozenset[str]] = ContextVar("kg_fabric_building", default=frozenset())
 
 
 class _NoOpGovernanceFallback:
@@ -1486,6 +1496,49 @@ class GraphIngestionAndBuildService:
         llm_budget: Any = None,
         max_chunks_per_page: int = 12,
     ) -> KGGraphBuildReport:
+        """
+        Builds one tenant's graph and concepts. Builds of the same tenant run one after another, in
+        all processes: two at once would each add the same facts. A build that waits longer than
+        `KG_FABRIC_BUILD_LOCK_WAIT_SEC` (default 600) raises `BuildInProgressError`.
+        """
+        args = {k: v for k, v in locals().items() if k != "self"}
+        # The caller's own tenant can differ from the argument, and the lock is for the real one
+        tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
+        held = _BUILDING.get()
+        if tenant in held:  # a step of this build starts another build
+            return await self._build_graph(**args)
+        key = int.from_bytes(hashlib.sha256(f"build:{tenant}".encode()).digest()[:7], "big")
+        deadline = time.monotonic() + float(os.getenv("KG_FABRIC_BUILD_LOCK_WAIT_SEC", "600"))
+        while not await self.vector_store.try_acquire_advisory_lock(key):
+            if time.monotonic() >= deadline:
+                raise BuildInProgressError(f"Another build of tenant '{tenant}' is still running.")
+            await asyncio.sleep(0.25)
+        token = _BUILDING.set(held | {tenant})
+        try:
+            return await self._build_graph(**args)
+        finally:
+            _BUILDING.reset(token)
+            await self.vector_store.release_advisory_lock(key)
+
+    async def _build_graph(
+        self,
+        tenant_id: str = "enterprise_default",
+        incremental: bool = True,
+        validate_shacl: bool = True,
+        allow_dynamic_emergent: bool = True,
+        refresh_communities: bool = True,
+        use_hnsw_er: bool = True,
+        max_inline_community_entities: int = 25_000,
+        max_chunks: int = 0,
+        kb_ids: list[str] | None = None,
+        max_chunks_per_kb: int | None = None,
+        idempotency_key: str | None = None,
+        extraction_version: str | None = None,
+        verifier_mode: str | None = None,
+        page_selection: Any = None,
+        llm_budget: Any = None,
+        max_chunks_per_page: int = 12,
+    ) -> KGGraphBuildReport:
         with otel_span("kg_fabric.build_or_update_knowledge_graph"):
             if tenant_id == SHARED_TENANT_ID and get_current_principal() is not None:
                 self.security.require_platform_admin()
@@ -1574,6 +1627,7 @@ class GraphIngestionAndBuildService:
 
             if eff_page_selection == "scored":
                 from ..page_assembler import PageRecord, assemble_pages, page_text
+                from ..call_watch import MAX_FAILED_TRIES, NO_ANSWER
                 from ..page_kind_resolver import ResolvedKind
                 from ..page_scorer import PageKind, score_pages
                 from ..query_demand import demanded_pages, miss_retention_days
@@ -1679,6 +1733,20 @@ class GraphIngestionAndBuildService:
                     if saved and before is not None and before.content_sha256 == sel.content_sha256:
                         sel.score_json["resolved"] = saved
                         known_kinds[(sel.kb_id, sel.page_id)] = ResolvedKind.model_validate(saved)
+                # Concept work counts as open until it is done, so a crash or a failed call here
+                # cannot make a page look finished. The number counts failed tries.
+                open_tries: dict[tuple[str, str], int] = {}
+                for sel in selections:
+                    if sel.status not in (SelectionStatus.SELECTED, SelectionStatus.EXPLORATION):
+                        continue
+                    key = (sel.kb_id, sel.page_id)
+                    before = prior_by_key.get(key)
+                    if prior_selected_sigs.get(key) != (sel.page_version, sel.content_sha256):
+                        open_tries[key] = 0
+                    elif before is not None and "concept_open" in before.score_json:
+                        open_tries[key] = int(before.score_json["concept_open"])
+                    if key in open_tries:
+                        sel.score_json["concept_open"] = open_tries[key]
                 if selections:
                     await self.vector_store.save_page_selections(selections)
 
@@ -1745,13 +1813,30 @@ class GraphIngestionAndBuildService:
                         prior_page_signatures=prior_selected_sigs,
                         all_tenant_pages=pages_by_key,
                         known_kinds=known_kinds,
+                        unfinished_pages=[k for k, n in open_tries.items() if n < MAX_FAILED_TRIES],
                     )
                     newly_resolved = concept_result.get("resolved_kinds") or {}
-                    updated_sels = [s for s in selections if (s.kb_id, s.page_id) in newly_resolved]
-                    for sel in updated_sels:
-                        sel.score_json["resolved"] = newly_resolved[
-                            (sel.kb_id, sel.page_id)
-                        ].model_dump(mode="json")
+                    still_open = concept_result.get("open_pages") or {}
+                    updated_sels = []
+                    for sel in selections:
+                        key = (sel.kb_id, sel.page_id)
+                        state = dict(sel.score_json)
+                        if key in newly_resolved:
+                            state["resolved"] = newly_resolved[key].model_dump(mode="json")
+                        tries = open_tries.get(key, 0)
+                        if key in still_open:
+                            state["concept_open"] = tries + (still_open[key] == NO_ANSWER)
+                        elif tries < MAX_FAILED_TRIES:
+                            state.pop("concept_open", None)
+                        if state != sel.score_json:
+                            sel.score_json = state
+                            updated_sels.append(sel)
+                    if still_open:
+                        logger.warning(
+                            "Concept work is unfinished for %d pages of tenant %s. The next build continues it.",
+                            len(still_open),
+                            safe_tenant,
+                        )
                     if updated_sels:
                         await self.vector_store.save_page_selections(updated_sels)
 

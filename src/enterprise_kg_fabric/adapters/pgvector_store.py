@@ -2710,6 +2710,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         if conn is not None and self._pool is not None:
             try:
                 await conn.execute("SELECT pg_advisory_unlock($1)", int(lock_key))
+            except Exception as exc:
+                # The server drops the lock with the connection. The caller's own error matters more.
+                logger.warning("Lock %s was already gone: %s", lock_key, exc)
             finally:
                 await self._pool.release(conn)
 
