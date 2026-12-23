@@ -180,7 +180,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--kb", required=True, help="Registered KB ID")
     p_imp.add_argument("--file", required=True, help="Path to JSONL file of page metadata records")
 
-    # 7. `kg-fabric version`
+    # 7. `kg-fabric score-pages`
+    p_sc = sub.add_parser(
+        "score-pages",
+        help="Assemble, classify, deduplicate, and score pages in a KB without an LLM",
+    )
+    p_sc.add_argument("--tenant", required=True, help="Tenant ID")
+    p_sc.add_argument("--kb", default="", help="Optional single KB ID (scores all tenant KBs if omitted)")
+    p_sc.add_argument("--questions", default="", help="Optional path to newline-delimited demand questions file")
+    p_sc.add_argument("--out", required=True, help="Output CSV file path")
+
+    # 8. `kg-fabric version`
     sub.add_parser("version", help="Print installed kg-fabric version")
 
     return parser
@@ -491,6 +501,61 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         out_rep = _run_async_cli(_run_import)
         print(_json.dumps(out_rep, indent=2))
+        return 0
+
+    if args.command == "score-pages":
+        from pathlib import Path
+
+        from .page_assembler import assemble_pages, page_text
+        from .page_scorer import score_pages, write_page_scores_csv
+        from .service import EnterpriseKGOntologyService
+
+        demand_qs: list[str] = []
+        if args.questions.strip():
+            q_path = Path(args.questions)
+            if not q_path.is_file():
+                print(f"ERROR: Demand questions file does not exist: {q_path}", file=sys.stderr)
+                return 1
+            demand_qs.extend(
+                ln.strip() for ln in q_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+            )
+
+        svc = EnterpriseKGOntologyService.from_env()
+
+        async def _run_score() -> int:
+            try:
+                kbs = await svc.vector_store.list_registered_kbs(tenant_id=args.tenant)
+                target_kbs = [k for k in kbs if not args.kb.strip() or k.kb_id == args.kb.strip()]
+                regs_by_id = {k.kb_id: k for k in target_kbs}
+                all_chunks = []
+                for kb in target_kbs:
+                    chks = await svc.vector_store.fetch_kb_chunks(
+                        kb.kb_id,
+                        tenant_id=args.tenant,
+                        resolve_reference_text=True,
+                    )
+                    all_chunks.extend(chks)
+                miss_qs: list[str] = []
+                fetch_misses = getattr(svc.vector_store, "list_promoted_demand_questions", None)
+                if callable(fetch_misses):
+                    miss_qs = list(await fetch_misses(args.tenant))
+                pages, _ = assemble_pages(all_chunks, regs_by_id)
+                chunk_map = {c.chunk_id: c for c in all_chunks}
+                texts = {f"{p.kb_id}::{p.page_id}": page_text(p, chunk_map) for p in pages}
+                scores = score_pages(
+                    pages,
+                    texts,
+                    demand_questions=[*demand_qs, *miss_qs],
+                    embedding_provider=svc.embedding_provider,
+                )
+                titles = {(p.kb_id, p.page_id): p.title for p in pages}
+                write_page_scores_csv(args.out, scores, titles_by_key=titles)
+                return len(scores)
+            finally:
+                await svc.close()
+
+        count = int(_run_async_cli(_run_score))  # type: ignore[arg-type]
+        print(f"Scored {count} pages -> {args.out}")
         return 0
 
     return 1
