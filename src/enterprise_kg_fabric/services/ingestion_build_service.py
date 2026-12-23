@@ -64,6 +64,7 @@ from ..models import (
 from ..multimodal_ingestor import MultimodalDocumentIngestor
 from ..ontology_inducer import OWLSHACLCompiler
 from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
+from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
 from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider
 from .contracts import (
@@ -207,6 +208,7 @@ class GraphIngestionAndBuildService:
         self._clusters: ClusterIndexSyncContract | None = cluster_contract
         self._schema_induce_fn = schema_induce_fn
         self._build_dispatch_fn = build_dispatch_fn
+        self.promotion_policy = PromotionPolicy.load()
         self.warehouse_adapters: dict[str, WarehouseCatalogAdapterPort] = {
             **build_default_warehouse_adapters(),
             **(warehouse_adapters or {}),
@@ -1825,6 +1827,7 @@ class GraphIngestionAndBuildService:
             extractions: list[ChunkExtractionResult] = []
             succeeded_chunks: list[VectorChunkRecord] = []
             held_records_batch: list[HeldFactRecord] = []
+            graph_rejected: dict[str, int] = {}
             verified_facts_accepted = 0
             raw_entity_mentions = 0
             try:
@@ -1860,7 +1863,67 @@ class GraphIngestionAndBuildService:
                         self._dlq_records.append(dlq_rec)
                         await self.vector_store.append_dlq_record(dlq_rec)
                     else:
-                        if chk.metadata.get("storage") == "reference":
+                        is_ref_storage = chk.metadata.get("storage") == "reference"
+                        is_deterministic = chk.metadata.get("zero_model_parsed") is True
+                        if not is_deterministic:
+                            filtered_triples = []
+                            for triple in outcome.triples:
+                                g_dec = self.promotion_policy.decide_graph(
+                                    triple, tbox, domain=chk.domain_tag
+                                )
+                                if g_dec.allow:
+                                    filtered_triples.append(triple)
+                                elif "generic_endpoint" in g_dec.reasons:
+                                    graph_rejected["generic_endpoint"] = (
+                                        graph_rejected.get("generic_endpoint", 0) + 1
+                                    )
+                                elif "unapproved_predicate" in g_dec.reasons:
+                                    held_id = (
+                                        "held_"
+                                        + hashlib.sha256(
+                                            f"{safe_tenant}|{chk.chunk_id}|{triple.subject_name}|"
+                                            f"{triple.predicate}|{triple.object_name}|UNAPPROVED_PREDICATE".encode(
+                                                "utf-8"
+                                            )
+                                        ).hexdigest()[:16]
+                                    )
+                                    outcome.held_triples.append(
+                                        HeldFactRecord(
+                                            held_id=held_id,
+                                            tenant_id=safe_tenant,
+                                            kb_id=chk.kb_id,
+                                            doc_id=chk.doc_id,
+                                            chunk_id=chk.chunk_id,
+                                            subject_name=triple.subject_name,
+                                            subject_class=triple.subject_class,
+                                            predicate=tbox.resolve_predicate(triple.predicate),
+                                            object_name=triple.object_name,
+                                            object_class=triple.object_class,
+                                            evidence_quote="" if is_ref_storage else triple.evidence_snippet,
+                                            confidence=triple.confidence,
+                                            verifier_mode=eff_verifier,
+                                            hold_reason="UNAPPROVED_PREDICATE",
+                                            match_similarity=1.0,
+                                            source_locator=triple.source_locator,
+                                            acl_groups=list(chk.acl_groups),
+                                        )
+                                    )
+                                else:
+                                    for r_key in g_dec.reasons:
+                                        graph_rejected[r_key] = graph_rejected.get(r_key, 0) + 1
+                            outcome.triples = filtered_triples
+                            _, g_rule_cfg = (
+                                None,
+                                self.promotion_policy._effective_rules(chk.domain_tag)[0],
+                            )
+                            outcome.entities = [
+                                em
+                                for em in outcome.entities
+                                if not self.promotion_policy._is_generic_endpoint(
+                                    em.surface_name, g_rule_cfg
+                                )
+                            ]
+                        if is_ref_storage:
                             for triple in outcome.triples:
                                 triple.evidence_snippet = ""
                             for h_rec in outcome.held_triples:
@@ -2075,6 +2138,7 @@ class GraphIngestionAndBuildService:
                     pages_selected=pages_selected,
                     pages_deferred=pages_deferred,
                     llm_calls_by_stage=active_budget.snapshot()["used_by_stage"],
+                    graph_rejected=graph_rejected,
                 )
                 if saga is not None:
                     saga.stage = GraphBuildSagaStage.COMPLETED

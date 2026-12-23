@@ -566,7 +566,7 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                         },
                     }
                 )
-            if "induce a concise" in prompt_blob:
+            if "induce a concise" in prompt_blob or "Induce at most 8" in prompt_blob:
                 assert "format" in json
                 return _FakeResp(
                     {
@@ -575,9 +575,10 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                         "message": {
                             "content": (
                                 '{"classes": [{"name": "Microservice", "upper_category": "p:SystemOrAsset", '
-                                '"description": "Backend service"}], '
+                                '"description": "Backend service", "evidence_page_ids": ["d_q"]}], '
                                 '"relations": [{"predicate": "DEPENDS_ON", "domain_class": "Microservice", '
-                                '"range_class": "DatabaseCluster", "description": "Dependency", "is_functional": false}]}'
+                                '"range_class": "DatabaseCluster", "description": "Dependency", '
+                                '"is_functional": false, "evidence_page_ids": ["d_q"]}]}'
                             )
                         },
                     }
@@ -664,6 +665,8 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
         llm_extractor=llm,
         canonical_embedding_dim=32,
         use_live_llm=True,
+        min_kb_support_for_approval=1,
+        min_chunk_support_for_approval=1,
     )
     await svc.ingest_raw_documents(
         [

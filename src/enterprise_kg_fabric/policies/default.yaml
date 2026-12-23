@@ -1,0 +1,70 @@
+version: 1
+defaults:
+  graph:
+    require_approved_predicate: true
+    min_endpoint_length: 2
+    reject_bare_pronouns: true
+    generic_endpoints:
+      - "the team"
+      - "a team"
+      - "team"
+      - "this system"
+      - "the system"
+      - "a system"
+      - "system"
+      - "this service"
+      - "the service"
+      - "a service"
+      - "users"
+      - "user"
+      - "the user"
+      - "end users"
+      - "customers"
+      - "the process"
+      - "this process"
+      - "a process"
+      - "process"
+      - "the application"
+      - "this application"
+      - "the database"
+      - "this database"
+      - "the platform"
+      - "this platform"
+      - "the component"
+      - "this component"
+      - "the page"
+      - "this page"
+      - "the document"
+      - "this document"
+    pronouns:
+      - "it"
+      - "they"
+      - "them"
+      - "this"
+      - "that"
+      - "these"
+      - "those"
+      - "we"
+      - "us"
+      - "you"
+      - "he"
+      - "she"
+      - "him"
+      - "her"
+      - "someone"
+      - "anyone"
+      - "something"
+      - "everything"
+  okf:
+    allowed_kinds:
+      - "DEFINITION"
+      - "METRIC"
+      - "POLICY"
+      - "RUNBOOK"
+      - "SYSTEM"
+    require_order_reliable: true
+    min_source_pages: 2
+    min_demand: 0.5
+    allow_named_owner: true
+    allow_detected_conflict: true
+domains: {}

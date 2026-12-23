@@ -56,6 +56,21 @@ class _RecordingFakeLiveLLM(StructuredLLMExtractorAdapter):
         if "<untrusted_claims_json>" in prompt:
             self.claim_check_calls += 1
             return '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
+        import re as _re
+
+        pids = _re.findall(r'<untrusted_page\s+id="([^"]+)"', prompt)
+        if pids:
+            return (
+                '{"classes": [{"name": "Service", "upper_category": "p:SystemOrAsset", '
+                '"description": "Retail service", "evidence_page_ids": '
+                + str(pids).replace("'", '"')
+                + "}], "
+                '"relations": [{"predicate": "DEPENDS_ON", "domain_class": "Service", '
+                '"range_class": "Service", "description": "Runtime dependency", '
+                '"evidence_page_ids": '
+                + str(pids).replace("'", '"')
+                + "}]}"
+            )
         return '{"classes": [], "relations": []}'
 
 
@@ -68,6 +83,7 @@ async def test_live_llm_sees_selected_pages_only_zero_model_always_runs_and_unse
         llm_extractor=fake_llm,
         canonical_embedding_dim=32,
         use_live_llm=True,
+        domain_pack="retail",
     )
     await svc.register_vector_kb(
         VectorKBRegistration(
@@ -181,6 +197,7 @@ async def test_page_dropping_out_of_selection_keeps_facts_until_changed_or_delet
         llm_extractor=fake_llm,
         canonical_embedding_dim=32,
         use_live_llm=True,
+        domain_pack="retail",
     )
     await svc.register_vector_kb(
         VectorKBRegistration(
@@ -269,6 +286,7 @@ async def test_within_selected_page_headings_tables_and_entity_chunks_prioritize
         llm_extractor=fake_llm,
         canonical_embedding_dim=32,
         use_live_llm=True,
+        domain_pack="retail",
     )
     await svc.register_vector_kb(
         VectorKBRegistration(

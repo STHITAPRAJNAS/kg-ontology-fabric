@@ -676,6 +676,7 @@ class KGGraphBuildReport(BaseModel):
     pages_selected: int = 0
     pages_deferred: int = 0
     llm_calls_by_stage: dict[str, int] = Field(default_factory=dict)
+    graph_rejected: dict[str, int] = Field(default_factory=dict)
 
 
 class GraphBuildSagaStage(str, Enum):
