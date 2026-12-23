@@ -1713,9 +1713,15 @@ class GraphIngestionAndBuildService:
                     schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
 
                 # Synthesize cited OKF concepts & conflicts from selected pages within `active_budget`
+                # Concepts waiting for a rewrite need their pages even if those are no longer selected
+                concept_page_keys = set(selected_keys)
+                if self._concepts_service is not None:
+                    concept_page_keys |= await self._concepts_service.pages_awaiting_rewrite(
+                        safe_tenant
+                    )
                 selected_page_records = [
                     pages_by_key[(kid, pid)]
-                    for kid, pid in sorted(selected_keys)
+                    for kid, pid in sorted(concept_page_keys)
                     if (kid, pid) in pages_by_key
                 ]
                 if selected_page_records and self._concepts_service is not None:

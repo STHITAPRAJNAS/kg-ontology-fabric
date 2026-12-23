@@ -9,7 +9,12 @@ Security & Governance invariants:
   - Every claim quote is located via `_locate_verbatim_or_ws_normalized`, then checked by
     `ClaimChecker`. Unsupported claims are dropped; if > 30% of claims are dropped, or the main
     definition is dropped, or ANY step of a `RUNBOOK` is dropped, `draft_reason` records why.
-  - Runbooks keep exact step order (`ordered=True`).
+  - Runbooks keep exact step order (`ordered=True`). Numbered runbooks too long for one prompt are
+    copied step by step from the page, without an LLM, so no step can be lost or reworded.
+  - The description is always a verified claim. LLM headings are kept only if their words come from
+    the title, the verified claims or a fixed list.
+  - Any part of a source that was not read, and any numbered step that is missing, is recorded in
+    `draft_reason`.
 """
 from __future__ import annotations
 
@@ -49,6 +54,120 @@ _NEG_POLARITY_RE = re.compile(
     r"never|not|excludes?|excluding|prohibited|forbidden|without)\b",
     re.IGNORECASE,
 )
+
+
+# Characters of source text per writer call, and the least each source gets when several share it.
+_PROMPT_CHARS = 9000
+_MIN_SOURCE_CHARS = 3000
+# A numbered runbook longer than this is copied, not rewritten: the LLM reply would be cut off.
+_RUNBOOK_LLM_CHARS = 2500
+
+_STEP_RE = re.compile(r"^\s*(?:step\s+)?\d+\s*[.):]\s+\S", re.IGNORECASE)
+_STEP_PREFIX_RE = re.compile(r"^\s*(?:step\s+)?\d+\s*[.):]\s+", re.IGNORECASE)
+_HEADING_OK_WORDS = frozenset(
+    "a an and approval at background before by calculation controls definition definitions details "
+    "escalation examples exceptions exclusions for formula from how in inclusions key limits metric "
+    "metrics notes of on or overview owner ownership policy prerequisites procedure process purpose "
+    "references requirements responsibilities rollback rule rules scope standard step steps summary "
+    "the thresholds to usage verification when".split()
+)
+
+
+def _norm_line(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _numbered_steps(body: str) -> list[tuple[int, int, str]]:
+    """`(start, end, normalized step text)` for each numbered line, in page order."""
+    out: list[tuple[int, int, str]] = []
+    pos = 0
+    for line in body.splitlines(keepends=True):
+        if _STEP_RE.match(line):
+            out.append((pos, pos + len(line.rstrip()), _norm_line(_STEP_PREFIX_RE.sub("", line))))
+        pos += len(line)
+    return out
+
+
+def missing_runbook_steps(
+    sections: Sequence[ConceptSection], bodies_by_source: Mapping[str, str]
+) -> tuple[int, int]:
+    """Counts numbered source steps that no claim quotes. Returns `(missing, total)`."""
+    claims = [c for sec in sections for c in sec.claims]
+    missing = total = 0
+    for sid, body in bodies_by_source.items():
+        quoted: list[tuple[int, int]] = []
+        for clm in claims:
+            if clm.source_id != sid:
+                continue
+            if clm.locator is not None and clm.locator.char_end > clm.locator.char_start:
+                quoted.append((clm.locator.char_start, clm.locator.char_end))
+            else:
+                span = _locate_verbatim_or_ws_normalized(clm.quote, body)
+                if span is not None:
+                    quoted.append(span)
+        # Identical steps are pooled: a repeated line is always located at its first occurrence
+        spans_by_text: dict[str, list[tuple[int, int]]] = {}
+        for start, end, text in _numbered_steps(body):
+            spans_by_text.setdefault(text, []).append((start, end))
+        for spans in spans_by_text.values():
+            hits = sum(1 for qs, qe in quoted if any(qs < end and qe > start for start, end in spans))
+            total += len(spans)
+            missing += max(0, len(spans) - hits)
+    return missing, total
+
+
+def _verbatim_runbook_sections(source_id: str, body: str) -> list[dict[str, Any]]:
+    """Splits a numbered runbook page into sections of exact source text, dropping nothing."""
+    sections: list[dict[str, Any]] = []
+    heading = ""
+    notes: list[str] = []
+    steps: list[list[str]] = []
+
+    def _flush() -> None:
+        def _claims(blocks: Sequence[str]) -> list[dict[str, str]]:
+            return [{"text": b, "source_id": source_id, "quote": b} for b in blocks if b.strip()]
+
+        note_text = "\n".join(notes).strip()
+        if note_text:
+            sections.append(
+                {"heading": heading or "Notes", "ordered": False, "claims": _claims([note_text])}
+            )
+        if steps:
+            blocks = ["\n".join(st).strip() for st in steps]
+            sections.append(
+                {"heading": heading or "Procedure", "ordered": True, "claims": _claims(blocks)}
+            )
+        notes.clear()
+        steps.clear()
+
+    in_code = False
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        if not in_code and re.match(r"^#{1,6}\s+\S", line):
+            _flush()
+            heading = line.lstrip("#").strip()
+        elif not in_code and _STEP_RE.match(line):
+            steps.append([line])
+        elif steps:
+            steps[-1].append(line)
+        else:
+            notes.append(line)
+    _flush()
+    return sections
+
+
+def _safe_heading(raw: str, *, ordered: bool, title: str, claims: Sequence[ConceptClaim]) -> str:
+    """Keeps an LLM heading only when it says nothing the title or verified claims do not."""
+    heading = " ".join(str(raw or "").lstrip("#").split())
+    known = set(_HEADING_OK_WORDS)
+    known.update(re.findall(r"[a-z0-9]+", title.lower()))
+    for clm in claims:
+        known.update(re.findall(r"[a-z0-9]+", f"{clm.text} {clm.quote}".lower()))
+    words = re.findall(r"[a-z0-9]+", heading.lower())
+    if words and len(heading) <= 100 and all(w in known for w in words):
+        return heading
+    return "Procedure" if ordered else "Details"
 
 
 def _page_text_for(page: PageRecord, texts: Mapping[str, str]) -> str:
@@ -199,6 +318,11 @@ class ConceptWriter:
         self.llm_extractor = llm_extractor
         self._explicit_claim_checker = claim_checker
 
+    def _uses_live_llm(self) -> bool:
+        return self.llm_extractor is not None and bool(
+            getattr(self.llm_extractor, "use_live_llm", False)
+        )
+
     def _resolve_group_pages(
         self,
         group: ConceptGroup,
@@ -211,6 +335,27 @@ class ConceptWriter:
             if (comp in wanted or p.page_id in wanted) and p.order_reliable:
                 matched.append(p)
         return matched
+
+    @staticmethod
+    def _chars_per_source(n_sources: int) -> int:
+        return max(_MIN_SOURCE_CHARS, _PROMPT_CHARS // max(1, n_sources))
+
+    @staticmethod
+    def _long_numbered_runbook(
+        group: ConceptGroup,
+        sources_with_text: Sequence[tuple[ConceptSource, PageRecord, str]],
+    ) -> dict[str, Any] | None:
+        """Exact copy for a long numbered runbook, or `None` when the LLM should write it."""
+        if group.kind != PageKind.RUNBOOK:
+            return None
+        if sum(len(txt) for _, _, txt in sources_with_text) <= _RUNBOOK_LLM_CHARS:
+            return None
+        if any(len(_numbered_steps(txt)) < 3 for _, _, txt in sources_with_text):
+            return None
+        sections: list[dict[str, Any]] = []
+        for src, _, txt in sources_with_text:
+            sections.extend(_verbatim_runbook_sections(src.source_id, txt))
+        return {"description": "", "sections": sections, "verbatim": True} if sections else None
 
     def _call_llm_writer(
         self,
@@ -232,7 +377,7 @@ class ConceptWriter:
                                 "quote": line.strip().lstrip("#").strip(),
                             }
                         )
-                        if len(claims_list) >= 6:
+                        if len(claims_list) >= 6 and not is_runbook:
                             break
             if not claims_list:
                 return None
@@ -285,8 +430,9 @@ class ConceptWriter:
             "required": ["description", "sections"],
             "additionalProperties": False,
         }
+        per_source = self._chars_per_source(len(sources_with_text))
         src_blocks = [
-            f'<untrusted_source id="{src.source_id}" title="{src.title}">\n{txt[:3000]}\n</untrusted_source>'
+            f'<untrusted_source id="{src.source_id}" title="{src.title}">\n{txt[:per_source]}\n</untrusted_source>'
             for src, _, txt in sources_with_text
         ]
         sys_prompt = (
@@ -346,9 +492,6 @@ class ConceptWriter:
         if merged_acl is None:
             return None
 
-        if budget is not None and not budget.reserve(LLMStage.CONCEPT_WRITE, group.domain_path):
-            return None
-
         sources: list[ConceptSource] = []
         sources_with_text: list[tuple[ConceptSource, PageRecord, str]] = []
         source_lookup: dict[str, tuple[ConceptSource, PageRecord, str]] = {}
@@ -371,9 +514,19 @@ class ConceptWriter:
             sources_with_text.append((c_src, p, txt))
             source_lookup[sid] = (c_src, p, txt)
 
-        payload = self._call_llm_writer(group, sources_with_text)
+        payload = self._long_numbered_runbook(group, sources_with_text)
+        if payload is None:
+            if budget is not None and not budget.reserve(
+                LLMStage.CONCEPT_WRITE, group.domain_path
+            ):
+                return None
+            payload = self._call_llm_writer(group, sources_with_text)
         if not payload:
             return None
+        # Set only by this module, never taken from an LLM reply
+        is_verbatim = payload.get("verbatim") is True and self._long_numbered_runbook(
+            group, sources_with_text
+        ) is not None
 
         raw_sections = payload.get("sections")
         if not isinstance(raw_sections, list) or not raw_sections:
@@ -396,7 +549,7 @@ class ConceptWriter:
             if not isinstance(sec_raw, dict):
                 continue
             heading = str(sec_raw.get("heading") or "Overview").strip()
-            ordered = True if is_runbook else bool(sec_raw.get("ordered", False))
+            ordered = bool(sec_raw.get("ordered", False)) or (is_runbook and not is_verbatim)
             section_meta.append((heading, ordered))
             cur_sec_idx = len(section_meta) - 1
             raw_claims = sec_raw.get("claims")
@@ -460,13 +613,14 @@ class ConceptWriter:
             return None
 
         # Step 2: Run ClaimChecker over all verbatim-located claims
-        checker = self._explicit_claim_checker
+        # Copied text is its own evidence, so it needs no semantic check
+        checker = None if is_verbatim else self._explicit_claim_checker
         live_gen = (
             getattr(self.llm_extractor, "generate_text_sync", None)
             if (self.llm_extractor is not None and getattr(self.llm_extractor, "use_live_llm", False))
             else None
         )
-        if checker is None and callable(live_gen):
+        if checker is None and callable(live_gen) and not is_verbatim:
             if budget is None or budget.reserve(LLMStage.CLAIM_CHECK, group.domain_path):
                 checker = LLMClaimChecker(live_gen)
             else:
@@ -526,20 +680,36 @@ class ConceptWriter:
             s_claims = kept_by_sec.get(s_i, [])
             if s_claims:
                 built_sections.append(
-                    ConceptSection(heading=heading, claims=s_claims, ordered=ordered)
+                    ConceptSection(
+                        heading=(
+                            heading
+                            if is_verbatim
+                            else _safe_heading(
+                                heading, ordered=ordered, title=group.title, claims=s_claims
+                            )
+                        ),
+                        claims=s_claims,
+                        ordered=ordered,
+                    )
                 )
 
-        # Description comes from verified first claim if LLM description tried to smuggle unverified prose
-        first_verified_text = (
+        if not is_verbatim and self._uses_live_llm():
+            per_source = self._chars_per_source(len(sources_with_text))
+            unread = sum(max(0, len(txt.strip()) - per_source) for _, _, txt in sources_with_text)
+            if unread:
+                draft_reasons.append(f"source_truncated({unread} characters not read)")
+        if is_runbook:
+            missing, total = missing_runbook_steps(
+                built_sections, {src.source_id: txt for src, _, txt in sources_with_text}
+            )
+            if missing:
+                draft_reasons.append(f"runbook_steps_missing({missing}/{total})")
+
+        # The LLM's own summary is never published: nothing has checked it
+        safe_desc = (
             built_sections[0].claims[0].text
             if (built_sections and built_sections[0].claims)
             else ""
-        )
-        raw_desc = str(payload.get("description") or "").strip()
-        safe_desc = (
-            first_verified_text
-            if (draft_reasons or not raw_desc)
-            else raw_desc
         )
 
         # Code owns status ("draft"), verified ([]), and acl_groups (merged_acl) — never the LLM!

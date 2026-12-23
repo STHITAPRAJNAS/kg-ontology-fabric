@@ -13,23 +13,34 @@ from ..adapters.pgvector_store import PgVectorStorePort
 from ..auth import AuthPrincipal, get_current_principal, principal_is_domain_steward
 from ..concept_matcher import match_concepts
 from ..concept_models import (
+    ConceptClaim,
     ConceptConflict,
     ConceptRecord,
     ConceptSection,
     VerificationEvent,
 )
-from ..concept_writer import ConceptWriter
+from ..concept_writer import ConceptWriter, _has_polarity_flip, missing_runbook_steps
 from ..llm_budget import LLMBudget
 from ..models import OntologyAuditEntry, normalize_domain_path, utc_now_iso
 from ..okf_bundles import _is_acl_visible
-from ..page_assembler import PageRecord, assemble_pages
-from ..page_scorer import PageScore
+from ..page_assembler import PageRecord, assemble_pages, page_text
+from ..page_scorer import PageKind, PageScore
 from ..promotion_policy import PromotionPolicy
+from ..provenance_verifier import _locate_verbatim_or_ws_normalized
 from ..vector_clustering import EmbeddingProvider, run_blocking
 from .contracts import OntologyGovernanceContract, ServiceSecurityGuard
 
-_DENIED_MSG = "Forbidden: insufficient domain steward permissions for this concept."
+# One message for "missing", "hidden" and "not yours", so a refusal never confirms that a concept exists.
+_DENIED_MSG = "Forbidden: concept not found, or you are not a steward with access to all of its sources."
 _ACL_SPLIT_HIDDEN_GROUP = "__acl_conflict_hidden__"
+REWRITE_QUEUED = "rewrite_queued"
+
+
+def _needs_rebuild(concept: ConceptRecord) -> bool:
+    return (
+        concept.draft_reason in {"acl_split_queued", REWRITE_QUEUED}
+        or _ACL_SPLIT_HIDDEN_GROUP in concept.acl_groups
+    )
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -89,7 +100,11 @@ class ConceptService:
           1. Applies permission changes FIRST without an LLM: recomputes `combine_acls` across
              each concept's live source pages; if `None`, hides the concept immediately and
              queues an ACL split for the next build.
-          2. Removes claims citing deleted source pages; if 0 claims remain, sets `status="deprecated"`.
+          2. Removes claims citing deleted source pages, together with every text that may have been
+             derived from them (description, headings, conflicts); if 0 claims remain, sets
+             `status="deprecated"`.
+          3. Never widens access to a kept concept unless it was built from exactly the text that is
+             live now. Otherwise it keeps the stricter permissions and is queued for a rewrite.
         """
         if current_pages is None:
             regs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
@@ -124,11 +139,13 @@ class ConceptService:
         to_save: list[ConceptRecord] = []
         hidden_cnt = 0
         deprecated_cnt = 0
+        purge_conflicts_of: set[str] = set()
 
         for concept in existing:
             changed = False
             surviving_sources = []
             deleted_sids: set[str] = set()
+            sources_unchanged = True
 
             for src in concept.sources:
                 live_p = pages_map.get((src.kb_id, src.page_id))
@@ -137,6 +154,8 @@ class ConceptService:
                     changed = True
                 else:
                     upd_src = src.model_copy(deep=True)
+                    if src.content_sha256 != live_p.content_sha256:
+                        sources_unchanged = False
                     if list(upd_src.acl_groups) != list(live_p.acl_groups):
                         upd_src.acl_groups = list(live_p.acl_groups)
                         changed = True
@@ -145,27 +164,34 @@ class ConceptService:
             updated = concept.model_copy(deep=True)
             updated.sources = surviving_sources
             if deleted_sids:
+                purge_conflicts_of.add(updated.concept_id)
+                updated.conflict_ids = []
                 new_sections: list[ConceptSection] = []
                 for sec in updated.sections:
                     rem_claims = [c for c in sec.claims if c.source_id not in deleted_sids]
                     if rem_claims:
+                        # The old heading may paraphrase a removed claim
                         new_sections.append(
                             ConceptSection(
-                                heading=sec.heading,
+                                heading="Procedure" if sec.ordered else "Details",
                                 claims=rem_claims,
                                 ordered=sec.ordered,
                             )
                         )
                 updated.sections = new_sections
+                updated.description = new_sections[0].claims[0].text if new_sections else ""
+                # Meaning changed, so earlier reviews no longer cover this content (OKF v0.3 trust rule)
+                updated.generated_at = self._next_generated_at(updated)
                 if not new_sections:
                     if updated.status != "deprecated":
                         updated.status = "deprecated"
                         deprecated_cnt += 1
-                        changed = True
+                    updated.draft_reason = ""
                     updated.content_sha256 = updated.compute_meaning_sha256()
-                    if changed:
-                        to_save.append(updated)
+                    to_save.append(updated)
                     continue
+                updated.status = "draft"
+                updated.draft_reason = REWRITE_QUEUED
 
             if updated.sources:
                 recomputed_acl = combine_acls([s.acl_groups for s in updated.sources])
@@ -177,12 +203,24 @@ class ConceptService:
                         changed = True
                     self.queued_splits.setdefault(tenant_id, set()).add(updated.concept_id)
                     hidden_cnt += 1
-                else:
-                    if updated.acl_groups != recomputed_acl:
+                elif updated.acl_groups != recomputed_acl:
+                    strict_acl = combine_acls([updated.acl_groups, recomputed_acl])
+                    only_narrows = strict_acl == recomputed_acl
+                    text_is_current = sources_unchanged and updated.draft_reason != REWRITE_QUEUED
+                    if only_narrows or text_is_current:
                         updated.acl_groups = recomputed_acl
                         if updated.draft_reason == "acl_split_queued":
                             updated.draft_reason = ""
                         changed = True
+                        self.queued_splits.get(tenant_id, set()).discard(updated.concept_id)
+                    else:
+                        kept_acl = strict_acl or [_ACL_SPLIT_HIDDEN_GROUP]
+                        if updated.acl_groups != kept_acl or updated.draft_reason != REWRITE_QUEUED:
+                            updated.acl_groups = kept_acl
+                            updated.status = "draft"
+                            updated.draft_reason = REWRITE_QUEUED
+                            changed = True
+                else:
                     self.queued_splits.get(tenant_id, set()).discard(updated.concept_id)
 
             if changed:
@@ -191,11 +229,44 @@ class ConceptService:
 
         if to_save:
             await self.vector_store.save_concepts(to_save)
+        if purge_conflicts_of:
+            # Conflict quotes and summaries may repeat removed text. The rewrite detects them again.
+            stale_ids = [
+                conf.conflict_id
+                for conf in await self.vector_store.list_concept_conflicts(
+                    tenant_id, include_shared=False
+                )
+                if purge_conflicts_of & set(conf.concept_ids)
+            ]
+            if stale_ids:
+                await self.vector_store.delete_concept_conflicts(tenant_id, stale_ids)
 
         return {
             "updated": len(to_save),
             "hidden_for_split": hidden_cnt,
             "deprecated": deprecated_cnt,
+        }
+
+    @staticmethod
+    def _next_generated_at(concept: ConceptRecord) -> str:
+        """Now, or just after the latest recorded generation or review if clocks disagree."""
+        now_dt = datetime.now(timezone.utc)
+        seen = [_parse_utc(concept.generated_at)] + [_parse_utc(v.at) for v in concept.verified]
+        known = [dt for dt in seen if dt is not None]
+        if known and now_dt <= max(known):
+            now_dt = max(known) + timedelta(milliseconds=1)
+        return _format_utc(now_dt)
+
+    async def pages_awaiting_rewrite(self, tenant_id: str) -> set[tuple[str, str]]:
+        """Pages behind concepts that stay restricted until they are rebuilt from current text."""
+        concepts = await self.vector_store.list_concepts(
+            tenant_id, caller_acl_groups=None, include_shared=False, include_hidden_internal=True
+        )
+        return {
+            (s.kb_id, s.page_id)
+            for c in concepts
+            if c.status != "deprecated" and _needs_rebuild(c)
+            for s in c.sources
         }
 
     @staticmethod
@@ -243,7 +314,7 @@ class ConceptService:
         changed_page_keys: set[tuple[str, str]] | None = None
         queued_for_tenant = set(self.queued_splits.get(tenant_id, set()))
         for ex_c in existing_list:
-            if ex_c.draft_reason == "acl_split_queued" or _ACL_SPLIT_HIDDEN_GROUP in ex_c.acl_groups:
+            if ex_c.status != "deprecated" and _needs_rebuild(ex_c):
                 queued_for_tenant.add(ex_c.concept_id)
 
         if prior_page_signatures is not None and (existing_list or prior_page_signatures):
@@ -304,11 +375,7 @@ class ConceptService:
                     for p in grp_pages
                 )
                 prior = existing_by_id.get(grp.concept_id)
-                if (
-                    prior is not None
-                    and prior.draft_reason != "acl_split_queued"
-                    and _ACL_SPLIT_HIDDEN_GROUP not in prior.acl_groups
-                ):
+                if prior is not None and not _needs_rebuild(prior):
                     prior_sig = sorted(
                         (s.kb_id, s.page_id, s.version, s.content_sha256, tuple(s.acl_groups))
                         for s in prior.sources
@@ -348,18 +415,7 @@ class ConceptService:
                         new_rec.status = prior.status
                     else:
                         # Advance `generated_at` strictly past prior timestamps while retaining review history
-                        now_dt = datetime.now(timezone.utc)
-                        prior_dts = [
-                            dt
-                            for dt in (
-                                [_parse_utc(prior.generated_at)]
-                                + [_parse_utc(v.at) for v in prior.verified]
-                            )
-                            if dt is not None
-                        ]
-                        if prior_dts and now_dt <= max(prior_dts):
-                            now_dt = max(prior_dts) + timedelta(milliseconds=1)
-                        new_rec.generated_at = _format_utc(now_dt)
+                        new_rec.generated_at = self._next_generated_at(prior)
                         new_rec.verified = list(prior.verified)
                         new_rec.status = "draft"
 
@@ -371,8 +427,14 @@ class ConceptService:
         written_ids = {c.concept_id for c in written_concepts}
         if written_concepts:
             await self.vector_store.save_concepts(written_concepts)
+            covered_pages = {(s.kb_id, s.page_id) for c in written_concepts for s in c.sources}
             for stub_cid in split_stubs_to_delete:
                 if stub_cid not in written_ids:
+                    stub = existing_by_id.get(stub_cid)
+                    if stub is not None and not {
+                        (s.kb_id, s.page_id) for s in stub.sources
+                    } <= covered_pages:
+                        continue  # not replaced yet: keep it hidden and queued
                     await self.vector_store.delete_concept(tenant_id, stub_cid)
                 self.queued_splits.get(tenant_id, set()).discard(stub_cid)
         if detected_conflicts:
@@ -386,8 +448,16 @@ class ConceptService:
             merged_confs: list[ConceptConflict] = []
             for conf in detected_conflicts:
                 prev_c = existing_confs.get(conf.conflict_id)
-                if prev_c is not None and prev_c.status in {"resolved", "accepted"}:
+                same_text = prev_c is not None and {
+                    cid: " ".join(q.split()) for cid, q in prev_c.quotes.items()
+                } == {cid: " ".join(q.split()) for cid, q in conf.quotes.items()}
+                if prev_c is not None and same_text:
                     merged_confs.append(prev_c)
+                elif prev_c is not None:
+                    # The disputed text changed: reopen it, but keep who said what before
+                    merged_confs.append(
+                        conf.model_copy(update={"resolution_notes": list(prev_c.resolution_notes)})
+                    )
                 else:
                     merged_confs.append(conf)
             await self.vector_store.save_concept_conflicts(merged_confs)
@@ -502,13 +572,12 @@ class ConceptService:
             raise PermissionError(_DENIED_MSG)
 
         clean_id = concept_id.strip().lstrip("/")
-        # Load unfiltered internally, then run uniform steward + source-visibility check so 403 vs 404
-        # never reveals the existence of hidden sources!
+        # Load unfiltered internally, then answer missing, hidden and foreign concepts identically
         concept = await self.vector_store.get_concept(
             safe_tenant, clean_id, caller_acl_groups=None, include_shared=False
         )
         if concept is None:
-            raise KeyError(f"Concept '{clean_id}' not found for tenant '{safe_tenant}'.")
+            raise PermissionError(_DENIED_MSG)
 
         if not principal_is_domain_steward(principal, concept.domain_path):
             raise PermissionError(_DENIED_MSG)
@@ -528,6 +597,18 @@ class ConceptService:
         actor_id = f"human:{principal.subject}"
 
         if act == "approve":
+            blockers = [
+                r
+                for r in (REWRITE_QUEUED, "acl_split_queued", "runbook_steps_missing")
+                if r in concept.draft_reason
+            ]
+            if concept.kind == PageKind.RUNBOOK and "source_truncated" in concept.draft_reason:
+                blockers.append("source_truncated")
+            if blockers:
+                raise ValueError(
+                    f"This concept is incomplete and cannot be approved yet: {concept.draft_reason}. "
+                    "Rebuild it, or edit it so that nothing is missing."
+                )
             if max_existing_dt is not None and now_dt < max_existing_dt:
                 now_dt = max_existing_dt
             stamp_iso = _format_utc(now_dt)
@@ -542,11 +623,16 @@ class ConceptService:
             updated.generated_at = stamp_iso
         else:  # "edit"
             if edited_sections is not None:
-                parsed_secs = [
-                    s if isinstance(s, ConceptSection) else ConceptSection.model_validate(s)
-                    for s in edited_sections
-                ]
+                parsed_secs, bodies = await self._validated_edit(
+                    concept,
+                    [
+                        s if isinstance(s, ConceptSection) else ConceptSection.model_validate(s)
+                        for s in edited_sections
+                    ],
+                )
                 updated.sections = parsed_secs
+                if not _needs_rebuild(concept):
+                    updated.draft_reason = self._draft_reason_after_edit(concept, parsed_secs, bodies)
                 if parsed_secs and parsed_secs[0].claims:
                     updated.description = parsed_secs[0].claims[0].text
             if max_existing_dt is not None and now_dt <= max_existing_dt:
@@ -578,6 +664,84 @@ class ConceptService:
         )
         await self.governance.save_and_publish_tbox(tbox)
         return updated
+
+    async def _source_bodies(self, concept: ConceptRecord) -> dict[str, str]:
+        """Current text of each source page of `concept`, by `source_id`. Missing pages are left out."""
+        regs = {
+            kb.kb_id: kb
+            for kb in await self.vector_store.list_registered_kbs(tenant_id=concept.tenant_id)
+        }
+        wanted = {(s.kb_id, s.page_id): s.source_id for s in concept.sources}
+        bodies: dict[str, str] = {}
+        for kb_id in sorted({kid for kid, _ in wanted if kid in regs}):
+            chunks = await self.vector_store.fetch_kb_chunks(
+                kb_id,
+                only_unindexed_or_changed=False,
+                tenant_id=concept.tenant_id,
+                resolve_reference_text=True,
+            )
+            by_id = {c.chunk_id: c for c in chunks}
+            for page in assemble_pages(chunks, {kb_id: regs[kb_id]})[0]:
+                sid = wanted.get((page.kb_id, page.page_id))
+                if sid is not None:
+                    bodies[sid] = page_text(page, by_id)
+        return bodies
+
+    async def _validated_edit(
+        self, concept: ConceptRecord, sections: Sequence[ConceptSection]
+    ) -> tuple[list[ConceptSection], dict[str, str]]:
+        """
+        Holds a steward's edit to the same rule as LLM claims: every claim names a source of this
+        concept, quotes it exactly, and does not negate its own quote.
+        """
+        if not any(sec.claims for sec in sections):
+            raise ValueError("An edit needs at least one claim. Use 'reject' to withdraw a concept.")
+        known_quotes: dict[str, list[str]] = {s.source_id: [] for s in concept.sources}
+        for sec in concept.sections:
+            for clm in sec.claims:
+                known_quotes.setdefault(clm.source_id, []).append(clm.quote)
+        bodies = await self._source_bodies(concept)
+        checked: list[ConceptSection] = []
+        for sec in sections:
+            claims: list[ConceptClaim] = []
+            for clm in sec.claims:
+                text, quote = clm.text.strip(), clm.quote.strip()
+                if clm.source_id not in {s.source_id for s in concept.sources}:
+                    raise ValueError(f"Unknown source_id '{clm.source_id}' for this concept.")
+                if not text or not quote:
+                    raise ValueError("Every claim needs text and an exact quote from its source.")
+                verbatim = ""
+                for body in [bodies.get(clm.source_id, ""), *known_quotes[clm.source_id]]:
+                    span = _locate_verbatim_or_ws_normalized(quote, body) if body else None
+                    if span is not None:
+                        verbatim = body[span[0] : span[1]]
+                        break
+                if not verbatim:
+                    raise ValueError(f"Quote not found in source '{clm.source_id}': {quote[:120]}")
+                if _has_polarity_flip(text, verbatim):
+                    raise ValueError(
+                        f"Claim and quote disagree on a negation (such as 'not'): {text[:120]}"
+                    )
+                claims.append(
+                    ConceptClaim(text=text, source_id=clm.source_id, quote=verbatim)
+                )
+            if claims:
+                checked.append(
+                    ConceptSection(heading=sec.heading, claims=claims, ordered=sec.ordered)
+                )
+        return checked, bodies
+
+    @staticmethod
+    def _draft_reason_after_edit(
+        concept: ConceptRecord, sections: Sequence[ConceptSection], bodies: Mapping[str, str]
+    ) -> str:
+        """A steward's edit settles earlier warnings, except runbook steps that are still missing."""
+        if concept.kind != PageKind.RUNBOOK:
+            return ""
+        if any(s.source_id not in bodies for s in concept.sources):
+            return concept.draft_reason  # cannot recount without the pages
+        missing, total = missing_runbook_steps(sections, bodies)
+        return f"runbook_steps_missing({missing}/{total})" if missing else ""
 
     async def list_conflicts(
         self,
@@ -639,7 +803,7 @@ class ConceptService:
             safe_tenant, conflict_id.strip(), include_shared=False
         )
         if conf is None:
-            raise KeyError(f"Concept conflict '{conflict_id}' not found for tenant '{safe_tenant}'.")
+            raise PermissionError(_DENIED_MSG)
 
         involved_concepts: list[ConceptRecord] = []
         for cid in conf.concept_ids:
@@ -649,7 +813,7 @@ class ConceptService:
             if c_rec is not None:
                 involved_concepts.append(c_rec)
         if not involved_concepts:
-            raise KeyError(f"Concepts for conflict '{conflict_id}' no longer exist.")
+            raise PermissionError(_DENIED_MSG)
 
         required_domains = sorted({c.domain_path for c in involved_concepts})
         covered_now: list[str] = []
