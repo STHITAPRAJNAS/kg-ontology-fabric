@@ -180,6 +180,7 @@ def match_concepts(
     llm_extractor: Any | None = None,
     budget: LLMBudget | None = None,
     similarity_threshold: float = 0.86,
+    changed_page_keys: set[tuple[str, str]] | None = None,
 ) -> tuple[list[ConceptGroup], list[ConceptConflict]]:
     """
     Matches selected pages into ACL-safe `ConceptGroup`s and flags cross-space `ConceptConflict`s.
@@ -251,7 +252,17 @@ def match_concepts(
                 if is_slug_hit:
                     exact_slug_match.add((i, j))
 
-    llm_verdicts = _adjudicate_pairs_llm(candidate_pairs, llm_extractor, budget)
+    llm_pairs_to_check = (
+        [
+            item
+            for item in candidate_pairs
+            if (item[2].kb_id, item[2].page_id) in changed_page_keys
+            or (item[4].kb_id, item[4].page_id) in changed_page_keys
+        ]
+        if changed_page_keys is not None
+        else candidate_pairs
+    )
+    llm_verdicts = _adjudicate_pairs_llm(llm_pairs_to_check, llm_extractor, budget)
 
     same_edges: list[tuple[int, int]] = []
     variant_page_pairs: list[tuple[int, int]] = []
@@ -433,7 +444,14 @@ def match_concepts(
             title_b=gb.title,
             text_b=group_texts[gj],
         )
-        if conf is None:
+        if conf is None and (
+            changed_page_keys is None
+            or any(
+                (eligible[idx][0].kb_id, eligible[idx][0].page_id) in changed_page_keys
+                for idx in range(len(eligible))
+                if page_idx_to_group_idx.get(idx) in {gi, gj}
+            )
+        ):
             conf = detect_variant_conflict_llm(
                 tenant_id=tenant_id,
                 concept_id_a=ga.concept_id,

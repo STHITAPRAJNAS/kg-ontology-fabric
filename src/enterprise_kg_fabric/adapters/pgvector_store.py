@@ -1021,6 +1021,7 @@ class PgVectorStorePort(ABC):
         *,
         caller_acl_groups: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> Any | None:
         return None
 
@@ -1032,6 +1033,7 @@ class PgVectorStorePort(ABC):
         domain_filter: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> list[Any]:
         return []
 
@@ -1297,13 +1299,18 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         *,
         caller_acl_groups: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> Any | None:
         allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
         for tid in (tenant_id, SHARED_TENANT_ID):
             if tid not in allowed_tenants:
                 continue
             rec = self._concepts.get((tid, concept_id))
-            if rec is not None and self._held_acl_visible(rec.acl_groups, caller_acl_groups):
+            if rec is None:
+                continue
+            if not include_hidden_internal and "__acl_conflict_hidden__" in rec.acl_groups:
+                continue
+            if self._held_acl_visible(rec.acl_groups, caller_acl_groups):
                 return rec.model_copy(deep=True)
         return None
 
@@ -1315,6 +1322,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         domain_filter: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> list[Any]:
         allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
         allow_st = {str(s).lower() for s in statuses} if statuses else None
@@ -1322,6 +1330,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         out = []
         for (tid, _), rec in self._concepts.items():
             if tid not in allowed_tenants:
+                continue
+            if not include_hidden_internal and "__acl_conflict_hidden__" in rec.acl_groups:
                 continue
             if allow_st is not None and rec.status.lower() not in allow_st:
                 continue
@@ -1888,15 +1898,6 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._page_metadata[key]
         for key in [k for k in self._page_selections if k[0] == tenant_id and k[1] == kb_id]:
             del self._page_selections[key]
-        for c_key in [
-            k
-            for k, c in self._concepts.items()
-            if k[0] == tenant_id
-            and c.sources
-            and all(s.kb_id == kb_id for s in c.sources)
-        ]:
-            self._concepts.pop(c_key, None)
-            self._concept_embeddings.pop(c_key, None)
         return removed_ids
 
     async def delete_document_chunks(self, tenant_id: str, kb_id: str, doc_id: str) -> list[str]:
@@ -1919,15 +1920,6 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             if k[0] == tenant_id and k[1] == kb_id and (k[2] == doc_id or sel.doc_id == doc_id)
         ]:
             del self._page_selections[key]
-        for c_key in [
-            k
-            for k, c in self._concepts.items()
-            if k[0] == tenant_id
-            and c.sources
-            and all(s.kb_id == kb_id and s.page_id == doc_id for s in c.sources)
-        ]:
-            self._concepts.pop(c_key, None)
-            self._concept_embeddings.pop(c_key, None)
         return to_delete
 
     async def delete_canonical_entity_embeddings(
@@ -2612,11 +2604,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb_id,
             )
             await conn.execute(
-                "DELETE FROM kg_concepts WHERE tenant_id = $1 AND source_kbs = jsonb_build_array($2::text)",
-                tenant_id,
-                kb_id,
-            )
-            await conn.execute(
                 "DELETE FROM kb_federation_registry WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
@@ -2651,12 +2638,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             await conn.execute(
                 "DELETE FROM kg_page_selection WHERE tenant_id = $1 AND kb_id = $2 AND (page_id = $3 OR doc_id = $3)",
-                tenant_id,
-                kb_id,
-                doc_id,
-            )
-            await conn.execute(
-                "DELETE FROM kg_concepts WHERE tenant_id = $1 AND source_keys = jsonb_build_array(($2::text || '::' || $3::text))",
                 tenant_id,
                 kb_id,
                 doc_id,
@@ -4476,6 +4457,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         *,
         caller_acl_groups: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> Any | None:
         from ..concept_models import ConceptRecord
 
@@ -4490,6 +4472,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 FROM kg_concepts
                 WHERE tenant_id = ANY($1::text[])
                   AND concept_id = $2
+                  AND ($5::boolean OR NOT (acl_groups ? '__acl_conflict_hidden__'))
                   AND ($3::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $3::text[])
                 ORDER BY CASE WHEN tenant_id = $4 THEN 0 ELSE 1 END
                 LIMIT 1
@@ -4498,6 +4481,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 concept_id,
                 acl_list,
                 tenant_id,
+                include_hidden_internal,
             )
         if row is None:
             return None
@@ -4511,6 +4495,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         domain_filter: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
         include_shared: bool = True,
+        include_hidden_internal: bool = False,
     ) -> list[Any]:
         from ..concept_models import ConceptRecord
 
@@ -4525,6 +4510,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 SELECT concept_json
                 FROM kg_concepts
                 WHERE tenant_id = ANY($1::text[])
+                  AND ($4::boolean OR NOT (acl_groups ? '__acl_conflict_hidden__'))
                   AND ($2::text[] IS NULL OR status = ANY($2::text[]))
                   AND ($3::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $3::text[])
                 ORDER BY domain_path, concept_id
@@ -4532,6 +4518,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenants,
                 st_list,
                 acl_list,
+                include_hidden_internal,
             )
         dom_list = list(domain_filter) if domain_filter else None
         out = []

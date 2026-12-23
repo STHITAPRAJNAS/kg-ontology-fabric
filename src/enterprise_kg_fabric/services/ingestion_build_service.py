@@ -497,6 +497,8 @@ class GraphIngestionAndBuildService:
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, [])
         if self._clusters is not None:
             self._clusters.invalidate_cluster_cache(safe_tenant)
+        if self._concepts_service is not None:
+            await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
         return {
             "tenant_id": safe_tenant,
             "kb_id": kb_id,
@@ -515,6 +517,8 @@ class GraphIngestionAndBuildService:
         deleted_ent_ids, deleted_edges = await self._retract_chunks_from_graph(
             safe_tenant, deleted_chunk_ids
         )
+        if self._concepts_service is not None:
+            await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
         return {
             "tenant_id": safe_tenant,
             "kb_id": kb_id,
@@ -571,6 +575,8 @@ class GraphIngestionAndBuildService:
             else:
                 gone = await self.vector_store.delete_chunks_by_ids(tenant_id, kb.kb_id, missing)
                 ents, edges = await self._retract_chunks_from_graph(tenant_id, gone)
+                if self._concepts_service is not None:
+                    await self._concepts_service.reconcile_concept_sources_and_acls(tenant_id)
                 out.update(
                     retracted=len(gone),
                     graph_entities_removed=len(ents),
@@ -856,6 +862,9 @@ class GraphIngestionAndBuildService:
                 tenant_id=safe_tenant, grants=changed_grants, refresh_communities=False
             )
 
+        if apply and (refused_by_kb or changed_grants) and self._concepts_service is not None:
+            await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
+
         return {
             "tenant_id": safe_tenant,
             "applied": apply,
@@ -933,6 +942,8 @@ class GraphIngestionAndBuildService:
             await self.sync_acl_grants(
                 tenant_id=safe_tenant, grants=acl_grants, refresh_communities=False
             )
+        elif chunks_to_upsert and self._concepts_service is not None:
+            await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
 
         return {
             "tenant_id": safe_tenant,
@@ -1639,6 +1650,24 @@ class GraphIngestionAndBuildService:
                             s.status = SelectionStatus.SELECTED
                             s.reasons.append("selected (small-corpus quickstart)")
 
+                prior_selections = await self.vector_store.list_page_selections(
+                    safe_tenant, caller_acl_groups=None
+                )
+                prior_selected_sigs: dict[tuple[str, str], tuple[str, str]] = {
+                    (ps.kb_id, ps.page_id): (ps.page_version, ps.content_sha256)
+                    for ps in prior_selections
+                    if (
+                        ps.status.value if hasattr(ps.status, "value") else str(ps.status)
+                    ).upper()
+                    in {"SELECTED", "EXPLORATION"}
+                }
+
+                # Apply permission changes & deleted sources to concepts BEFORE any LLM call!
+                if self._concepts_service is not None:
+                    await self._concepts_service.reconcile_concept_sources_and_acls(
+                        safe_tenant, current_pages=pages_by_key
+                    )
+
                 if selections:
                     await self.vector_store.save_page_selections(selections)
 
@@ -1696,6 +1725,8 @@ class GraphIngestionAndBuildService:
                         scores,
                         texts,
                         active_budget,
+                        prior_page_signatures=prior_selected_sigs,
+                        all_tenant_pages=pages_by_key,
                     )
 
                 # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
@@ -2609,6 +2640,8 @@ class GraphIngestionAndBuildService:
                     await self._clusters.resync_cluster_acls(
                         safe_tenant, set(unique_chunks), chunk_acl_map
                     )
+                if self._concepts_service is not None:
+                    await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
                 if refresh_communities:
                     await self.refresh_tenant_communities(safe_tenant)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -306,6 +307,15 @@ def _order_page_chunks(
     return list(page_chunks), False
 
 
+_CONTEXTUAL_PREFIX_RE = re.compile(
+    r"^\[Domain:\s*[^|\]]+\|\s*KB:\s*[^|\]]+\|\s*Section:\s*[^\]]+\]\s*"
+)
+
+
+def _strip_contextual_header(text: str) -> str:
+    return _CONTEXTUAL_PREFIX_RE.sub("", text, count=1) if text.startswith("[Domain:") else text
+
+
 def _merge_ordered_chunk_texts(ordered_chunks: Sequence[VectorChunkRecord]) -> str:
     """
     Joins ordered chunks while trimming real chunker overlap:
@@ -317,14 +327,15 @@ def _merge_ordered_chunk_texts(ordered_chunks: Sequence[VectorChunkRecord]) -> s
     """
     if not ordered_chunks:
         return ""
-    parts: list[str] = [ordered_chunks[0].text]
+    first_txt = _strip_contextual_header(ordered_chunks[0].text)
+    parts: list[str] = [first_txt]
     prev_chk = ordered_chunks[0]
+    prev_txt = first_txt
     prev_nc = _parse_node_content(prev_chk.metadata or {})
     prev_start, prev_end = _extract_char_offsets(prev_chk.metadata or {}, prev_nc)
 
     for curr_chk in ordered_chunks[1:]:
-        prev_txt = prev_chk.text
-        curr_txt = curr_chk.text
+        curr_txt = _strip_contextual_header(curr_chk.text)
         curr_meta = curr_chk.metadata or {}
         curr_nc = _parse_node_content(curr_meta)
         curr_start, curr_end = _extract_char_offsets(curr_meta, curr_nc)
@@ -373,6 +384,7 @@ def _merge_ordered_chunk_texts(ordered_chunks: Sequence[VectorChunkRecord]) -> s
 
         parts.append(trimmed)
         prev_chk = curr_chk
+        prev_txt = curr_txt
         prev_start, prev_end = curr_start, curr_end
 
     return "".join(parts)

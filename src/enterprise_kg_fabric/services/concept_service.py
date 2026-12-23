@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from ..acl import combine_acls
 from ..adapters.pgvector_store import PgVectorStorePort
 from ..auth import AuthPrincipal, get_current_principal, principal_is_domain_steward
 from ..concept_matcher import match_concepts
@@ -21,13 +22,14 @@ from ..concept_writer import ConceptWriter
 from ..llm_budget import LLMBudget
 from ..models import OntologyAuditEntry, normalize_domain_path, utc_now_iso
 from ..okf_bundles import _is_acl_visible
-from ..page_assembler import PageRecord
+from ..page_assembler import PageRecord, assemble_pages
 from ..page_scorer import PageScore
 from ..promotion_policy import PromotionPolicy
 from ..vector_clustering import EmbeddingProvider, run_blocking
 from .contracts import OntologyGovernanceContract, ServiceSecurityGuard
 
 _DENIED_MSG = "Forbidden: insufficient domain steward permissions for this concept."
+_ACL_SPLIT_HIDDEN_GROUP = "__acl_conflict_hidden__"
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -75,6 +77,126 @@ class ConceptService:
         self.llm_extractor = llm_extractor
         self.promotion_policy = promotion_policy or PromotionPolicy.load()
         self.writer = concept_writer or ConceptWriter(llm_extractor=llm_extractor)
+        self.queued_splits: dict[str, set[str]] = {}
+
+    async def reconcile_concept_sources_and_acls(
+        self,
+        tenant_id: str,
+        current_pages: Mapping[tuple[str, str], PageRecord] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Zero-LLM-call reconciliation of permissions and deleted sources (Task 16):
+          1. Applies permission changes FIRST without an LLM: recomputes `combine_acls` across
+             each concept's live source pages; if `None`, hides the concept immediately and
+             queues an ACL split for the next build.
+          2. Removes claims citing deleted source pages; if 0 claims remain, sets `status="deprecated"`.
+        """
+        if current_pages is None:
+            regs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
+            regs_by_id = {kb.kb_id: kb for kb in regs}
+            all_chunks = []
+            for kb in regs:
+                kb_chks = await self.vector_store.fetch_kb_chunks(
+                    kb.kb_id,
+                    only_unindexed_or_changed=False,
+                    tenant_id=tenant_id,
+                    resolve_reference_text=False,
+                )
+                for chk in kb_chks:
+                    if chk.metadata.get("zero_model_parsed") is not True:
+                        all_chunks.append(chk)
+            assembled, _ = assemble_pages(all_chunks, regs_by_id)
+            pages_map: dict[tuple[str, str], PageRecord] = {
+                (p.kb_id, p.page_id): p for p in assembled
+            }
+        else:
+            pages_map = dict(current_pages)
+
+        existing = await self.vector_store.list_concepts(
+            tenant_id,
+            caller_acl_groups=None,
+            include_shared=False,
+            include_hidden_internal=True,
+        )
+        if not existing:
+            return {"updated": 0, "hidden_for_split": 0, "deprecated": 0}
+
+        to_save: list[ConceptRecord] = []
+        hidden_cnt = 0
+        deprecated_cnt = 0
+
+        for concept in existing:
+            changed = False
+            surviving_sources = []
+            deleted_sids: set[str] = set()
+
+            for src in concept.sources:
+                live_p = pages_map.get((src.kb_id, src.page_id))
+                if live_p is None:
+                    deleted_sids.add(src.source_id)
+                    changed = True
+                else:
+                    upd_src = src.model_copy(deep=True)
+                    if list(upd_src.acl_groups) != list(live_p.acl_groups):
+                        upd_src.acl_groups = list(live_p.acl_groups)
+                        changed = True
+                    surviving_sources.append(upd_src)
+
+            updated = concept.model_copy(deep=True)
+            updated.sources = surviving_sources
+            if deleted_sids:
+                new_sections: list[ConceptSection] = []
+                for sec in updated.sections:
+                    rem_claims = [c for c in sec.claims if c.source_id not in deleted_sids]
+                    if rem_claims:
+                        new_sections.append(
+                            ConceptSection(
+                                heading=sec.heading,
+                                claims=rem_claims,
+                                ordered=sec.ordered,
+                            )
+                        )
+                updated.sections = new_sections
+                if not new_sections:
+                    if updated.status != "deprecated":
+                        updated.status = "deprecated"
+                        deprecated_cnt += 1
+                        changed = True
+                    updated.content_sha256 = updated.compute_meaning_sha256()
+                    if changed:
+                        to_save.append(updated)
+                    continue
+
+            if updated.sources:
+                recomputed_acl = combine_acls([s.acl_groups for s in updated.sources])
+                if recomputed_acl is None:
+                    if updated.acl_groups != [_ACL_SPLIT_HIDDEN_GROUP] or updated.draft_reason != "acl_split_queued":
+                        updated.acl_groups = [_ACL_SPLIT_HIDDEN_GROUP]
+                        updated.status = "draft"
+                        updated.draft_reason = "acl_split_queued"
+                        changed = True
+                    self.queued_splits.setdefault(tenant_id, set()).add(updated.concept_id)
+                    hidden_cnt += 1
+                else:
+                    if updated.acl_groups != recomputed_acl:
+                        updated.acl_groups = recomputed_acl
+                        if updated.draft_reason == "acl_split_queued":
+                            updated.draft_reason = ""
+                        changed = True
+                    self.queued_splits.get(tenant_id, set()).discard(updated.concept_id)
+
+            if changed:
+                updated.content_sha256 = updated.compute_meaning_sha256()
+                to_save.append(updated)
+
+        if to_save:
+            await self.vector_store.save_concepts(to_save)
+
+        return {
+            "updated": len(to_save),
+            "hidden_for_split": hidden_cnt,
+            "deprecated": deprecated_cnt,
+        }
 
     @staticmethod
     def _steward_can_see_all_sources(concept: ConceptRecord, principal: AuthPrincipal) -> bool:
@@ -93,20 +215,60 @@ class ConceptService:
         scores: Sequence[PageScore] | Mapping[str, PageScore],
         texts: Mapping[str, str],
         budget: LLMBudget | None = None,
+        *,
+        prior_page_signatures: Mapping[tuple[str, str], tuple[str, str]] | None = None,
+        all_tenant_pages: Mapping[tuple[str, str], PageRecord] | None = None,
     ) -> dict[str, Any]:
         """
         Matches selected pages into `ConceptGroup`s, filters via `PromotionPolicy.decide_okf`,
-        synthesizes cited `ConceptRecord`s (skipping unchanged existing concepts), and saves
-        both concepts and cross-space conflicts.
+        synthesizes cited `ConceptRecord`s (regenerating ONLY concepts citing a changed/newly-selected
+        page or queued ACL split), and saves both concepts and cross-space conflicts.
         """
+        # 1. Always apply ACL changes and source deletions FIRST with 0 LLM calls!
+        await self.reconcile_concept_sources_and_acls(tenant_id, current_pages=all_tenant_pages)
+
         page_list = list(pages)
         if not page_list:
             return {"concepts_written": 0, "concepts_skipped_unchanged": 0, "conflicts_found": 0}
 
         existing_list = await self.vector_store.list_concepts(
-            tenant_id, caller_acl_groups=None, include_shared=False
+            tenant_id,
+            caller_acl_groups=None,
+            include_shared=False,
+            include_hidden_internal=True,
         )
         existing_by_id: dict[str, ConceptRecord] = {c.concept_id: c for c in existing_list}
+
+        # Determine which selected pages actually changed version or content_sha256 since the last build
+        changed_page_keys: set[tuple[str, str]] | None = None
+        queued_for_tenant = set(self.queued_splits.get(tenant_id, set()))
+        for ex_c in existing_list:
+            if ex_c.draft_reason == "acl_split_queued" or _ACL_SPLIT_HIDDEN_GROUP in ex_c.acl_groups:
+                queued_for_tenant.add(ex_c.concept_id)
+
+        if prior_page_signatures is not None and (existing_list or prior_page_signatures):
+            changed_keys: set[tuple[str, str]] = set()
+            for p in page_list:
+                key = (p.kb_id, p.page_id)
+                prev_sig = prior_page_signatures.get(key)
+                if prev_sig is None or prev_sig != (p.version, p.content_sha256):
+                    changed_keys.add(key)
+            for split_cid in queued_for_tenant:
+                ex_split = existing_by_id.get(split_cid)
+                if ex_split is not None:
+                    for s in ex_split.sources:
+                        changed_keys.add((s.kb_id, s.page_id))
+            if not changed_keys:
+                # Zero selected pages changed and zero splits queued -> 0 LLM calls!
+                return {
+                    "concepts_written": 0,
+                    "concepts_skipped_unchanged": len(existing_list),
+                    "conflicts_found": 0,
+                }
+            changed_page_keys = changed_keys
+
+        # Identify queued-split old concept rows so once their split replacements are written, the hidden stub is removed
+        split_stubs_to_delete: list[str] = list(queued_for_tenant)
 
         def _match_and_write() -> tuple[list[ConceptRecord], list[ConceptConflict], int]:
             groups, conflicts = match_concepts(
@@ -116,6 +278,7 @@ class ConceptService:
                 embedding_provider=self.embedding_provider,
                 llm_extractor=self.llm_extractor,
                 budget=budget,
+                changed_page_keys=changed_page_keys,
             )
             pages_by_key = {f"{p.kb_id}::{p.page_id}": p for p in page_list}
             pages_by_bare = {p.page_id: p for p in page_list}
@@ -141,14 +304,17 @@ class ConceptService:
                     for p in grp_pages
                 )
                 prior = existing_by_id.get(grp.concept_id)
-                if prior is not None:
+                if (
+                    prior is not None
+                    and prior.draft_reason != "acl_split_queued"
+                    and _ACL_SPLIT_HIDDEN_GROUP not in prior.acl_groups
+                ):
                     prior_sig = sorted(
                         (s.kb_id, s.page_id, s.version, s.content_sha256, tuple(s.acl_groups))
                         for s in prior.sources
                     )
                     if cur_sig == prior_sig:
                         skipped_unchanged += 1
-                        # Still attach any newly detected conflict IDs without making an LLM call
                         merged_cids = sorted(set(prior.conflict_ids) | set(grp.conflicts))
                         if merged_cids != sorted(prior.conflict_ids):
                             updated_prior = prior.model_copy(
@@ -156,6 +322,18 @@ class ConceptService:
                             )
                             written.append(updated_prior)
                         continue
+                    if changed_page_keys is not None and not any(
+                        (p.kb_id, p.page_id) in changed_page_keys for p in grp_pages
+                    ):
+                        skipped_unchanged += 1
+                        continue
+                elif (
+                    prior is None
+                    and changed_page_keys is not None
+                    and not any((p.kb_id, p.page_id) in changed_page_keys for p in grp_pages)
+                ):
+                    skipped_unchanged += 1
+                    continue
 
                 new_rec = self.writer.write(grp, page_list, texts, budget)
                 if new_rec is None:
@@ -190,8 +368,13 @@ class ConceptService:
             return written, conflicts, skipped_unchanged
 
         written_concepts, detected_conflicts, skipped_cnt = await run_blocking(_match_and_write)
+        written_ids = {c.concept_id for c in written_concepts}
         if written_concepts:
             await self.vector_store.save_concepts(written_concepts)
+            for stub_cid in split_stubs_to_delete:
+                if stub_cid not in written_ids:
+                    await self.vector_store.delete_concept(tenant_id, stub_cid)
+                self.queued_splits.get(tenant_id, set()).discard(stub_cid)
         if detected_conflicts:
             # Preserve existing resolution status when conflict pair was already resolved/accepted
             existing_confs = {
