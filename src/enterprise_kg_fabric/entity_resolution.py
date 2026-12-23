@@ -424,20 +424,32 @@ class CrossKBEntityResolver:
             entity.source_chunk_ids.append(chunk_id)
         was_public = "public" in {g.lower() for g in entity.acl_groups}
         adds_public = "public" in {g.lower() for g in (acl_groups or [])}
+        is_authoritative_okf = bool(
+            mention.attributes.get("okf_path") and "okf_path" not in entity.properties
+        )
         if not was_public and adds_public:
             # Never carry a restricted KB's summary or attributes onto a node that becomes publicly visible.
             if mention.summary:
                 entity.summary = mention.summary
             entity.properties = dict(mention.attributes)
         elif mention.attributes and (was_public == adds_public):
-            for k, v in mention.attributes.items():
-                entity.properties.setdefault(k, v)
-        if not entity.domain_path and mention.attributes.get("domain_path"):
+            if is_authoritative_okf:
+                if mention.summary:
+                    entity.summary = mention.summary
+                for k, v in mention.attributes.items():
+                    entity.properties[k] = v
+            else:
+                for k, v in mention.attributes.items():
+                    entity.properties.setdefault(k, v)
+        if mention.attributes.get("domain_path") and (
+            not entity.domain_path
+            or (is_authoritative_okf and (was_public == adds_public or adds_public))
+        ):
             from .models import normalize_domain_path
 
             entity.domain_path = normalize_domain_path(str(mention.attributes["domain_path"]))
             if entity.domain_path:
-                entity.properties.setdefault("domain_path", entity.domain_path)
+                entity.properties["domain_path"] = entity.domain_path
         for acl in acl_groups or []:
             if acl not in entity.acl_groups:
                 entity.acl_groups.append(acl)

@@ -1951,7 +1951,7 @@ class OntologyGovernanceService:
             if p.startswith("domains/") and p.endswith("/index.md")
         )
         return OKFBundleExportResponse(
-            okf_version="0.2",
+            okf_version="0.3",
             tenant_id=safe_tenant,
             tbox_version=tbox.version,
             domain_prefix=norm_prefix,

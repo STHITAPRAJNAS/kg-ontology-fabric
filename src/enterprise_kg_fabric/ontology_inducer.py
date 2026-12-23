@@ -464,22 +464,27 @@ class AutomatedOntologyInducer:
         concept_name: str,
         description: str,
         synonyms: Sequence[str],
-        declared_kb_ids: Sequence[str],
+        declared_kb_ids: Sequence[str] | None,
         batch_chunks_by_kb: dict[str, list[VectorChunkRecord]],
         domain_chunks_by_kb: dict[str, list[VectorChunkRecord]],
     ) -> list[tuple[str, str]]:
         """
-        Determines every `(kb_id, chunk_id)` across `domain_chunks_by_kb` that genuinely supports
-        a proposed concept—combining validated LLM `supporting_kb_ids` with lexical stem grounding
-        across all KBs in the domain so multi-KB concepts earn their real `kb_support` count instead
-        of collapsing onto `sampled_chunks[0]`.
+        Validates LLM-declared `supporting_kb_ids` strictly against the KBs actually present in the
+        current prompt (`batch_chunks_by_kb`). Hallucinated KB IDs are dropped, word overlap never
+        manufactures cross-KB support on its own, and candidates with zero valid prompt KB citations
+        are discarded.
         """
+        if declared_kb_ids is None:
+            if len(batch_chunks_by_kb) == 1:
+                only_kb, only_chks = next(iter(batch_chunks_by_kb.items()))
+                if only_chks:
+                    return [(only_kb, only_chks[0].chunk_id)]
+            return []
+
         hits: list[tuple[str, str]] = []
         seen_pairs: set[tuple[str, str]] = set()
-        stems = cls._concept_lexical_stems(concept_name, synonyms)
         desc_tokens = set(re.findall(r"[a-z0-9]{4,}", f"{concept_name} {description}".lower()))
 
-        # 1. Validated LLM-declared supporting KBs within the current micro-batch
         for raw_kid in declared_kb_ids:
             kid = str(raw_kid or "").strip()
             if kid not in batch_chunks_by_kb or not batch_chunks_by_kb[kid]:
@@ -492,29 +497,6 @@ class AutomatedOntologyInducer:
             if pair not in seen_pairs:
                 seen_pairs.add(pair)
                 hits.append(pair)
-
-        # 2. Cross-batch lexical stem grounding across ALL KBs in the domain
-        if stems:
-            min_stem_hits = 1 if len(stems) == 1 else min(2, len(stems))
-            for kid, chks in domain_chunks_by_kb.items():
-                for chk in chks:
-                    low = chk.text.lower()
-                    matched_stems = sum(1 for st in stems if st in low)
-                    if matched_stems >= min_stem_hits:
-                        pair = (kid, chk.chunk_id)
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            hits.append(pair)
-
-        # 3. Fallback: pick the single batch KB/chunk with highest lexical overlap (never blind index 0)
-        if not hits and batch_chunks_by_kb:
-            all_batch_chunks = [c for chks in batch_chunks_by_kb.values() for c in chks]
-            if all_batch_chunks:
-                best_c = max(
-                    all_batch_chunks,
-                    key=lambda c: len(desc_tokens & set(re.findall(r"[a-z0-9]{4,}", c.text.lower()))),
-                )
-                hits.append((best_c.kb_id, best_c.chunk_id))
         return hits
 
     def _induce_llm_candidates_staged(
@@ -698,9 +680,9 @@ class AutomatedOntologyInducer:
                         if isinstance(item.get("synonyms"), list) and str(s).strip()
                     ]
                     decl_kbs = (
-                        [str(k) for k in item.get("supporting_kb_ids", [])]
-                        if isinstance(item.get("supporting_kb_ids"), list)
-                        else []
+                        [str(k) for k in item["supporting_kb_ids"]]
+                        if "supporting_kb_ids" in item and isinstance(item.get("supporting_kb_ids"), list)
+                        else ([] if "supporting_kb_ids" in item else None)
                     )
                     support_pairs = self._match_supporting_kb_chunks(
                         concept_name=name,
@@ -742,9 +724,9 @@ class AutomatedOntologyInducer:
                     )[0]
                     desc = str(item.get("description", f"LLM-induced relation {pred}"))
                     decl_kbs = (
-                        [str(k) for k in item.get("supporting_kb_ids", [])]
-                        if isinstance(item.get("supporting_kb_ids"), list)
-                        else []
+                        [str(k) for k in item["supporting_kb_ids"]]
+                        if "supporting_kb_ids" in item and isinstance(item.get("supporting_kb_ids"), list)
+                        else ([] if "supporting_kb_ids" in item else None)
                     )
                     support_pairs = self._match_supporting_kb_chunks(
                         concept_name=pred,

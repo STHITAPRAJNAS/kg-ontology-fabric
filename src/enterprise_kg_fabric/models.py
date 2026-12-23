@@ -681,12 +681,14 @@ class GraphRAGQueryRequest(BaseModel):
 class RetrievedChunkContext(BaseModel):
     chunk_id: str
     kb_id: str
-    domain_tag: str
+    domain_tag: str = ""
     doc_id: str
     text: str
-    rrf_score: float
+    rrf_score: float = 0.0
+    similarity_score: float = 0.0
     retrieval_channels: list[str] = Field(default_factory=list)
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class RetrievedGraphFact(BaseModel):

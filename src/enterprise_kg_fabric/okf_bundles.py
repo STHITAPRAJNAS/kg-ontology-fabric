@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import io
 import posixpath
 import re
@@ -80,6 +81,12 @@ _RESOURCE_TABLE_FQN_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]*)/?$",
     re.I,
 )
+_OKF_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$"
+)
+_OKF_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_OKF_ACTOR_RE = re.compile(r"^([^\s/:]+/\S+|[A-Za-z][A-Za-z0-9+.-]*:\S+)$")
+_OKF_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 _HEADING_TO_PREDICATE: dict[str, str] = {
     "dependencies": "DEPENDS_ON",
@@ -192,7 +199,7 @@ class OKFBundleIngestionReport(BaseModel):
     kb_id: str
     bundle_id: str
     bundle_title: str
-    okf_version: str = "0.2"
+    okf_version: str = "0.3"
     staged_as_proposal: bool
     proposal_id: str | None = None
     domain_paths_discovered: list[str] = Field(default_factory=list)
@@ -212,7 +219,7 @@ class OKFBundleIngestionReport(BaseModel):
 
 
 class OKFBundleExportResponse(BaseModel):
-    okf_version: str = "0.2"
+    okf_version: str = "0.3"
     tenant_id: str
     tbox_version: str
     domain_prefix: str = ""
@@ -1545,6 +1552,8 @@ def compile_okf_bundle(
             v_at = str(ve.get("at") or "").strip()
             if not v_by:
                 continue
+            if gen_by and (not v_at or _parse_okf_utc_timestamp(v_at) is None):
+                continue
             # OKF v0.3 rule: self-verification by the same generator or stale verification (< generated.at) does not count
             if gen_by and v_by == gen_by:
                 continue
@@ -2151,6 +2160,10 @@ def _extract_current_verification(
         v_at = str(item.get("at") or "").strip()
         if not v_by or not v_at:
             continue
+        if not _OKF_ACTOR_RE.match(v_by):
+            continue
+        if not (_OKF_DATETIME_RE.match(v_at) or _OKF_DATE_RE.match(v_at)):
+            continue
         if v_by in self_actors or v_by.startswith("enterprise-kg-ontology-fabric/") or any(
             h in v_by for h in hidden_names
         ):
@@ -2168,22 +2181,46 @@ def _extract_current_verification(
     return out
 
 
+def _make_unique_source_id(base_label: str, resource_uri: str, used_ids: set[str]) -> str:
+    sha8 = hashlib.sha256(resource_uri.encode("utf-8")).hexdigest()[:8]
+    stem = _slugify_segment(base_label)[:36]
+    cand = f"{stem}-{sha8}"
+    suffix = 2
+    while cand in used_ids:
+        cand = f"{stem}-{sha8}-{suffix}"
+        suffix += 1
+    used_ids.add(cand)
+    return cand
+
+
 def _build_concept_sources(
+    tenant_id: str,
     ent: KGEntityNode,
     evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None,
     kb_allow: set[str] | None,
     hidden_names: set[str],
-) -> list[dict[str, str]]:
-    """Builds OKF v0.3 `sources:` provenance entries (`[{id, resource, title}]`)."""
+) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """
+    Builds OKF v0.3 `sources:` provenance entries (`[{id, resource, title, last_modified?}]`)
+    and a `{chunk_id: source_id}` map for inline `[^source_id]` footnotes.
+    """
     sources: list[dict[str, str]] = []
-    seen_res: set[str] = set()
+    seen_res: dict[str, str] = {}
+    used_ids: set[str] = set()
+    chunk_to_source_id: dict[str, str] = {}
 
     raw_res = str(ent.properties.get("resource") or "").strip()
-    if raw_res and not any(h in raw_res for h in hidden_names):
-        seen_res.add(raw_res)
+    if (
+        raw_res
+        and _OKF_SCHEME_RE.match(raw_res)
+        and not re.search(r"\s", raw_res)
+        and not any(h in raw_res for h in hidden_names)
+    ):
+        src_id = _make_unique_source_id(f"{ent.canonical_name}-resource", raw_res, used_ids)
+        seen_res[raw_res] = src_id
         sources.append(
             {
-                "id": _slugify_segment(ent.canonical_name)[:40] + "-resource",
+                "id": src_id,
                 "resource": raw_res,
                 "title": f"Physical resource for {ent.canonical_name}",
             }
@@ -2196,38 +2233,63 @@ def _build_concept_sources(
                 continue
             if kb_allow is not None and chk.kb_id not in kb_allow:
                 continue
-            res_uri = f"kb://{chk.kb_id}/{chk.doc_id}"
-            if res_uri in seen_res or any(h in res_uri for h in hidden_names):
+            meta = chk.metadata if isinstance(chk.metadata, dict) else {}
+            raw_uri = str(meta.get("source_uri") or meta.get("url") or "").strip()
+            if (
+                raw_uri
+                and _OKF_SCHEME_RE.match(raw_uri)
+                and not raw_uri.lower().startswith("okf://")
+                and not re.search(r"\s", raw_uri)
+                and not any(h in raw_uri for h in hidden_names)
+            ):
+                res_uri = raw_uri
+            else:
+                res_uri = f"kg-fabric://{tenant_id}/{chk.kb_id}/{chk.doc_id}"
+            if any(h in res_uri for h in hidden_names):
                 continue
-            seen_res.add(res_uri)
-            sources.append(
-                {
-                    "id": _slugify_segment(f"{chk.kb_id}-{chk.doc_id}")[:48],
-                    "resource": res_uri,
-                    "title": _scrub_hidden_fqns(f"{chk.kb_id} document {chk.doc_id}", hidden_names),
-                }
+            if res_uri in seen_res:
+                chunk_to_source_id[cid] = seen_res[res_uri]
+                continue
+            if len(sources) >= 24:
+                continue
+            src_id = _make_unique_source_id(f"{chk.kb_id}-{chk.doc_id}", res_uri, used_ids)
+            seen_res[res_uri] = src_id
+            chunk_to_source_id[cid] = src_id
+            raw_title = str(meta.get("title") or "").strip()
+            clean_title = (
+                _scrub_hidden_fqns(raw_title, hidden_names)
+                if raw_title
+                else _scrub_hidden_fqns(f"{chk.kb_id} document {chk.doc_id}", hidden_names)
             )
-            if len(sources) >= 4:
-                break
+            entry: dict[str, str] = {
+                "id": src_id,
+                "resource": res_uri,
+                "title": clean_title or f"{chk.kb_id} document {chk.doc_id}",
+            }
+            raw_lm = str(meta.get("last_modified") or meta.get("updated_at") or "").strip()
+            if raw_lm and (_OKF_DATETIME_RE.match(raw_lm) or _OKF_DATE_RE.match(raw_lm)):
+                entry["last_modified"] = raw_lm
+            sources.append(entry)
 
     if not sources:
         for kid in ent.source_kb_ids:
             if kb_allow is not None and kid not in kb_allow:
                 continue
-            res_uri = f"kb://{kid}"
+            res_uri = f"kg-fabric://{tenant_id}/{kid}"
             if res_uri in seen_res or any(h in res_uri for h in hidden_names):
                 continue
-            seen_res.add(res_uri)
+            src_id = _make_unique_source_id(f"kb-{kid}", res_uri, used_ids)
+            seen_res[res_uri] = src_id
             sources.append(
                 {
-                    "id": _slugify_segment(f"kb-{kid}")[:48],
+                    "id": src_id,
                     "resource": res_uri,
                     "title": f"Knowledge base {kid}",
                 }
             )
-            if len(sources) >= 4:
+            if len(sources) >= 12:
                 break
-    return sources
+    return sources, chunk_to_source_id
 
 
 def export_okf_bundle_files(
@@ -2242,7 +2304,9 @@ def export_okf_bundle_files(
     kb_domain_by_id: dict[str, str] | None = None,
     evidence_chunks_by_id: dict[str, RetrievedChunkContext] | None = None,
     topic_clusters: Sequence[Any] | None = None,
+    include_column_pages: bool = False,
     include_columns_as_files: bool = False,
+    include_deprecated: bool = False,
 ) -> dict[str, str]:
     """
     Exports a tenant's ABAC-visible TBox classes/relations, Knowledge Graph business concepts,
@@ -2253,32 +2317,38 @@ def export_okf_bundle_files(
       - Root `index.md` carries ONLY `okf_version: "0.3"` frontmatter; nested `domains/.../index.md`
         and `log.md` carry zero YAML frontmatter.
       - Concept `status` uses `stable | draft | deprecated` (never non-standard `active`).
-      - Provenance emits `generated: {by, at}` and `sources: [{id, resource, title}]`, and NEVER
-        self-stamps `verified:` (emitting `verified:` strictly for current human/steward approvals).
-      - By default (`include_columns_as_files=False`), `DataColumn` nodes are folded into a Markdown
-        schema breakdown table inside their parent `DataTable` concept file rather than creating one
-        file per SQL column.
+      - Provenance emits `generated: {by, at}` and `sources: [{id, resource, title, last_modified?}]`,
+        and NEVER self-stamps `verified:` (emitting `verified:` strictly for valid independent stamps).
+      - By default (`include_column_pages=False`), `DataColumn` nodes are folded into a `# Schema`
+        section inside their parent `DataTable` concept file, and links to a column point to its table page.
     """
+    fold_columns = not (include_column_pages or include_columns_as_files)
+
+    def _is_exportable_entity(ent: KGEntityNode) -> bool:
+        if not _is_acl_visible(ent.acl_groups, caller_acl_groups):
+            return False
+        if ent.governance_bucket == OntologyStatus.DEPRECATED:
+            return include_deprecated or bool(str(ent.properties.get("superseded_by") or "").strip())
+        return True
+
     acl_visible_entities = {
-        eid: ent
-        for eid, ent in entities.items()
-        if ent.governance_bucket != OntologyStatus.DEPRECATED
-        and _is_acl_visible(ent.acl_groups, caller_acl_groups)
+        eid: ent for eid, ent in entities.items() if _is_exportable_entity(ent)
     }
     # Only scrub names hidden by ABAC (never scrub public entities merely outside a domain/KB filter)
     hidden_names = {
         ent.canonical_name
         for eid, ent in entities.items()
-        if eid not in acl_visible_entities and ent.canonical_name
+        if not _is_acl_visible(ent.acl_groups, caller_acl_groups) and ent.canonical_name
     }
 
     kb_map = kb_domain_by_id or {}
     kb_allow = {str(k).strip() for k in kb_ids if str(k).strip()} if kb_ids else None
     norm_dom_prefix = normalize_domain_path(domain_prefix) if domain_prefix else ""
 
-    # Fold `DataColumn` entities attached via `HAS_COLUMN` into parent `DataTable` Markdown tables
+    # Fold `DataColumn` entities attached via `HAS_COLUMN` into parent `DataTable` `# Schema` sections
     columns_by_table_eid: dict[str, list[tuple[KGEntityNode, dict[str, Any]]]] = {}
-    if not include_columns_as_files:
+    table_eid_by_column_eid: dict[str, str] = {}
+    if fold_columns:
         for edge in active_edges:
             if (
                 edge.t_invalid == "ACTIVE"
@@ -2292,6 +2362,7 @@ def export_okf_bundle_files(
                     columns_by_table_eid.setdefault(edge.source_entity_id, []).append(
                         (tgt_col, dict(edge.qualifiers or {}))
                     )
+                    table_eid_by_column_eid.setdefault(edge.target_entity_id, edge.source_entity_id)
 
     def _effective_entity_domain(ent: KGEntityNode) -> str:
         if ent.domain_path and ent.domain_path not in {"general", "okf_bundle"}:
@@ -2308,7 +2379,7 @@ def export_okf_bundle_files(
     eff_domain_by_eid: dict[str, str] = {}
     visible_entities: dict[str, KGEntityNode] = {}
     for eid, ent in acl_visible_entities.items():
-        if not include_columns_as_files and ent.ontology_class == "DataColumn":
+        if fold_columns and ent.ontology_class == "DataColumn":
             continue
         if kb_allow is not None and not (set(ent.source_kb_ids) & kb_allow):
             continue
@@ -2318,16 +2389,32 @@ def export_okf_bundle_files(
         eff_domain_by_eid[eid] = edom
         visible_entities[eid] = ent
 
-    visible_edges = [
-        e
-        for e in active_edges
-        if e.t_invalid == "ACTIVE"
-        and e.governance_bucket != OntologyStatus.DEPRECATED
-        and e.source_entity_id in visible_entities
-        and e.target_entity_id in visible_entities
-        and _is_acl_visible(e.acl_groups, caller_acl_groups)
-        and (kb_allow is None or not e.source_kb_ids or bool(set(e.source_kb_ids) & kb_allow))
-    ]
+    def _resolve_visible_endpoint(raw_eid: str) -> str | None:
+        if raw_eid in visible_entities:
+            return raw_eid
+        if fold_columns and raw_eid in table_eid_by_column_eid:
+            parent_tbl_eid = table_eid_by_column_eid[raw_eid]
+            if parent_tbl_eid in visible_entities:
+                return parent_tbl_eid
+        return None
+
+    visible_edges: list[tuple[KGRelationEdge, str, str]] = []
+    for e in active_edges:
+        if e.t_invalid != "ACTIVE" or e.governance_bucket == OntologyStatus.DEPRECATED:
+            continue
+        if fold_columns and e.predicate == "HAS_COLUMN":
+            continue
+        if not _is_acl_visible(e.acl_groups, caller_acl_groups):
+            continue
+        if kb_allow is not None and e.source_kb_ids and not bool(set(e.source_kb_ids) & kb_allow):
+            continue
+        eff_src = _resolve_visible_endpoint(e.source_entity_id)
+        eff_tgt = _resolve_visible_endpoint(e.target_entity_id)
+        if eff_src is None or eff_tgt is None:
+            continue
+        if eff_src == eff_tgt and e.source_entity_id != e.target_entity_id:
+            continue
+        visible_edges.append((e, eff_src, eff_tgt))
 
     # Assign unique deterministic relative paths (`domains/<domain_path>/<class>/<entity>.md` or `concepts/<class>/<entity>.md`)
     path_by_eid: dict[str, str] = {}
@@ -2348,9 +2435,18 @@ def export_okf_bundle_files(
         used_paths.add(candidate)
         path_by_eid[eid] = candidate
 
-    edges_by_src: dict[str, list[KGRelationEdge]] = {}
-    for edge in visible_edges:
-        edges_by_src.setdefault(edge.source_entity_id, []).append(edge)
+    visible_eid_by_lookup: dict[str, str] = {}
+    for v_eid, v_ent in visible_entities.items():
+        visible_eid_by_lookup.setdefault(v_eid.lower(), v_eid)
+        visible_eid_by_lookup.setdefault(v_ent.canonical_name.lower(), v_eid)
+        v_okf_p = str(v_ent.properties.get("okf_path") or "").strip().lower()
+        if v_okf_p:
+            visible_eid_by_lookup.setdefault(_concept_key_from_path(v_okf_p), v_eid)
+            visible_eid_by_lookup.setdefault(posixpath.basename(_concept_key_from_path(v_okf_p)), v_eid)
+
+    edges_by_src: dict[str, list[tuple[KGRelationEdge, str]]] = {}
+    for edge, eff_src, eff_tgt in visible_edges:
+        edges_by_src.setdefault(eff_src, []).append((edge, eff_tgt))
 
     files: dict[str, str] = {}
     entries_by_class: dict[str, list[tuple[str, str, str]]] = {}
@@ -2363,6 +2459,11 @@ def export_okf_bundle_files(
         "verified",
         "generated",
         "sources",
+        "resource",
+        "superseded_by",
+        "tags",
+        "stale_after",
+        "usage_window",
         "steward_verified_by",
         "steward_verified_at",
     }
@@ -2377,40 +2478,92 @@ def export_okf_bundle_files(
 
         out_edges = sorted(
             edges_by_src.get(eid, []),
-            key=lambda e: (e.predicate, visible_entities[e.target_entity_id].canonical_name),
+            key=lambda pair: (pair[0].predicate, visible_entities[pair[1]].canonical_name),
         )
         fm_relations: list[dict[str, Any]] = []
         prose_rel_lines: list[str] = []
-        for edge in out_edges:
-            tgt_ent = visible_entities[edge.target_entity_id]
-            tgt_rel_href = posixpath.relpath(path_by_eid[edge.target_entity_id], src_dir)
+        seen_rel_targets: set[tuple[str, str]] = set()
+        for edge, eff_tgt_eid in out_edges:
+            tgt_ent = visible_entities[eff_tgt_eid]
+            orig_tgt_ent = acl_visible_entities.get(edge.target_entity_id, tgt_ent)
+            tgt_rel_href = posixpath.relpath(path_by_eid[eff_tgt_eid], src_dir)
+            rel_key = (edge.predicate.lower(), tgt_rel_href)
             rel_item: dict[str, Any] = {
                 "type": edge.predicate.lower(),
                 "target": tgt_rel_href,
             }
+            safe_q: dict[str, Any] = {}
             if edge.qualifiers:
                 safe_q = {
                     k: v
                     for k, v in edge.qualifiers.items()
                     if not (isinstance(v, str) and any(h in v for h in hidden_names))
                 }
-                if safe_q:
-                    rel_item["qualifiers"] = safe_q
-            fm_relations.append(rel_item)
-            prose_rel_lines.append(f"- **{edge.predicate}**: [{tgt_ent.canonical_name}]({tgt_rel_href})")
+            if eff_tgt_eid != edge.target_entity_id and orig_tgt_ent.canonical_name:
+                safe_q.setdefault("target_column", orig_tgt_ent.canonical_name)
+            if safe_q:
+                rel_item["qualifiers"] = safe_q
+            if rel_key not in seen_rel_targets:
+                seen_rel_targets.add(rel_key)
+                fm_relations.append(rel_item)
+            link_label = orig_tgt_ent.canonical_name if eff_tgt_eid != edge.target_entity_id else tgt_ent.canonical_name
+            prose_line = f"- **{edge.predicate}**: [{link_label}]({tgt_rel_href})"
+            if prose_line not in prose_rel_lines:
+                prose_rel_lines.append(prose_line)
 
+        raw_superseded = str(ent.properties.get("superseded_by") or "").strip()
+        is_deprecated = (
+            ent.governance_bucket == OntologyStatus.DEPRECATED
+            or bool(raw_superseded)
+        )
         fm_dict: dict[str, Any] = {
-            "type": ent.ontology_class,
+            "type": str(ent.ontology_class),
         }
         if edom:
             fm_dict["domain"] = edom
-        fm_dict["title"] = ent.canonical_name
-        fm_dict["description"] = clean_desc or f"{ent.ontology_class} concept '{ent.canonical_name}'."
-        fm_dict["status"] = (
-            "stable"
-            if ent.governance_bucket == OntologyStatus.APPROVED
-            else ("deprecated" if ent.governance_bucket == OntologyStatus.DEPRECATED else "draft")
+        fm_dict["title"] = str(ent.canonical_name)
+        fm_dict["description"] = str(
+            clean_desc or f"{ent.ontology_class} concept '{ent.canonical_name}'."
         )
+        fm_dict["status"] = (
+            "deprecated"
+            if is_deprecated
+            else ("stable" if ent.governance_bucket == OntologyStatus.APPROVED else "draft")
+        )
+        if is_deprecated and raw_superseded:
+            sup_clean = _concept_key_from_path(raw_superseded.lstrip("/")).lower()
+            rep_eid = (
+                visible_eid_by_lookup.get(raw_superseded.lower())
+                or visible_eid_by_lookup.get(sup_clean)
+                or visible_eid_by_lookup.get(posixpath.basename(sup_clean))
+            )
+            if rep_eid and rep_eid != eid:
+                fm_dict["superseded_by"] = posixpath.relpath(path_by_eid[rep_eid], src_dir)
+
+        raw_res_prop = str(ent.properties.get("resource") or "").strip()
+        if (
+            raw_res_prop
+            and _OKF_SCHEME_RE.match(raw_res_prop)
+            and not re.search(r"\s", raw_res_prop)
+            and not any(h in raw_res_prop for h in hidden_names)
+        ):
+            fm_dict["resource"] = raw_res_prop
+
+        raw_tags = ent.properties.get("tags")
+        if isinstance(raw_tags, list):
+            clean_tags = [
+                str(t).strip()
+                for t in raw_tags
+                if str(t).strip() and not any(h in str(t) for h in hidden_names)
+            ]
+            if clean_tags:
+                fm_dict["tags"] = clean_tags
+        elif isinstance(raw_tags, str) and raw_tags.strip() and not any(h in raw_tags for h in hidden_names):
+            fm_dict["tags"] = [raw_tags.strip()]
+
+        raw_stale = str(ent.properties.get("stale_after") or "").strip()
+        if raw_stale and (_OKF_DATETIME_RE.match(raw_stale) or _OKF_DATE_RE.match(raw_stale)):
+            fm_dict["stale_after"] = raw_stale
 
         safe_aliases = [
             a
@@ -2432,18 +2585,21 @@ def export_okf_bundle_files(
         raw_gen = ent.properties.get("generated")
         if (
             isinstance(raw_gen, dict)
-            and str(raw_gen.get("by") or "").strip()
-            and str(raw_gen.get("at") or "").strip()
+            and _OKF_ACTOR_RE.match(str(raw_gen.get("by") or "").strip())
+            and _OKF_DATETIME_RE.match(str(raw_gen.get("at") or "").strip())
             and not any(h in str(raw_gen.get("by") or "") for h in hidden_names)
         ):
             gen_by = str(raw_gen["by"]).strip()
             gen_at = str(raw_gen["at"]).strip()
         else:
             gen_by = f"enterprise-kg-ontology-fabric/{__version__}"
-            gen_at = str(ent.updated_at or utc_now_iso()).strip()
+            cand_at = str(ent.updated_at or "").strip()
+            gen_at = cand_at if _OKF_DATETIME_RE.match(cand_at) else utc_now_iso()
         fm_dict["generated"] = {"by": gen_by, "at": gen_at}
 
-        sources_list = _build_concept_sources(ent, evidence_chunks_by_id, kb_allow, hidden_names)
+        sources_list, chunk_to_source_id = _build_concept_sources(
+            tenant_id, ent, evidence_chunks_by_id, kb_allow, hidden_names
+        )
         if sources_list:
             fm_dict["sources"] = sources_list
 
@@ -2464,7 +2620,7 @@ def export_okf_bundle_files(
         if col_items:
             col_table_lines = [
                 "",
-                "## Schema Columns",
+                "# Schema",
                 "",
                 "| Column | Data Type | Key / Notes |",
                 "| --- | --- | --- |",
@@ -2488,8 +2644,9 @@ def export_okf_bundle_files(
             body_sections.extend(["", "## Relationships", "", *prose_rel_lines])
 
         if evidence_chunks_by_id:
+            default_src_id = sources_list[0]["id"] if sources_list else ""
             ev_lines: list[str] = []
-            for edge in out_edges:
+            for edge, eff_tgt_eid in out_edges:
                 raw_loc = edge.qualifiers.get("source_locator") if isinstance(edge.qualifiers, dict) else None
                 loc_parts: list[str] = []
                 if isinstance(raw_loc, dict):
@@ -2508,9 +2665,14 @@ def export_okf_bundle_files(
                     )
                     if snip:
                         loc_badge = f" ({', '.join(loc_parts)})" if loc_parts else ""
-                        tgt_lbl = visible_entities[edge.target_entity_id].canonical_name
+                        tgt_lbl = visible_entities[eff_tgt_eid].canonical_name
+                        edge_src_id = next(
+                            (chunk_to_source_id[c] for c in edge.source_chunk_ids if c in chunk_to_source_id),
+                            default_src_id,
+                        )
+                        fn_ref = f" [^{edge_src_id}]" if edge_src_id else ""
                         ev_lines.append(
-                            f"> **[Quote-Grounded `{edge.predicate}` -> `{tgt_lbl}`{loc_badge}]**: {snip}"
+                            f"> **[Quote-Grounded `{edge.predicate}` -> `{tgt_lbl}`{loc_badge}]**: {snip}{fn_ref}"
                         )
                 if len(ev_lines) >= 3:
                     break
@@ -2525,7 +2687,9 @@ def export_okf_bundle_files(
                 raw_flat = _MD_LINK_RE.sub(r"\1", " ".join(chk.text.strip().split()))[:420]
                 passage = _scrub_hidden_fqns(raw_flat, hidden_names)
                 if passage:
-                    ev_lines.append(f"> **[{chk.kb_id} | {chk.doc_id}]**: {passage}")
+                    c_src_id = chunk_to_source_id.get(cid, default_src_id)
+                    fn_ref = f" [^{c_src_id}]" if c_src_id else ""
+                    ev_lines.append(f"> **[{chk.kb_id} | {chk.doc_id}]**: {passage}{fn_ref}")
             if ev_lines:
                 body_sections.extend(["", "## Source Evidence Passages", "", *ev_lines])
 
@@ -2593,12 +2757,15 @@ def export_okf_bundle_files(
             t_fm["status"] = "draft"
             t_fm["source_kb_id"] = cl_kb
             t_fm["cluster_size"] = int(getattr(cl, "size", 0) or 0)
-            t_fm["generated"] = {"by": "agent:enterprise-kg-ontology-fabric", "at": utc_now_iso()}
+            from . import __version__
+
+            t_fm["generated"] = {"by": f"enterprise-kg-ontology-fabric/{__version__}", "at": utc_now_iso()}
             if cl_kb:
+                t_res = f"kg-fabric://{tenant_id}/{cl_kb}"
                 t_fm["sources"] = [
                     {
-                        "id": _slugify_segment(f"kb-{cl_kb}")[:48],
-                        "resource": f"kb://{cl_kb}",
+                        "id": _make_unique_source_id(f"kb-{cl_kb}", t_res, set()),
+                        "resource": t_res,
                         "title": f"Knowledge base {cl_kb}",
                     }
                 ]
@@ -2645,7 +2812,7 @@ def export_okf_bundle_files(
             t_entry["extends"] = cdef.parent_class
         types_export[cname] = t_entry
 
-    used_preds = {e.predicate for e in visible_edges}
+    used_preds = {e.predicate for e, _, _ in visible_edges}
     exported_class_set = set(types_export.keys()) | CORE_META_CLASSES
     relations_export: dict[str, Any] = {}
     for rname, rdef in sorted(tbox.relations.items()):

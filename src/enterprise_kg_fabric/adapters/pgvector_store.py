@@ -1551,6 +1551,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
                     rrf_score=0.0,
                     retrieval_channels=["hipporag2_bipartite_passage_ppr"],
                     acl_groups=chk_acls,
+                    metadata=dict(chk.metadata or {}),
                 )
         return [out_by_id[cid] for cid in chunk_ids if cid in out_by_id]
 
@@ -3263,6 +3264,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 rrf_score=0.0,
                 retrieval_channels=["hipporag2_bipartite_passage_ppr"],
                 acl_groups=[str(g) for g in chk_acls],
+                metadata=dict(meta) if isinstance(meta, dict) else {},
             )
         await self._resolve_reference_text(list(out_by_id.values()), tenant_id=tenant_id)
         return [out_by_id[cid] for cid in chunk_ids if cid in out_by_id]
