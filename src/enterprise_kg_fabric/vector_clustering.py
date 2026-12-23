@@ -170,8 +170,11 @@ class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
         default_dim: int = 256,
         use_live_gemini: bool = False,
         model_name: str = "text-embedding-004",
+        fallback_on_error: bool = True,
     ):
         self.default_dim = default_dim
+        self.fallback_on_error = fallback_on_error
+        self._asked_for_gemini = use_live_gemini
         self.model_name = model_name
         self.api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
         self.use_live_gemini = use_live_gemini and bool(self.api_key)
@@ -179,6 +182,8 @@ class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
 
     def embed_text(self, text: str, dim: int | None = None) -> list[float]:
         target_dim = dim or self.default_dim
+        if self._asked_for_gemini and not self.api_key and not self.fallback_on_error:
+            raise ValueError("The gemini embedding provider needs GOOGLE_API_KEY or GEMINI_API_KEY.")
         if not self.use_live_gemini:
             return self.fallback.embed_text(text, dim=target_dim)
         try:
@@ -191,6 +196,8 @@ class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
             )
             return _fit_vector_dim(resp.embeddings[0].values, target_dim)
         except Exception:
+            if not self.fallback_on_error:
+                raise
             return self.fallback.embed_text(text, dim=target_dim)
 
 
@@ -470,6 +477,7 @@ def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvi
             default_dim=default_dim,
             use_live_gemini=True,
             model_name=model_name or "text-embedding-004",
+            fallback_on_error=False,  # stand-in vectors in the index would spoil every later search
         )
     if provider == "openai":
         return OpenAIEmbeddingProvider(
@@ -669,7 +677,7 @@ class FederatedEmbeddingModelRouter:
             )
         if kind == "gemini":
             return GeminiOrFallbackEmbeddingProvider(
-                default_dim=dim, use_live_gemini=True, model_name=model_name
+                default_dim=dim, use_live_gemini=True, model_name=model_name, fallback_on_error=False
             )
         if kind == "hash":
             return SemanticFeatureHashEmbeddingProvider(default_dim=dim)
@@ -761,7 +769,9 @@ class FederatedEmbeddingModelRouter:
         if m_low.startswith("amazon.titan-embed-") or m_low.startswith("cohere.embed-"):
             prov = self._build_provider_strict("bedrock", m_clean, embedding_dim)
             return (prov, embedding_dim)
-        if m_low in {"text-embedding-004", "gemini-embedding-001"}:
+        # "text-embedding-004" is also what a KB says that never named its model: without a key it
+        # is searched with the service's own model
+        if m_low in {"text-embedding-004", "gemini-embedding-001"} and (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
             prov = self._build_provider_strict("gemini", m_clean, embedding_dim)
             return (prov, embedding_dim)
         return None

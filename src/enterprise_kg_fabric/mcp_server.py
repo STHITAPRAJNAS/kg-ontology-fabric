@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+
+from fastapi import HTTPException
 
 from .auth import AuthEnforcer, get_current_principal
 from .catalog_ingestor import CatalogIngestionRequest
@@ -35,6 +38,8 @@ from .models import (
     VectorKBRegistration,
 )
 from .service import EnterpriseKGOntologyService
+
+logger = logging.getLogger(__name__)
 
 try:
     _MCP_SERVER_VERSION = _pkg_version("enterprise-kg-ontology-fabric")
@@ -74,6 +79,19 @@ class KGFabricMcpServer:
         "execute_readonly_opencypher",
     }
 
+    # What an agent needs while it answers a question. Served at `/mcp/context`: reading only, and
+    # without tenant and group arguments, which come from the caller's token and are not a model's choice.
+    CONTEXT_TOOLS = (
+        "get_context",
+        "search_concepts",
+        "get_concept",
+        "search_vector_chunks",
+        "get_entity",
+        "traverse_entity_subgraph",
+        "list_knowledge_bases",
+    )
+    _IDENTITY_ARGS = ("tenant_id", "caller_acl_groups")
+
     def __init__(self, service: EnterpriseKGOntologyService):
         self.service = service
         self._enforcer = AuthEnforcer()
@@ -81,6 +99,18 @@ class KGFabricMcpServer:
     @staticmethod
     def list_tools_metadata() -> list[dict[str, Any]]:
         return [*(t.metadata() for t in enabled_tools().values()), *KGFabricMcpServer._older_tools_metadata()]
+
+    @classmethod
+    def list_context_tools_metadata(cls) -> list[dict[str, Any]]:
+        by_name = {t["name"]: t for t in cls.list_tools_metadata()}
+        out = []
+        for name in cls.CONTEXT_TOOLS:
+            schema = dict(by_name[name]["inputSchema"])
+            schema["properties"] = {k: v for k, v in schema["properties"].items() if k not in cls._IDENTITY_ARGS}
+            if "required" in schema:
+                schema["required"] = [k for k in schema["required"] if k not in cls._IDENTITY_ARGS]
+            out.append({**by_name[name], "inputSchema": schema})
+        return out
 
     @staticmethod
     def _older_tools_metadata() -> list[dict[str, Any]]:
@@ -1251,10 +1281,30 @@ class KGFabricMcpServer:
 
         raise ValueError(f"Unknown MCP prompt: {name}")
 
+    async def _tool_result(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """A failed call is a result the model can read and correct, not a broken connection."""
+        try:
+            structured = await self.call_tool(name, args)
+        except Exception as exc:
+            if isinstance(exc, (HTTPException, PermissionError)) or str(exc).startswith("Unknown MCP tool"):
+                raise  # refused, or no such tool: nothing the model could correct
+            if isinstance(exc, (ValueError, KeyError)):
+                text = str(exc)
+            else:
+                logger.exception("MCP tool %s failed", name)
+                text = f"{name} failed on the server. Try again later."
+            return {"content": [{"type": "text", "text": text}], "isError": True}
+        return {
+            "content": [{"type": "text", "text": json.dumps(structured)}],
+            "structuredContent": structured,
+            "isError": False,
+        }
+
     async def handle_jsonrpc(
         self,
         payload: dict[str, Any],
         protocol_version_header: str | None = None,
+        context_only: bool = False,
     ) -> dict[str, Any]:
         req_id = payload.get("id")
         method = payload.get("method", "")
@@ -1284,16 +1334,15 @@ class KGFabricMcpServer:
             elif method in ("ping", "notifications/initialized"):
                 result = {}
             elif method == "tools/list":
-                result = {"tools": self.list_tools_metadata()}
+                result = {"tools": self.list_context_tools_metadata() if context_only else self.list_tools_metadata()}
             elif method == "tools/call":
                 t_name = params.get("name", "")
                 t_args = params.get("arguments") or {}
-                structured = await self.call_tool(t_name, t_args)
-                result = {
-                    "content": [{"type": "text", "text": json.dumps(structured)}],
-                    "structuredContent": structured,
-                    "isError": False,
-                }
+                if context_only:
+                    if t_name not in self.CONTEXT_TOOLS:
+                        raise ValueError(f"Unknown tool: {t_name}")
+                    t_args = {k: v for k, v in t_args.items() if k not in self._IDENTITY_ARGS}
+                result = await self._tool_result(t_name, t_args)
             elif method == "resources/list":
                 result = {"resources": self.list_resources_metadata()}
             elif method == "resources/templates/list":

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from ..api_models import McpToolCallRestRequest, WarmupRequest, unwrap_principal
 from ..auth import AuthConfig, AuthEnforcer, AuthPrincipal
@@ -81,6 +81,12 @@ def register_ops_and_mcp_routes(
         scoped_tid = None if (p is None or p.is_platform_admin) else p.tenant_id
         return svc.get_metrics_snapshot(tenant_id=scoped_tid)
 
+    async def mcp_reply(payload: dict[str, Any], version: str | None, context_only: bool) -> Any:
+        if "id" not in payload and str(payload.get("method", "")).startswith("notifications/"):
+            return Response(status_code=202)  # a notification gets no answer
+        proto = version if isinstance(version, str) else "2025-11-25"
+        return await mcp_server.handle_jsonrpc(payload, protocol_version_header=proto, context_only=context_only)
+
     @app.post("/mcp")
     @app.post("/mcp/http")
     async def mcp_jsonrpc_endpoint(
@@ -88,9 +94,16 @@ def register_ops_and_mcp_routes(
         mcp_protocol_version: str | None = Header(
             default="2025-11-25", alias="MCP-Protocol-Version"
         ),
-    ) -> dict[str, Any]:
-        proto = mcp_protocol_version if isinstance(mcp_protocol_version, str) else "2025-11-25"
-        return await mcp_server.handle_jsonrpc(payload, protocol_version_header=proto)
+    ) -> Any:
+        return await mcp_reply(payload, mcp_protocol_version, context_only=False)
+
+    @app.post("/mcp/context")
+    async def mcp_context_endpoint(
+        payload: dict[str, Any],
+        mcp_protocol_version: str | None = Header(default="2025-11-25", alias="MCP-Protocol-Version"),
+    ) -> Any:
+        """The few read-only tools an agent needs at run time. The tenant and groups come from the token."""
+        return await mcp_reply(payload, mcp_protocol_version, context_only=True)
 
     @app.get("/v1/mcp/tools")
     async def list_mcp_tools() -> dict[str, Any]:

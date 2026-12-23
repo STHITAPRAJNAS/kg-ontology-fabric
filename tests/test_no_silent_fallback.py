@@ -210,10 +210,12 @@ def test_a_chosen_embedding_model_that_fails_is_an_error(monkeypatch) -> None:
 
     from enterprise_kg_fabric.vector_clustering import create_embedding_provider_from_env
 
-    for name in ("sentence_transformers", "openai", "bedrock"):
+    for name in ("sentence_transformers", "openai", "bedrock", "gemini"):
         monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", name)
         monkeypatch.setenv("KG_FABRIC_EMBEDDING_MODEL", "no/such-model")
         monkeypatch.setenv("OPENAI_API_KEY", "")
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.setenv("HF_HUB_OFFLINE", "1")
         with pytest.raises(Exception):
             create_embedding_provider_from_env(64).embed_batch(["text"])
