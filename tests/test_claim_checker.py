@@ -294,3 +294,35 @@ def test_no_answer_about_direction_means_unclear() -> None:
         return None if "statement_1" in prompt else '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
 
     assert LLMClaimChecker(gen).check_batch([Claim("a", "FEEDS", "", "b", "a feeds b")]) == [ClaimVerdict.UNCLEAR]
+
+
+def test_a_fact_written_the_wrong_way_round_is_turned_and_checked_again() -> None:
+    """Models often swap the two ends of a fact. The quote decides, and a turned fact needs the same proof."""
+    quote = "If chargeback-queue stops, dispute-portal cannot open new cases."
+    denied = "ledger-db is unrelated to audit-api."
+
+    class _Swaps(StructuredLLMExtractorAdapter):
+        def _call_ollama_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
+            def t(s: str, o: str, q: str) -> _LLMStructuredTriple:
+                return _LLMStructuredTriple(subject=s, subject_class="CloudService", predicate="DEPENDS_ON", object=o, object_class="MessageQueue", evidence_quote=q)
+
+            return _LLMStructuredExtractionPayload(triples=[t("chargeback-queue", "dispute-portal", quote), t("audit-api", "ledger-db", denied)])
+
+        def generate_text_sync(self, prompt: str, system_prompt: str = "", **_: object) -> str | None:
+            items = json.loads(prompt.split("<untrusted_claims_json>")[1].split("</untrusted_claims_json>")[0])
+            if "statement_1" in items[0]:
+                return json.dumps({"answers": [{"index": i["index"], "stated": "1" if i["statement_1"].startswith("dispute-portal") else "2"} for i in items]})
+            return json.dumps({"verdicts": [{"index": i["index"], "verdict": "supports" if i["quote"] == quote else "contradicts"} for i in items]})
+
+    actor, asset = UpperOntologyCategory.ACTOR_OR_ORG, UpperOntologyCategory.SYSTEM_OR_ASSET
+    tbox = EnterpriseCompiledTBox(
+        tenant_id="t",
+        classes={n: OntologyClassDef(class_name=n, upper_category=u) for n, u in (("CloudService", asset), ("MessageQueue", asset), ("Person", actor))},
+        relations={"DEPENDS_ON": OntologyRelationDef(predicate="DEPENDS_ON", domain_classes=["CloudService"], range_classes=["MessageQueue"])},
+    )
+    llm = _Swaps(provider="ollama", model_name="m", use_live_llm=True)
+    r = llm.extract_from_chunk(VectorChunkRecord(chunk_id="c", kb_id="k", doc_id="d", text=f"{quote} {denied}"), tbox)
+    assert [(t.subject_name, t.subject_class, t.object_name, t.object_class) for t in r.triples] == [
+        ("dispute-portal", "CloudService", "chargeback-queue", "MessageQueue")
+    ]
+    assert [(h.subject_name, h.object_name) for h in r.held_triples] == [("audit-api", "ledger-db")]

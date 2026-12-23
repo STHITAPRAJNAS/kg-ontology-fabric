@@ -105,6 +105,26 @@ class _LLMStructuredExtractionPayload(BaseModel):
     triples: list[_LLMStructuredTriple] = Field(default_factory=list)
 
 
+def _classes_when_turned(
+    tbox: EnterpriseCompiledTBox, predicate: str, subject_class: str, object_class: str
+) -> tuple[str, str] | None:
+    """
+    Classes of (new subject, new object) after swapping the ends of a fact, or `None` if the relation
+    does not allow it. A model that swapped the names may still have put the classes in the right place.
+    """
+    rel = tbox.relations.get(predicate)
+
+    def fits(first: str, second: str) -> bool:
+        return rel is None or (
+            (not rel.domain_classes or first in rel.domain_classes)
+            and (not rel.range_classes or second in rel.range_classes)
+        )
+
+    if fits(object_class, subject_class):
+        return object_class, subject_class
+    return (subject_class, object_class) if fits(subject_class, object_class) else None
+
+
 class StructuredLLMExtractorAdapter:
     """
     Reuses best-in-class Structured-Output LLM SDKs (`google-genai`, `boto3` Bedrock Converse,
@@ -305,6 +325,8 @@ class StructuredLLMExtractorAdapter:
             "(condition, approved_by) strictly using these ontology classes and predicates.\n"
             "For every triple, set `evidence_quote` to the exact verbatim sentence or clause copied "
             "character-for-character from the text that proves the relation.\n"
+            "Mind the direction: '<subject> <predicate> <object>' must read as a true sentence. In passive "
+            "sentences the doer comes last: 'A is used by B' means that B uses A.\n"
             'Return ONLY valid JSON matching: {"triples": [{"subject": str, "subject_class": str, '
             '"predicate": str, "object": str, "object_class": str, "evidence_quote": str, '
             '"confidence": float, "qualifiers": {}}]}.\n'
@@ -627,19 +649,40 @@ class StructuredLLMExtractorAdapter:
                     rule_checker=RuleClaimChecker(),
                     llm_checker=LLMClaimChecker(_budgeted_claim_gen),
                 )
-                claims_to_check = [
-                    Claim(
-                        subject=t.subject,
-                        predicate=pred,
-                        predicate_description=(
-                            tbox.relations[pred].description if pred in tbox.relations else pred
-                        ),
-                        object=t.object,
-                        quote=v_out.matched_quote or t.evidence_quote,
+                def _check(candidates: list[Any]) -> list[ClaimVerdict]:
+                    found = eff_checker.check_batch(
+                        [
+                            Claim(
+                                subject=t.subject,
+                                predicate=pred,
+                                predicate_description=(
+                                    tbox.relations[pred].description if pred in tbox.relations else pred
+                                ),
+                                object=t.object,
+                                quote=v_out.matched_quote or t.evidence_quote,
+                            )
+                            for (t, _s_cls, pred, _o_cls, v_out) in candidates
+                        ]
                     )
-                    for (t, _s_cls, pred, _o_cls, v_out) in quote_grounded_candidates
-                ]
-                verdicts = eff_checker.check_batch(claims_to_check)
+                    if len(found) != len(candidates):
+                        return [ClaimVerdict.UNCLEAR] * len(candidates)
+                    return found
+
+                verdicts = _check(quote_grounded_candidates)
+                # Models often swap the two ends of a fact. A refused fact is checked the other way
+                # round, and it replaces the first one only if it passes every question itself.
+                turned: list[tuple[int, Any]] = []
+                for i, verdict in enumerate(verdicts):
+                    t, s_cls, pred, o_cls, v_out = quote_grounded_candidates[i]
+                    ends = _classes_when_turned(tbox, pred, s_cls, o_cls)
+                    if verdict == ClaimVerdict.CONTRADICTS and ends is not None:
+                        flipped = t.model_copy(update={"subject": t.object, "object": t.subject})
+                        turned.append((i, (flipped, ends[0], pred, ends[1], v_out)))
+                if turned and not (check_refused or check_failed):
+                    for (i, candidate), verdict in zip(turned, _check([c for _, c in turned])):
+                        if verdict == ClaimVerdict.SUPPORTS:
+                            quote_grounded_candidates[i] = candidate
+                            verdicts[i] = verdict
                 # A fact nobody checked is not an unclear fact. Leave the chunk for the next build.
                 if check_refused:
                     raise ExtractionBudgetExhaustedError(
@@ -649,9 +692,6 @@ class StructuredLLMExtractorAdapter:
                     raise ExtractionUnavailableError(
                         f"No answer while checking claims of chunk '{chunk.chunk_id}'."
                     )
-                if len(verdicts) != len(quote_grounded_candidates):
-                    verdicts = [ClaimVerdict.UNCLEAR] * len(quote_grounded_candidates)
-
                 for (t, s_cls, pred, o_cls, v_out), verdict in zip(
                     quote_grounded_candidates, verdicts
                 ):
