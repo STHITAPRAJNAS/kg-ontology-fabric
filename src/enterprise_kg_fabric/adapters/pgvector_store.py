@@ -55,6 +55,8 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_held_facts",
     "kg_page_metadata",
     "kg_page_selection",
+    "kg_concepts",
+    "kg_concept_conflicts",
 }
 
 
@@ -452,6 +454,52 @@ CREATE TABLE IF NOT EXISTS kg_page_selection (
 CREATE INDEX IF NOT EXISTS idx_kg_page_selection_status
     ON kg_page_selection (tenant_id, kb_id, status);
 
+CREATE TABLE IF NOT EXISTS kg_concepts (
+    tenant_id TEXT NOT NULL,
+    concept_id TEXT NOT NULL,
+    domain_path TEXT NOT NULL DEFAULT 'general',
+    kind TEXT NOT NULL DEFAULT 'DEFINITION',
+    title TEXT NOT NULL,
+    aliases JSONB NOT NULL DEFAULT '[]'::jsonb,
+    description TEXT NOT NULL DEFAULT '',
+    search_text TEXT NOT NULL DEFAULT '',
+    tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', search_text)) STORED,
+    canonical_embedding vector({canonical_dim}),
+    status TEXT NOT NULL DEFAULT 'draft',
+    acl_groups JSONB NOT NULL DEFAULT '["public"]'::jsonb,
+    source_kbs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_keys JSONB NOT NULL DEFAULT '[]'::jsonb,
+    concept_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, concept_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_concepts_hnsw
+    ON kg_concepts USING hnsw (canonical_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+CREATE INDEX IF NOT EXISTS idx_kg_concepts_tsv
+    ON kg_concepts USING gin (tsv);
+
+CREATE INDEX IF NOT EXISTS idx_kg_concepts_acl_gin
+    ON kg_concepts USING gin (acl_groups);
+
+CREATE INDEX IF NOT EXISTS idx_kg_concepts_domain_status
+    ON kg_concepts (tenant_id, domain_path, status);
+
+CREATE TABLE IF NOT EXISTS kg_concept_conflicts (
+    tenant_id TEXT NOT NULL,
+    conflict_id TEXT NOT NULL,
+    concept_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL DEFAULT 'open',
+    conflict_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, conflict_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_concept_conflicts_status
+    ON kg_concept_conflicts (tenant_id, status);
+
 -- Fail-Closed Row-Level Security (RLS) across all multi-tenant tables
 -- Enforced automatically for non-superuser app roles (`NOBYPASSRLS`) via `SET LOCAL app.current_tenant_id`
 ALTER TABLE kb_federation_registry ENABLE ROW LEVEL SECURITY;
@@ -469,6 +517,10 @@ ALTER TABLE kg_page_metadata ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_metadata FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_page_selection FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_concepts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_concepts FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_concept_conflicts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_concept_conflicts FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_kb_federation_tenant ON kb_federation_registry;
 CREATE POLICY rls_kb_federation_tenant ON kb_federation_registry
@@ -655,6 +707,44 @@ CREATE POLICY rls_page_selection_tenant ON kg_page_selection
 
 DROP POLICY IF EXISTS rls_page_selection_shared_read ON kg_page_selection;
 CREATE POLICY rls_page_selection_shared_read ON kg_page_selection
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
+DROP POLICY IF EXISTS rls_concepts_tenant ON kg_concepts;
+CREATE POLICY rls_concepts_tenant ON kg_concepts
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_concepts_shared_read ON kg_concepts;
+CREATE POLICY rls_concepts_shared_read ON kg_concepts
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
+DROP POLICY IF EXISTS rls_concept_conflicts_tenant ON kg_concept_conflicts;
+CREATE POLICY rls_concept_conflicts_tenant ON kg_concept_conflicts
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_concept_conflicts_shared_read ON kg_concept_conflicts;
+CREATE POLICY rls_concept_conflicts_shared_read ON kg_concept_conflicts
     FOR SELECT
     USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
@@ -921,6 +1011,54 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def save_concepts(self, concepts: Sequence[Any]) -> int:
+        return 0
+
+    async def get_concept(
+        self,
+        tenant_id: str,
+        concept_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> Any | None:
+        return None
+
+    async def list_concepts(
+        self,
+        tenant_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        return []
+
+    async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
+        return False
+
+    async def save_concept_conflicts(self, conflicts: Sequence[Any]) -> int:
+        return 0
+
+    async def get_concept_conflict(
+        self, tenant_id: str, conflict_id: str, *, include_shared: bool = True
+    ) -> Any | None:
+        return None
+
+    async def list_concept_conflicts(
+        self,
+        tenant_id: str,
+        *,
+        status: str | None = None,
+        concept_id: str | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        return []
+
+    async def delete_concept_conflicts(self, tenant_id: str, conflict_ids: Sequence[str]) -> int:
+        return 0
+
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
         return {}
 
@@ -1071,6 +1209,9 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._held_facts: dict[tuple[str, str], HeldFactRecord] = {}
         self._page_metadata: dict[tuple[str, str, str], ImportedPageMetadataRecord] = {}
         self._page_selections: dict[tuple[str, str, str], Any] = {}
+        self._concepts: dict[tuple[str, str], Any] = {}
+        self._concept_embeddings: dict[tuple[str, str], list[float]] = {}
+        self._concept_conflicts: dict[tuple[str, str], Any] = {}
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
         self._legacy_source_errors: dict[str, Exception] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
@@ -1118,6 +1259,130 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             out.append(sel.model_copy(deep=True))
         out.sort(key=lambda s: (-float(s.score), s.kb_id, s.page_id))
         return out
+
+    @staticmethod
+    def _build_concept_search_text(concept: Any) -> str:
+        parts = [
+            concept.title,
+            " ".join(concept.aliases),
+            concept.description,
+        ]
+        for sec in concept.sections:
+            parts.append(sec.heading)
+            for clm in sec.claims:
+                parts.append(clm.text)
+        return "\n".join(p for p in parts if p).strip()
+
+    async def save_concepts(self, concepts: Sequence[Any]) -> int:
+        if not concepts:
+            return 0
+        search_texts = [self._build_concept_search_text(c) or c.title for c in concepts]
+        batch_fn = getattr(self.embedding_provider, "embed_batch", None)
+        if callable(batch_fn):
+            vecs = batch_fn(search_texts, dim=self.canonical_dim)
+        else:
+            vecs = [
+                self.embedding_provider.embed_text(t, dim=self.canonical_dim) for t in search_texts
+            ]
+        for c, vec in zip(concepts, vecs):
+            key = (c.tenant_id, c.concept_id)
+            self._concepts[key] = c.model_copy(deep=True)
+            self._concept_embeddings[key] = list(vec)
+        return len(concepts)
+
+    async def get_concept(
+        self,
+        tenant_id: str,
+        concept_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> Any | None:
+        allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
+        for tid in (tenant_id, SHARED_TENANT_ID):
+            if tid not in allowed_tenants:
+                continue
+            rec = self._concepts.get((tid, concept_id))
+            if rec is not None and self._held_acl_visible(rec.acl_groups, caller_acl_groups):
+                return rec.model_copy(deep=True)
+        return None
+
+    async def list_concepts(
+        self,
+        tenant_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
+        allow_st = {str(s).lower() for s in statuses} if statuses else None
+        dom_list = list(domain_filter) if domain_filter else None
+        out = []
+        for (tid, _), rec in self._concepts.items():
+            if tid not in allowed_tenants:
+                continue
+            if allow_st is not None and rec.status.lower() not in allow_st:
+                continue
+            if dom_list is not None and not domain_matches_filter(rec.domain_path, dom_list):
+                continue
+            if not self._held_acl_visible(rec.acl_groups, caller_acl_groups):
+                continue
+            out.append(rec.model_copy(deep=True))
+        out.sort(key=lambda c: (c.domain_path, c.concept_id))
+        return out
+
+    async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
+        existed = self._concepts.pop((tenant_id, concept_id), None) is not None
+        self._concept_embeddings.pop((tenant_id, concept_id), None)
+        return existed
+
+    async def save_concept_conflicts(self, conflicts: Sequence[Any]) -> int:
+        for conf in conflicts:
+            self._concept_conflicts[(conf.tenant_id, conf.conflict_id)] = conf.model_copy(deep=True)
+        return len(conflicts)
+
+    async def get_concept_conflict(
+        self, tenant_id: str, conflict_id: str, *, include_shared: bool = True
+    ) -> Any | None:
+        allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
+        for tid in (tenant_id, SHARED_TENANT_ID):
+            if tid not in allowed_tenants:
+                continue
+            conf = self._concept_conflicts.get((tid, conflict_id))
+            if conf is not None:
+                return conf.model_copy(deep=True)
+        return None
+
+    async def list_concept_conflicts(
+        self,
+        tenant_id: str,
+        *,
+        status: str | None = None,
+        concept_id: str | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        allowed_tenants = {tenant_id, SHARED_TENANT_ID} if include_shared else {tenant_id}
+        st_norm = status.strip().lower() if status else None
+        out = []
+        for (tid, _), conf in self._concept_conflicts.items():
+            if tid not in allowed_tenants:
+                continue
+            if st_norm is not None and conf.status.lower() != st_norm:
+                continue
+            if concept_id is not None and concept_id not in conf.concept_ids:
+                continue
+            out.append(conf.model_copy(deep=True))
+        out.sort(key=lambda x: x.conflict_id)
+        return out
+
+    async def delete_concept_conflicts(self, tenant_id: str, conflict_ids: Sequence[str]) -> int:
+        removed = 0
+        for cid in conflict_ids:
+            if self._concept_conflicts.pop((tenant_id, cid), None) is not None:
+                removed += 1
+        return removed
 
     async def rekey_reindexed_chunks(
         self,
@@ -1623,6 +1888,15 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             del self._page_metadata[key]
         for key in [k for k in self._page_selections if k[0] == tenant_id and k[1] == kb_id]:
             del self._page_selections[key]
+        for c_key in [
+            k
+            for k, c in self._concepts.items()
+            if k[0] == tenant_id
+            and c.sources
+            and all(s.kb_id == kb_id for s in c.sources)
+        ]:
+            self._concepts.pop(c_key, None)
+            self._concept_embeddings.pop(c_key, None)
         return removed_ids
 
     async def delete_document_chunks(self, tenant_id: str, kb_id: str, doc_id: str) -> list[str]:
@@ -1645,6 +1919,15 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             if k[0] == tenant_id and k[1] == kb_id and (k[2] == doc_id or sel.doc_id == doc_id)
         ]:
             del self._page_selections[key]
+        for c_key in [
+            k
+            for k, c in self._concepts.items()
+            if k[0] == tenant_id
+            and c.sources
+            and all(s.kb_id == kb_id and s.page_id == doc_id for s in c.sources)
+        ]:
+            self._concepts.pop(c_key, None)
+            self._concept_embeddings.pop(c_key, None)
         return to_delete
 
     async def delete_canonical_entity_embeddings(
@@ -1720,6 +2003,9 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._held_facts = {k: v for k, v in self._held_facts.items() if k[0] != tenant_id}
         self._page_metadata = {k: v for k, v in self._page_metadata.items() if k[0] != tenant_id}
         self._page_selections = {k: v for k, v in self._page_selections.items() if k[0] != tenant_id}
+        self._concepts = {k: v for k, v in self._concepts.items() if k[0] != tenant_id}
+        self._concept_embeddings = {k: v for k, v in self._concept_embeddings.items() if k[0] != tenant_id}
+        self._concept_conflicts = {k: v for k, v in self._concept_conflicts.items() if k[0] != tenant_id}
         jobs_removed = 0
         for jid in [k for k, v in self._sync_jobs.items() if v.tenant_id == tenant_id]:
             del self._sync_jobs[jid]
@@ -2326,6 +2612,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb_id,
             )
             await conn.execute(
+                "DELETE FROM kg_concepts WHERE tenant_id = $1 AND source_kbs = jsonb_build_array($2::text)",
+                tenant_id,
+                kb_id,
+            )
+            await conn.execute(
                 "DELETE FROM kb_federation_registry WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
                 kb_id,
@@ -2360,6 +2651,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             await conn.execute(
                 "DELETE FROM kg_page_selection WHERE tenant_id = $1 AND kb_id = $2 AND (page_id = $3 OR doc_id = $3)",
+                tenant_id,
+                kb_id,
+                doc_id,
+            )
+            await conn.execute(
+                "DELETE FROM kg_concepts WHERE tenant_id = $1 AND source_keys = jsonb_build_array(($2::text || '::' || $3::text))",
                 tenant_id,
                 kb_id,
                 doc_id,
@@ -2722,6 +3019,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("DELETE FROM kg_held_facts WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_metadata WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_page_selection WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_concepts WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_concept_conflicts WHERE tenant_id = $1", tenant_id)
             return {
                 "kbs_removed": kbs_removed,
                 "chunks_removed": chunks_removed,
@@ -4100,6 +4399,252 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         ]
         out.sort(key=lambda s: (-float(s.score), s.kb_id, s.page_id))
         return out
+
+    async def save_concepts(self, concepts: Sequence[Any]) -> int:
+        if not concepts:
+            return 0
+        search_texts = [
+            InMemoryPgVectorStoreEmulator._build_concept_search_text(c) or c.title
+            for c in concepts
+        ]
+        batch_fn = getattr(self.embedding_provider, "embed_batch", None)
+        if callable(batch_fn):
+            vecs = batch_fn(search_texts, dim=self.canonical_dim)
+        else:
+            vecs = [
+                self.embedding_provider.embed_text(t, dim=self.canonical_dim) for t in search_texts
+            ]
+        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        for c, stxt, vec in zip(concepts, search_texts, vecs):
+            vec_str = "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
+            kind_val = c.kind.value if hasattr(c.kind, "value") else str(c.kind)
+            src_kbs = sorted({s.kb_id for s in c.sources})
+            src_keys = sorted({f"{s.kb_id}::{s.page_id}" for s in c.sources})
+            by_tenant.setdefault(c.tenant_id, []).append(
+                (
+                    c.tenant_id,
+                    c.concept_id,
+                    c.domain_path,
+                    kind_val,
+                    c.title,
+                    json.dumps(list(c.aliases)),
+                    c.description,
+                    stxt,
+                    vec_str,
+                    c.status,
+                    json.dumps(list(c.acl_groups or ["public"])),
+                    json.dumps(src_kbs),
+                    json.dumps(src_keys),
+                    c.model_dump_json(),
+                )
+            )
+        for tid, rows in by_tenant.items():
+            async with self._scoped_conn(tid) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO kg_concepts (
+                        tenant_id, concept_id, domain_path, kind, title, aliases,
+                        description, search_text, canonical_embedding, status,
+                        acl_groups, source_kbs, source_keys, concept_json, updated_at
+                    ) VALUES (
+                        $1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9::vector,$10,
+                        $11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,NOW()
+                    )
+                    ON CONFLICT (tenant_id, concept_id) DO UPDATE SET
+                        domain_path = EXCLUDED.domain_path,
+                        kind = EXCLUDED.kind,
+                        title = EXCLUDED.title,
+                        aliases = EXCLUDED.aliases,
+                        description = EXCLUDED.description,
+                        search_text = EXCLUDED.search_text,
+                        canonical_embedding = EXCLUDED.canonical_embedding,
+                        status = EXCLUDED.status,
+                        acl_groups = EXCLUDED.acl_groups,
+                        source_kbs = EXCLUDED.source_kbs,
+                        source_keys = EXCLUDED.source_keys,
+                        concept_json = EXCLUDED.concept_json,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                )
+        return len(concepts)
+
+    async def get_concept(
+        self,
+        tenant_id: str,
+        concept_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> Any | None:
+        from ..concept_models import ConceptRecord
+
+        acl_list = (
+            [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        )
+        tenants = [tenant_id, SHARED_TENANT_ID] if include_shared else [tenant_id]
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT concept_json
+                FROM kg_concepts
+                WHERE tenant_id = ANY($1::text[])
+                  AND concept_id = $2
+                  AND ($3::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $3::text[])
+                ORDER BY CASE WHEN tenant_id = $4 THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                tenants,
+                concept_id,
+                acl_list,
+                tenant_id,
+            )
+        if row is None:
+            return None
+        return ConceptRecord.model_validate(self._parse_json_safe(row["concept_json"]))
+
+    async def list_concepts(
+        self,
+        tenant_id: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        from ..concept_models import ConceptRecord
+
+        acl_list = (
+            [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        )
+        st_list = [str(s).lower() for s in statuses] if statuses else None
+        tenants = [tenant_id, SHARED_TENANT_ID] if include_shared else [tenant_id]
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT concept_json
+                FROM kg_concepts
+                WHERE tenant_id = ANY($1::text[])
+                  AND ($2::text[] IS NULL OR status = ANY($2::text[]))
+                  AND ($3::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $3::text[])
+                ORDER BY domain_path, concept_id
+                """,
+                tenants,
+                st_list,
+                acl_list,
+            )
+        dom_list = list(domain_filter) if domain_filter else None
+        out = []
+        for r in rows:
+            rec = ConceptRecord.model_validate(self._parse_json_safe(r["concept_json"]))
+            if dom_list is not None and not domain_matches_filter(rec.domain_path, dom_list):
+                continue
+            out.append(rec)
+        return out
+
+    async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
+        async with self._scoped_conn(tenant_id) as conn:
+            removed = await conn.fetchval(
+                "DELETE FROM kg_concepts WHERE tenant_id = $1 AND concept_id = $2 RETURNING concept_id",
+                tenant_id,
+                concept_id,
+            )
+        return removed is not None
+
+    async def save_concept_conflicts(self, conflicts: Sequence[Any]) -> int:
+        if not conflicts:
+            return 0
+        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        for conf in conflicts:
+            by_tenant.setdefault(conf.tenant_id, []).append(
+                (
+                    conf.tenant_id,
+                    conf.conflict_id,
+                    json.dumps(list(conf.concept_ids)),
+                    conf.status,
+                    conf.model_dump_json(),
+                )
+            )
+        for tid, rows in by_tenant.items():
+            async with self._scoped_conn(tid) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO kg_concept_conflicts (
+                        tenant_id, conflict_id, concept_ids, status, conflict_json, updated_at
+                    ) VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,NOW())
+                    ON CONFLICT (tenant_id, conflict_id) DO UPDATE SET
+                        concept_ids = EXCLUDED.concept_ids,
+                        status = EXCLUDED.status,
+                        conflict_json = EXCLUDED.conflict_json,
+                        updated_at = NOW()
+                    """,
+                    rows,
+                )
+        return len(conflicts)
+
+    async def get_concept_conflict(
+        self, tenant_id: str, conflict_id: str, *, include_shared: bool = True
+    ) -> Any | None:
+        from ..concept_models import ConceptConflict
+
+        tenants = [tenant_id, SHARED_TENANT_ID] if include_shared else [tenant_id]
+        async with self._scoped_conn(tenant_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT conflict_json
+                FROM kg_concept_conflicts
+                WHERE tenant_id = ANY($1::text[]) AND conflict_id = $2
+                ORDER BY CASE WHEN tenant_id = $3 THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                tenants,
+                conflict_id,
+                tenant_id,
+            )
+        if row is None:
+            return None
+        return ConceptConflict.model_validate(self._parse_json_safe(row["conflict_json"]))
+
+    async def list_concept_conflicts(
+        self,
+        tenant_id: str,
+        *,
+        status: str | None = None,
+        concept_id: str | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        from ..concept_models import ConceptConflict
+
+        tenants = [tenant_id, SHARED_TENANT_ID] if include_shared else [tenant_id]
+        st_norm = status.strip().lower() if status else None
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT conflict_json
+                FROM kg_concept_conflicts
+                WHERE tenant_id = ANY($1::text[])
+                  AND ($2::text IS NULL OR status = $2)
+                  AND ($3::text IS NULL OR concept_ids ? $3)
+                ORDER BY conflict_id
+                """,
+                tenants,
+                st_norm,
+                concept_id,
+            )
+        return [
+            ConceptConflict.model_validate(self._parse_json_safe(r["conflict_json"])) for r in rows
+        ]
+
+    async def delete_concept_conflicts(self, tenant_id: str, conflict_ids: Sequence[str]) -> int:
+        if not conflict_ids:
+            return 0
+        async with self._scoped_conn(tenant_id) as conn:
+            cnt = await conn.fetchval(
+                "WITH d AS (DELETE FROM kg_concept_conflicts WHERE tenant_id = $1 AND conflict_id = ANY($2::text[]) RETURNING 1) SELECT count(*) FROM d",
+                tenant_id,
+                list(conflict_ids),
+            )
+        return int(cnt or 0)
 
     async def delete_watermarks_for_chunks(
         self, kb_chunk_pairs: Sequence[tuple[str, str]]
