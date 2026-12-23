@@ -278,3 +278,69 @@ async def test_ontology_rules_survive_postgres_and_a_staged_change() -> None:
         await svc.merge_ontology_proposal(staged.proposal_id, MergeOntologyProposalRequest(tenant_id="t"))
         after = (await (await service()).load_or_get_tbox("t")).classes["PaymentInstruction"]
         assert after.relation_rules[0].max_count == 2 and after.defined_in == f"okf://onto/{pi}"
+
+
+@pytest.mark.asyncio
+async def test_workers_share_the_job_queue_in_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two workers with their own connections, eight tenants, and one tenant with three jobs."""
+    import asyncio
+
+    monkeypatch.setenv("KG_FABRIC_JOB_WORKER", "external")
+    async with _Db() as db:
+        web = EnterpriseKGOntologyService(vector_store=await db.app_store(), canonical_embedding_dim=64)
+        subs = [web.submit_async_build_job(f"t{i}", if_busy="queue") for i in range(8)]
+        subs += [web.submit_async_build_job("t0", if_busy="queue", kb_ids=[k]) for k in ("x", "y")]
+        jobs = await asyncio.gather(*subs)
+        racing = await asyncio.gather(*(web.submit_async_build_job("solo") for _ in range(5)), return_exceptions=True)
+        assert sum(isinstance(r, RuntimeError) for r in racing) == 4
+
+        running: dict[str, int] = {}
+        ran: list[str] = []
+
+        def worker() -> EnterpriseKGOntologyService:
+            svc = EnterpriseKGOntologyService(vector_store=stores.pop(), graph_store=web.graph_store, canonical_embedding_dim=64, job_heartbeat_interval_sec=0.2)
+
+            async def build(**kw: object):
+                t = str(kw["tenant_id"])
+                running[t] = running.get(t, 0) + 1
+                assert running[t] == 1, "two jobs of one tenant at the same time"
+                await asyncio.sleep(0.05)
+                running[t] -= 1
+                ran.append(t)
+                from tests.test_jobs import _report
+
+                return _report(tenant_id=t)
+
+            svc.ingestion._invoke_build = build  # type: ignore[method-assign]
+            return svc
+
+        stores = [await db.app_store(), await db.app_store()]
+        w1, w2 = worker(), worker()
+        n = await asyncio.gather(w1.ingestion.jobs.work(once=True, parallel=2), w2.ingestion.jobs.work(once=True, parallel=2))
+        while (more := await w1.ingestion.jobs.work(once=True)):
+            n = [*n, more]
+        assert sum(n) == len(ran) == 11 and min(n[:2]) > 0
+        assert {(await web.get_sync_job_async(j.job_id)).status.value for j in jobs} == {"COMPLETED"}
+
+
+@pytest.mark.asyncio
+async def test_a_lost_job_and_the_old_index_in_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KG_FABRIC_JOB_WORKER", "external")
+    async with _Db() as db:
+        store = await db.app_store()
+        admin = await db.admin()
+        # A database from before the queue allowed one waiting or running job per tenant
+        await admin.execute("DROP INDEX uq_kg_sync_jobs_running_tenant")
+        await admin.execute("CREATE UNIQUE INDEX uq_kg_sync_jobs_active_tenant ON kg_sync_jobs (tenant_id) WHERE status IN ('QUEUED','RUNNING')")
+        store = await db.app_store()
+        svc = EnterpriseKGOntologyService(vector_store=store, canonical_embedding_dim=64)
+        job = await svc.submit_async_build_job("t", if_busy="queue")
+        await svc.submit_async_build_job("t", if_busy="queue", scope="okf")
+        first = await store.claim_sync_job("dead", ["build"])
+        assert first.job_id == job.job_id and await store.claim_sync_job("other", ["build"]) is None
+        await admin.execute("UPDATE kg_sync_jobs SET heartbeat_at = NOW() - INTERVAL '1 hour', job_json = jsonb_set(job_json, '{heartbeat_at}', '\"2020-01-01T00:00:00+00:00\"') WHERE job_id = $1", job.job_id)
+        back = await store.recover_lost_sync_jobs(45)
+        assert [j.job_id for j in back] == [job.job_id] and back[0].status.value == "QUEUED"
+        second = await store.claim_sync_job("new", ["build"], job_id=job.job_id)
+        assert second.attempts == 2 and not await store.finish_sync_job(first, 1) and await store.beat_sync_job(second)
+        await admin.close()

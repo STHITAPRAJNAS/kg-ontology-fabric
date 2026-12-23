@@ -707,19 +707,27 @@ class GraphQueryAndRetrievalService:
         if self._ingestion is None:
             raise RuntimeError("Background job submission requires an attached IngestionAndBuildContract.")
 
-        async def _work() -> int:
-            rep = await (
-                self.update_chunk_clusters(tenant_id, kb_ids)
-                if incremental
-                else self.rebuild_chunk_clusters(
-                    tenant_id, kb_ids, target_cluster_size, summarize_with_llm
-                )
-            )
-            return rep.chunks_clustered
-
-        return await self._ingestion.submit_async_build_job(
-            tenant_id, incremental=incremental, work=_work
+        return await self._ingestion.jobs.submit(
+            tenant_id,
+            "clusters",
+            {
+                "kb_ids": kb_ids,
+                "target_cluster_size": target_cluster_size,
+                "summarize_with_llm": summarize_with_llm,
+                "incremental": incremental,
+            },
         )
+
+    async def run_cluster_job(self, job: SyncJobRecord) -> int:
+        p = job.params
+        rep = await (
+            self.update_chunk_clusters(job.tenant_id, p.get("kb_ids"))
+            if p.get("incremental")
+            else self.rebuild_chunk_clusters(
+                job.tenant_id, p.get("kb_ids"), p.get("target_cluster_size", 50), bool(p.get("summarize_with_llm"))
+            )
+        )
+        return rep.chunks_clustered
 
     async def _route_existing_kbs(self, tenant_id: str, query: str, kbs: list[Any]) -> list[Any]:
         limit = self.fanout_max_kbs

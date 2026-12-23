@@ -17,7 +17,7 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: incremental-kg-sync
-              image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.1.0
+              image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.3.0
               command:
                 - python
                 - -c
@@ -25,14 +25,14 @@ spec:
                   import httpx, os
                   api = os.environ.get("KG_FABRIC_INTERNAL_URL", "http://kg-fabric-api-svc.kg-ontology-fabric.svc.cluster.local")
                   tenant = os.environ.get("TENANT_ID", "enterprise_default")
-                  # Trigger SHA-256 watermark delta build across all registered KBs
+                  # Queue an incremental build. A kg-fabric worker runs it, however long it takes.
                   r = httpx.post(
-                      f"{api}/v1/graph/build",
-                      json={"tenant_id": tenant, "incremental": True, "validate_shacl": True},
-                      timeout=300.0,
+                      f"{api}/v1/jobs/build",
+                      json={"tenant_id": tenant, "incremental": True, "if_busy": "queue"},
+                      timeout=60.0,
                   )
                   r.raise_for_status()
-                  print("Incremental KG Sync Report:", r.json())
+                  print("Queued:", r.json()["job_id"])
               env:
                 - name: KG_FABRIC_INTERNAL_URL
                   value: "http://kg-fabric-api-svc.kg-ontology-fabric.svc.cluster.local"

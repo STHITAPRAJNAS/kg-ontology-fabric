@@ -174,6 +174,38 @@ def is_job_heartbeat_stale(job: SyncJobRecord, stale_timeout_sec: float = 45.0) 
         return False
 
 
+MAX_JOB_ATTEMPTS = 3
+
+
+def same_job(a: SyncJobRecord, b: SyncJobRecord) -> bool:
+    """Same work on the same authority, and due no later."""
+    return (a.kind, a.params, a.run_as, a.chunk_retries) == (b.kind, b.params, b.run_as, b.chunk_retries) and (
+        a.run_after or ""
+    ) <= (b.run_after or "")
+
+
+def start_attempt(job: SyncJobRecord, worker_id: str) -> None:
+    job.status = SyncJobStatus.RUNNING
+    job.attempts += 1
+    job.worker_id = worker_id
+    job.heartbeat_at = utc_now_iso()
+
+
+def is_job_lost(job: SyncJobRecord, stale_timeout_sec: float) -> bool:
+    """A running job without heartbeats. A waiting job is only lost if no other process could run it."""
+    if job.status == SyncJobStatus.QUEUED and job.resumable:
+        return False
+    return job.status in (SyncJobStatus.QUEUED, SyncJobStatus.RUNNING) and is_job_heartbeat_stale(job, stale_timeout_sec)
+
+
+def settle_lost_job(job: SyncJobRecord) -> None:
+    job.error = "Worker heartbeat expired / interrupted by process restart"
+    if job.resumable and job.attempts < MAX_JOB_ATTEMPTS:
+        job.status, job.run_after = SyncJobStatus.QUEUED, utc_now_iso()
+    else:
+        job.status, job.completed_at = SyncJobStatus.FAILED, utc_now_iso()
+
+
 def validate_legacy_table_access(
     schema_name: str,
     table_name: str,
@@ -357,9 +389,21 @@ ALTER TABLE kg_sync_jobs
 CREATE INDEX IF NOT EXISTS idx_kg_sync_jobs_tenant
     ON kg_sync_jobs (tenant_id, updated_at DESC);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kg_sync_jobs_active_tenant
+ALTER TABLE kg_sync_jobs
+    ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'build',
+    ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS run_after TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- Several jobs of a tenant may wait, one may run
+DROP INDEX IF EXISTS uq_kg_sync_jobs_active_tenant;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kg_sync_jobs_running_tenant
     ON kg_sync_jobs (tenant_id)
-    WHERE status IN ('QUEUED', 'RUNNING');
+    WHERE status = 'RUNNING';
+CREATE INDEX IF NOT EXISTS idx_kg_sync_jobs_queue
+    ON kg_sync_jobs (priority DESC, queued_at)
+    WHERE status = 'QUEUED';
 
 CREATE TABLE IF NOT EXISTS kg_dlq_chunks (
     dlq_id SERIAL PRIMARY KEY,
@@ -861,11 +905,31 @@ class PgVectorStorePort(ABC):
     async def save_sync_job(self, job: SyncJobRecord) -> None:
         return None
 
-    async def try_enqueue_sync_job(
-        self, job: SyncJobRecord, stale_timeout_sec: float = 45.0
-    ) -> bool:
+    async def enqueue_sync_job(self, job: SyncJobRecord, refuse_if_busy: bool) -> SyncJobRecord | None:
+        """Stores a waiting job, or returns the waiting job that would do the same. `None` means busy."""
+        await self.save_sync_job(job)
+        return job
+
+    async def claim_sync_job(
+        self, worker_id: str, kinds: Sequence[str], job_id: str | None = None
+    ) -> SyncJobRecord | None:
+        """Marks the next due job of a tenant without a running job as RUNNING and returns it."""
+        return None
+
+    async def beat_sync_job(self, job: SyncJobRecord) -> bool:
+        """Saves heartbeat and progress. False if the job no longer belongs to this worker."""
+        return True
+
+    async def finish_sync_job(self, job: SyncJobRecord, attempts: int) -> bool:
+        """Saves the outcome, unless the job was cancelled or taken over since try `attempts`."""
         await self.save_sync_job(job)
         return True
+
+    async def recover_lost_sync_jobs(
+        self, stale_timeout_sec: float, job_id: str | None = None
+    ) -> list[SyncJobRecord]:
+        """Puts jobs whose heartbeats stopped back in the queue, or fails them after too many tries."""
+        return []
 
     async def get_sync_job(self, job_id: str) -> SyncJobRecord | None:
         return None
@@ -875,6 +939,10 @@ class PgVectorStorePort(ABC):
 
     async def list_dlq_records(self, tenant_id: str | None = None) -> list[DLQFailedChunkRecord]:
         return []
+
+    async def resolve_dlq_records(self, tenant_id: str, chunk_ids: Sequence[str]) -> None:
+        """Removes the failure records of chunks that have been read since."""
+        return None
 
     async def list_sync_jobs(
         self, tenant_id: str | None = None, limit: int = 50, offset: int = 0
@@ -2004,21 +2072,53 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
     async def save_sync_job(self, job: SyncJobRecord) -> None:
         self._sync_jobs[job.job_id] = job.model_copy(deep=True)
 
-    async def try_enqueue_sync_job(
-        self, job: SyncJobRecord, stale_timeout_sec: float = 45.0
-    ) -> bool:
-        for existing in self._sync_jobs.values():
-            if existing.tenant_id != job.tenant_id:
-                continue
-            if existing.status in (SyncJobStatus.QUEUED, SyncJobStatus.RUNNING):
-                if is_job_heartbeat_stale(existing, stale_timeout_sec):
-                    existing.status = SyncJobStatus.FAILED
-                    existing.error = "Worker heartbeat expired / interrupted by restart"
-                    existing.completed_at = utc_now_iso()
-                else:
-                    return False
+    async def enqueue_sync_job(self, job: SyncJobRecord, refuse_if_busy: bool) -> SyncJobRecord | None:
+        for old in self._sync_jobs.values():
+            if old.tenant_id == job.tenant_id and old.status in (SyncJobStatus.QUEUED, SyncJobStatus.RUNNING):
+                if refuse_if_busy:
+                    return None
+                if old.status == SyncJobStatus.QUEUED and same_job(old, job):
+                    return old.model_copy(deep=True)
+        self._sync_jobs[job.job_id] = job.model_copy(deep=True)
+        return job
+
+    async def claim_sync_job(
+        self, worker_id: str, kinds: Sequence[str], job_id: str | None = None
+    ) -> SyncJobRecord | None:
+        running = {j.tenant_id for j in self._sync_jobs.values() if j.status == SyncJobStatus.RUNNING}
+        now = utc_now_iso()
+        due = [
+            j
+            for j in self._sync_jobs.values()
+            if j.status == SyncJobStatus.QUEUED and j.resumable and j.kind in kinds and j.tenant_id not in running
+            and (j.run_after or "") <= now and job_id in (None, j.job_id)
+        ]
+        if not due:
+            return None
+        job = min(due, key=lambda j: (-j.priority, j.created_at))
+        start_attempt(job, worker_id)
+        return job.model_copy(deep=True)
+
+    async def beat_sync_job(self, job: SyncJobRecord) -> bool:
+        job.heartbeat_at = utc_now_iso()
+        return await self.finish_sync_job(job, job.attempts)
+
+    async def finish_sync_job(self, job: SyncJobRecord, attempts: int) -> bool:
+        cur = self._sync_jobs.get(job.job_id)
+        if cur is None or cur.status != SyncJobStatus.RUNNING or cur.attempts != attempts:
+            return False
         self._sync_jobs[job.job_id] = job.model_copy(deep=True)
         return True
+
+    async def recover_lost_sync_jobs(
+        self, stale_timeout_sec: float, job_id: str | None = None
+    ) -> list[SyncJobRecord]:
+        out = []
+        for j in self._sync_jobs.values():
+            if job_id in (None, j.job_id) and is_job_lost(j, stale_timeout_sec):
+                settle_lost_job(j)
+                out.append(j.model_copy(deep=True))
+        return out
 
     async def get_sync_job(self, job_id: str) -> SyncJobRecord | None:
         rec = self._sync_jobs.get(job_id)
@@ -2031,6 +2131,10 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         if tenant_id is None:
             return list(self._dlq_records)
         return [r for r in self._dlq_records if r.tenant_id == tenant_id]
+
+    async def resolve_dlq_records(self, tenant_id: str, chunk_ids: Sequence[str]) -> None:
+        done = set(chunk_ids)
+        self._dlq_records = [r for r in self._dlq_records if r.tenant_id != tenant_id or r.chunk_id not in done]
 
     async def list_sync_jobs(
         self, tenant_id: str | None = None, limit: int = 50, offset: int = 0
@@ -3393,49 +3497,105 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 hb_dt,
             )
 
-    async def try_enqueue_sync_job(
-        self, job: SyncJobRecord, stale_timeout_sec: float = 45.0
-    ) -> bool:
-        """
-        Cross-replica & concurrent-request safe atomic enqueue:
-          1. Expires any genuinely dead QUEUED/RUNNING job for `tenant_id` whose `heartbeat_at`
-             exceeds `stale_timeout_sec`.
-          2. Atomically inserts `job` relying on `uq_kg_sync_jobs_active_tenant` partial unique
-             index (`WHERE status IN ('QUEUED', 'RUNNING')`) so concurrent requests across pods
-             cannot both enqueue an active job for the same tenant!
-        """
-        hb_dt = self._parse_iso_dt(job.heartbeat_at or job.created_at)
+    async def _write_job(self, conn: Any, job: SyncJobRecord) -> None:
+        await conn.execute(
+            """
+            UPDATE kg_sync_jobs SET status = $2, job_json = $3::jsonb, heartbeat_at = $4, attempts = $5,
+                run_after = $6, updated_at = NOW()
+            WHERE job_id = $1
+            """,
+            job.job_id, job.status.value, job.model_dump_json(), self._parse_iso_dt(job.heartbeat_at or job.created_at),
+            job.attempts, self._parse_iso_dt(job.run_after),
+        )
+
+    async def enqueue_sync_job(self, job: SyncJobRecord, refuse_if_busy: bool) -> SyncJobRecord | None:
         async with self._scoped_conn(job.tenant_id) as conn:
+            # One submission of a tenant at a time, so that two cannot both find the queue empty
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kg_jobs:' || $1, 0))", job.tenant_id)
+            rows = await conn.fetch(
+                "SELECT job_json FROM kg_sync_jobs WHERE tenant_id = $1 AND status IN ('QUEUED', 'RUNNING')", job.tenant_id
+            )
+            if rows and refuse_if_busy:
+                return None
+            for r in rows:
+                old = SyncJobRecord.model_validate(self._parse_json_safe(r["job_json"]))
+                if old.status == SyncJobStatus.QUEUED and same_job(old, job):
+                    return old
             await conn.execute(
                 """
-                UPDATE kg_sync_jobs
-                SET status = 'FAILED',
-                    job_json = jsonb_set(
-                        jsonb_set(job_json, '{status}', '"FAILED"'),
-                        '{error}', '"Worker heartbeat expired / interrupted by restart"'
-                    ),
-                    updated_at = NOW()
-                WHERE tenant_id = $1
-                  AND status IN ('QUEUED', 'RUNNING')
-                  AND heartbeat_at < NOW() - ($2 * INTERVAL '1 second')
+                INSERT INTO kg_sync_jobs (job_id, tenant_id, status, job_json, heartbeat_at, kind, priority, run_after)
+                VALUES ($1, $2, $3, $4::jsonb, NOW(), $5, $6, $7)
                 """,
-                job.tenant_id,
-                float(stale_timeout_sec),
+                job.job_id, job.tenant_id, job.status.value, job.model_dump_json(), job.kind, job.priority,
+                self._parse_iso_dt(job.run_after),
             )
-            inserted = await conn.fetchval(
+            return job
+
+    async def claim_sync_job(
+        self, worker_id: str, kinds: Sequence[str], job_id: str | None = None
+    ) -> SyncJobRecord | None:
+        import asyncpg
+
+        try:
+            async with self._scoped_conn("*") as conn:
+                row = await conn.fetchrow(
+                    """
+                    SELECT job_json FROM kg_sync_jobs q
+                    WHERE status = 'QUEUED' AND run_after <= NOW() AND kind = ANY($1::text[])
+                      AND ($2::text IS NULL OR job_id = $2)
+                      AND (job_json->>'resumable')::boolean IS TRUE
+                      AND NOT EXISTS (
+                          SELECT 1 FROM kg_sync_jobs r WHERE r.tenant_id = q.tenant_id AND r.status = 'RUNNING'
+                      )
+                    ORDER BY priority DESC, queued_at
+                    LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """,
+                    list(kinds), job_id,
+                )
+                if row is None:
+                    return None
+                job = SyncJobRecord.model_validate(self._parse_json_safe(row["job_json"]))
+                start_attempt(job, worker_id)
+                await self._write_job(conn, job)
+                return job
+        except asyncpg.UniqueViolationError:
+            return None  # another worker started a job of this tenant a moment earlier
+
+    async def beat_sync_job(self, job: SyncJobRecord) -> bool:
+        job.heartbeat_at = utc_now_iso()
+        return await self.finish_sync_job(job, job.attempts)
+
+    async def finish_sync_job(self, job: SyncJobRecord, attempts: int) -> bool:
+        async with self._scoped_conn(job.tenant_id) as conn:
+            mine = await conn.fetchval(
+                "SELECT 1 FROM kg_sync_jobs WHERE job_id = $1 AND status = 'RUNNING' AND attempts = $2 FOR UPDATE",
+                job.job_id, attempts,
+            )
+            if mine:
+                await self._write_job(conn, job)
+            return bool(mine)
+
+    async def recover_lost_sync_jobs(
+        self, stale_timeout_sec: float, job_id: str | None = None
+    ) -> list[SyncJobRecord]:
+        out = []
+        async with self._scoped_conn("*") as conn:
+            rows = await conn.fetch(
                 """
-                INSERT INTO kg_sync_jobs (job_id, tenant_id, status, job_json, heartbeat_at, updated_at)
-                VALUES ($1, $2, $3, $4::jsonb, $5, NOW())
-                ON CONFLICT (tenant_id) WHERE status IN ('QUEUED', 'RUNNING') DO NOTHING
-                RETURNING job_id
+                SELECT job_json, heartbeat_at FROM kg_sync_jobs
+                WHERE status IN ('QUEUED', 'RUNNING') AND ($1::text IS NULL OR job_id = $1)
+                  AND heartbeat_at < NOW() - ($2 * INTERVAL '1 second')
+                FOR UPDATE SKIP LOCKED
                 """,
-                job.job_id,
-                job.tenant_id,
-                job.status.value,
-                job.model_dump_json(),
-                hb_dt,
+                job_id, float(stale_timeout_sec),
             )
-            return inserted is not None
+            for r in rows:
+                job = SyncJobRecord.model_validate(self._parse_json_safe(r["job_json"]))
+                if is_job_lost(job, stale_timeout_sec):
+                    settle_lost_job(job)
+                    await self._write_job(conn, job)
+                    out.append(job)
+        return out
 
     async def get_sync_job(self, job_id: str) -> SyncJobRecord | None:
         async with self._scoped_conn("*") as conn:
@@ -3460,6 +3620,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 record.chunk_id,
                 record.model_dump_json(),
             )
+
+    async def resolve_dlq_records(self, tenant_id: str, chunk_ids: Sequence[str]) -> None:
+        if chunk_ids:
+            async with self._scoped_conn(tenant_id) as conn:
+                await conn.execute(
+                    "DELETE FROM kg_dlq_chunks WHERE tenant_id = $1 AND chunk_id = ANY($2::text[])", tenant_id, list(chunk_ids)
+                )
 
     async def list_dlq_records(self, tenant_id: str | None = None) -> list[DLQFailedChunkRecord]:
         async with self._scoped_conn(tenant_id or "*") as conn:

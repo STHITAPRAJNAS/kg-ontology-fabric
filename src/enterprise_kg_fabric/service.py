@@ -139,14 +139,15 @@ class _FacadeIngestionBridge:
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
-        work: Any = None,
+        **params: Any,
     ) -> SyncJobRecord:
         return await self._facade.submit_async_build_job(
-            tenant_id=tenant_id,
-            incremental=incremental,
-            validate_shacl=validate_shacl,
-            work=work,
+            tenant_id=tenant_id, incremental=incremental, validate_shacl=validate_shacl, **params
         )
+
+    @property
+    def jobs(self) -> Any:
+        return self._facade.ingestion.jobs
 
     def list_dlq_records(self, tenant_id: str | None = None) -> list[DLQFailedChunkRecord]:
         return self._facade.list_dlq_records(tenant_id=tenant_id)
@@ -320,6 +321,7 @@ class EnterpriseKGOntologyService:
             promotion_policy=self.ingestion.promotion_policy,
         )
         self.ingestion.bind_concept_service(self.concepts)
+        self.ingestion.jobs.handlers["clusters"] = self.query.run_cluster_job
 
     @property
     def warehouse_adapters(self) -> dict[str, WarehouseCatalogAdapterPort]:
@@ -813,9 +815,10 @@ class EnterpriseKGOntologyService:
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
+        **params: Any,
     ) -> SyncJobRecord:
         return await self.ingestion.execute_tracked_build_job(
-            tenant_id=tenant_id, incremental=incremental, validate_shacl=validate_shacl
+            tenant_id=tenant_id, incremental=incremental, validate_shacl=validate_shacl, **params
         )
 
     async def submit_async_build_job(
@@ -823,13 +826,11 @@ class EnterpriseKGOntologyService:
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
-        work: Any = None,
+        **params: Any,
     ) -> SyncJobRecord:
+        """`params` are the build settings, plus `if_busy` ("refuse" or "queue") and `priority` (0 to 9)."""
         return await self.ingestion.submit_async_build_job(
-            tenant_id=tenant_id,
-            incremental=incremental,
-            validate_shacl=validate_shacl,
-            work=work,
+            tenant_id=tenant_id, incremental=incremental, validate_shacl=validate_shacl, **params
         )
 
     async def list_sync_jobs_async(

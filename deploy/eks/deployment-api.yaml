@@ -51,6 +51,8 @@ spec:
               value: "neptune"
             - name: KG_FABRIC_AUTH_MODE
               value: "jwt"
+            - name: KG_FABRIC_JOB_WORKER
+              value: "external" # jobs run in deployment-worker.yaml
             - name: KG_FABRIC_DOMAIN_PACK
               value: "cloud_sre"
             - name: NEPTUNE_ENDPOINT

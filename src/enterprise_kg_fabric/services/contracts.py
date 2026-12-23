@@ -137,8 +137,11 @@ class IngestionAndBuildContract(Protocol):
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
-        work: Any = None,
+        **params: Any,
     ) -> SyncJobRecord: ...
+
+    @property
+    def jobs(self) -> Any: ...
 
     def list_dlq_records(self, tenant_id: str | None = None) -> list[DLQFailedChunkRecord]: ...
 

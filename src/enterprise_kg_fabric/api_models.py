@@ -57,6 +57,18 @@ class BuildGraphRequest(BaseModel):
     scope: Literal["all", "graph", "okf"] = Field(
         default="all", description="graph: ontology and facts. okf: cited concepts only. all: both."
     )
+    if_busy: Literal["refuse", "queue"] = Field(
+        default="refuse",
+        description=(
+            "Only for /v1/jobs/build. refuse: 409 if the tenant already has a job. queue: wait in line, "
+            "and try again after an error."
+        ),
+    )
+    priority: int = Field(default=0, ge=0, le=9, description="Only for /v1/jobs/build. Higher runs first.")
+
+    def job_params(self) -> dict[str, Any]:
+        """Every build setting, for a job that runs later or in another process."""
+        return self.model_dump(exclude={"tenant_id", "wait", "if_busy", "priority"}, exclude_none=True)
 
 
 class ResolveHeldFactRequest(BaseModel):

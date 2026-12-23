@@ -1136,9 +1136,32 @@ class DLQFailedChunkRecord(BaseModel):
     failed_at: str = Field(default_factory=utc_now_iso)
 
 
+class JobRunAs(BaseModel):
+    """On whose authority a job runs. Never returned to callers."""
+
+    subject: str
+    tenant_id: str | None = None
+    acl_groups: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
+    is_admin: bool = False
+    steward_domains: list[str] = Field(default_factory=list)
+    is_service_account: bool = False
+
+
 class SyncJobRecord(BaseModel):
     job_id: str
     tenant_id: str
+    kind: str = "build"
+    params: dict[str, Any] = Field(default_factory=dict)
+    priority: int = Field(default=0, description="0 to 9; higher runs first.")
+    run_after: str | None = None
+    attempts: int = 0
+    resumable: bool = Field(default=False, description="Another worker can run it from what is stored here.")
+    retry_on_error: bool = False
+    chunk_retries: int = 0
+    llm_calls_used: int = 0
+    worker_id: str | None = None
+    run_as: JobRunAs | None = None
     status: SyncJobStatus = SyncJobStatus.QUEUED
     incremental: bool = True
     report: KGGraphBuildReport | None = None

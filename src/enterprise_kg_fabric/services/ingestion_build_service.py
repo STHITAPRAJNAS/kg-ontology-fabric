@@ -19,7 +19,6 @@ from ..adapters.pgvector_store import (
     InMemoryPgVectorStoreEmulator,
     PgVectorStorePort,
     PostgresPgVectorStoreAdapter,
-    is_job_heartbeat_stale,
     validate_legacy_table_access,
 )
 from ..adapters.warehouse_adapters import (
@@ -59,7 +58,6 @@ from ..models import (
     KGGraphBuildReport,
     RawDocumentInput,
     SyncJobRecord,
-    SyncJobStatus,
     VectorChunkRecord,
     VectorKBRegistration,
     utc_now_iso,
@@ -71,6 +69,7 @@ from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
 from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider
+from .job_service import JobService
 from .contracts import (
     ClusterIndexSyncContract,
     OntologyGovernanceContract,
@@ -229,7 +228,7 @@ class GraphIngestionAndBuildService:
             **(warehouse_adapters or {}),
         }
 
-        self._job_submit_lock = asyncio.Lock()
+        self.jobs = JobService(self)
         self._cancelled_job_ids: set[str] = set()
         self._cumulative_sibling_collisions_prevented: dict[str, int] = {}
         self.pii_redaction_audit_counts: dict[str, int] = {}
@@ -276,10 +275,7 @@ class GraphIngestionAndBuildService:
 
     async def stop_background_tasks(self) -> None:
         await self.stop_sync_worker()
-        for task in list(self.active_job_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self.active_job_tasks.clear()
+        await self.jobs.stop()
 
     def get_operational_counts(self) -> dict[str, Any]:
         return {
@@ -312,54 +308,63 @@ class GraphIngestionAndBuildService:
                 target_tenants = sorted({kb.tenant_id for kb in kbs} | conn_tenants)
 
             synced: dict[str, Any] = {}
+            failed: dict[str, str] = {}
             skipped_locked: list[str] = []
             for tid in target_tenants:
-                lock_key = self._sync_lock_key(tid)
-                acquired = await self.vector_store.try_acquire_advisory_lock(lock_key)
-                if not acquired:
-                    skipped_locked.append(tid)
-                    continue
+                # A tenant whose source or build is broken must not keep the others waiting
                 try:
-                    reconciled = await self.reconcile_build_sagas(tenant_id=tid)
-                    connector_reports: dict[str, Any] = {}
-                    for ccfg in await self.vector_store.list_warehouse_connectors(tid):
-                        cid = ccfg.connector_id
-                        if ccfg.enabled:
-                            crep = await self.sync_warehouse_connector(
-                                tenant_id=tid, connector_id=cid, auto_build_graph=False
-                            )
-                            connector_reports[cid] = {
-                                "tables_crawled": crep.tables_crawled,
-                                "tables_added": crep.tables_added,
-                                "tables_dropped": crep.tables_dropped,
-                            }
-                    persisted_tbox = await self.vector_store.load_tbox(tid)
-                    mem_tbox = self.governance.get_tbox(tid)
-                    if persisted_tbox is None and not mem_tbox.classes and not mem_tbox.relations:
-                        await self.governance.induce_and_align_ontology(tenant_id=tid)
-                    job = await self.execute_tracked_build_job(
-                        tenant_id=tid,
-                        incremental=True,
-                        validate_shacl=True,
-                    )
-                    synced[tid] = {
-                        "job_id": job.job_id,
-                        "status": job.status.value,
-                        "delta_chunks": job.report.delta_chunks_extracted if job.report else 0,
-                        "dlq_count": job.dlq_count,
-                        "connectors_synced": connector_reports,
-                        "sagas_reconciled": reconciled["sagas_reconciled"],
-                    }
-                finally:
-                    await self.vector_store.release_advisory_lock(lock_key)
+                    lock_key = self._sync_lock_key(tid)
+                    if not await self.vector_store.try_acquire_advisory_lock(lock_key):
+                        skipped_locked.append(tid)
+                        continue
+                    try:
+                        synced[tid] = await self._sync_tenant(tid)
+                    finally:
+                        await self.vector_store.release_advisory_lock(lock_key)
+                except Exception as exc:
+                    logger.warning("Scheduled sync of tenant %s failed: %s", tid, exc)
+                    failed[tid] = str(exc) or type(exc).__name__
 
             summary = {
                 "ran_at": utc_now_iso(),
                 "tenants_synced": synced,
+                "tenants_failed": failed,
                 "tenants_skipped_locked": skipped_locked,
             }
             self._sync_worker_last_cycle = summary
             return summary
+
+    async def _sync_tenant(self, tid: str) -> dict[str, Any]:
+        reconciled = await self.reconcile_build_sagas(tenant_id=tid)
+        connector_reports: dict[str, Any] = {}
+        for ccfg in await self.vector_store.list_warehouse_connectors(tid):
+            cid = ccfg.connector_id
+            if not ccfg.enabled:
+                continue
+            try:
+                crep = await self.sync_warehouse_connector(tenant_id=tid, connector_id=cid, auto_build_graph=False)
+            except Exception as exc:  # the other sources and the build still run
+                logger.warning("Connector %s of tenant %s failed: %s", cid, tid, exc)
+                connector_reports[cid] = {"error": str(exc) or type(exc).__name__}
+                continue
+            connector_reports[cid] = {
+                "tables_crawled": crep.tables_crawled,
+                "tables_added": crep.tables_added,
+                "tables_dropped": crep.tables_dropped,
+            }
+        persisted_tbox = await self.vector_store.load_tbox(tid)
+        mem_tbox = self.governance.get_tbox(tid)
+        if persisted_tbox is None and not mem_tbox.classes and not mem_tbox.relations:
+            await self.governance.induce_and_align_ontology(tenant_id=tid)
+        job = await self.execute_tracked_build_job(tenant_id=tid, incremental=True, validate_shacl=True)
+        return {
+            "job_id": job.job_id,
+            "status": job.status.value,
+            "delta_chunks": job.report.delta_chunks_extracted if job.report else 0,
+            "dlq_count": job.dlq_count,
+            "connectors_synced": connector_reports,
+            "sagas_reconciled": reconciled["sagas_reconciled"],
+        }
 
     def start_sync_worker(
         self,
@@ -2125,6 +2130,11 @@ class GraphIngestionAndBuildService:
                         extractions.append(outcome)
                         succeeded_chunks.append(chk)
 
+                read_now = {c.chunk_id for c in succeeded_chunks}
+                self._dlq_records = [
+                    r for r in self._dlq_records if r.tenant_id != safe_tenant or r.chunk_id not in read_now
+                ]
+                await self.vector_store.resolve_dlq_records(safe_tenant, sorted(read_now))
                 succeeded_retract_ids = [
                     chk.chunk_id
                     for chk in succeeded_chunks
@@ -2800,182 +2810,29 @@ class GraphIngestionAndBuildService:
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
+        **params: Any,
     ) -> SyncJobRecord:
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
-        job = SyncJobRecord(
-            job_id=job_id,
-            tenant_id=tenant_id,
-            status=SyncJobStatus.RUNNING,
-            incremental=incremental,
+        """Runs a build as a job and returns when it has ended. Waits in line if the tenant has a job."""
+        return await self.jobs.run_and_wait(
+            tenant_id, {"incremental": incremental, "validate_shacl": validate_shacl, **params}
         )
-        self._sync_jobs[job_id] = job
-        await self.vector_store.save_sync_job(job)
-        dlq_before = len(self._dlq_records)
-        try:
-            report = await self._invoke_build(
-                tenant_id=tenant_id,
-                incremental=incremental,
-                validate_shacl=validate_shacl,
-            )
-            job.report = report
-            job.dlq_count = len(self._dlq_records) - dlq_before
-            job.status = SyncJobStatus.COMPLETED
-            job.completed_at = utc_now_iso()
-        except Exception as exc:
-            job.status = SyncJobStatus.FAILED
-            job.error = str(exc)
-            job.completed_at = utc_now_iso()
-        await self.vector_store.save_sync_job(job)
-        return job
 
     async def submit_async_build_job(
         self,
         tenant_id: str = "enterprise_default",
         incremental: bool = True,
         validate_shacl: bool = True,
-        work: Any = None,
+        if_busy: str = "refuse",
+        priority: int = 0,
+        **params: Any,
     ) -> SyncJobRecord:
-        from ..auth import reset_current_principal, set_current_principal
-
-        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
-        caller_principal = get_current_principal()
-
-        async with self._job_submit_lock:
-            now_iso = utc_now_iso()
-            job_id = f"job_{uuid.uuid4().hex[:12]}"
-            job = SyncJobRecord(
-                job_id=job_id,
-                tenant_id=safe_tenant,
-                status=SyncJobStatus.QUEUED,
-                incremental=incremental,
-                created_at=now_iso,
-                heartbeat_at=now_iso,
-            )
-            enqueued = await self.vector_store.try_enqueue_sync_job(
-                job, stale_timeout_sec=self.job_stale_timeout_sec
-            )
-            if not enqueued:
-                raise RuntimeError(
-                    f"An active build job is already queued or running for tenant '{safe_tenant}'."
-                )
-            self._sync_jobs[job_id] = job
-
-            async def _worker() -> None:
-                if job_id in self._cancelled_job_ids or job.status == SyncJobStatus.CANCELLED:
-                    return
-                tok = set_current_principal(caller_principal)
-                dlq_before = len(self._dlq_records)
-                hb_stop = asyncio.Event()
-
-                async def _heartbeat_loop() -> None:
-                    while not hb_stop.is_set():
-                        try:
-                            await asyncio.wait_for(
-                                hb_stop.wait(), timeout=self.job_heartbeat_interval_sec
-                            )
-                            break
-                        except asyncio.TimeoutError:
-                            if job_id in self._cancelled_job_ids:
-                                break
-                            latest = await self.vector_store.get_sync_job(job_id)
-                            if latest is not None and latest.status == SyncJobStatus.CANCELLED:
-                                self._cancelled_job_ids.add(job_id)
-                                t_self = self.active_job_tasks.get(job_id)
-                                if t_self is not None and not t_self.done():
-                                    t_self.cancel()
-                                break
-                            job.heartbeat_at = utc_now_iso()
-                            await self.vector_store.save_sync_job(job)
-
-                hb_task = asyncio.create_task(_heartbeat_loop())
-                try:
-                    if job_id in self._cancelled_job_ids:
-                        return
-                    job.status = SyncJobStatus.RUNNING
-                    job.heartbeat_at = utc_now_iso()
-                    await self.vector_store.save_sync_job(job)
-                    if work is not None:
-                        report = None
-                        job.chunks_done = int(await work() or 0)
-                    elif incremental and self.build_batch_chunks:
-                        while True:
-                            report = await self._invoke_build(
-                                tenant_id=safe_tenant,
-                                incremental=True,
-                                validate_shacl=validate_shacl,
-                                refresh_communities=False,
-                                max_chunks=self.build_batch_chunks,
-                            )
-                            job.chunks_done += report.delta_chunks_extracted
-                            job.batches_done += 1
-                            job.heartbeat_at = utc_now_iso()
-                            await self.vector_store.save_sync_job(job)
-                            if (
-                                report.delta_chunks_attempted < self.build_batch_chunks
-                                or not report.delta_chunks_extracted
-                                or job_id in self._cancelled_job_ids
-                            ):
-                                break
-                        report = report.model_copy(
-                            update={"delta_chunks_extracted": job.chunks_done}
-                        )
-                        if (
-                            job.chunks_done
-                            and await self.graph_store.count_entities(safe_tenant) <= 25_000
-                        ):
-                            await self.refresh_tenant_communities(safe_tenant)
-                    else:
-                        report = await self._invoke_build(
-                            tenant_id=safe_tenant,
-                            incremental=incremental,
-                            validate_shacl=validate_shacl,
-                        )
-                    if job_id in self._cancelled_job_ids:
-                        job.status = SyncJobStatus.CANCELLED
-                        job.error = "Cancelled by user"
-                        job.completed_at = utc_now_iso()
-                    else:
-                        job.report = report
-                        job.dlq_count = len(self._dlq_records) - dlq_before
-                        job.status = SyncJobStatus.COMPLETED
-                        job.heartbeat_at = utc_now_iso()
-                        job.completed_at = job.heartbeat_at
-                except asyncio.CancelledError:
-                    job.status = SyncJobStatus.CANCELLED
-                    job.error = "Cancelled by user"
-                    job.completed_at = utc_now_iso()
-                    await self.vector_store.save_sync_job(job)
-                    raise
-                except Exception as exc:
-                    job.status = SyncJobStatus.FAILED
-                    job.error = str(exc)
-                    job.completed_at = utc_now_iso()
-                finally:
-                    hb_stop.set()
-                    hb_task.cancel()
-                    try:
-                        await hb_task
-                    except asyncio.CancelledError:
-                        pass
-                    reset_current_principal(tok)
-                    self.active_job_tasks.pop(job_id, None)
-                await self.vector_store.save_sync_job(job)
-
-            self.active_job_tasks[job_id] = asyncio.create_task(_worker())
-            return job
-
-    async def _reconcile_orphaned_job(self, job: SyncJobRecord) -> SyncJobRecord:
-        if (
-            job.status in (SyncJobStatus.QUEUED, SyncJobStatus.RUNNING)
-            and job.job_id not in self.active_job_tasks
-            and is_job_heartbeat_stale(job, self.job_stale_timeout_sec)
-        ):
-            job.status = SyncJobStatus.FAILED
-            job.error = "Worker heartbeat expired / interrupted by process restart"
-            job.completed_at = utc_now_iso()
-            self._sync_jobs[job.job_id] = job
-            await self.vector_store.save_sync_job(job)
-        return job
+        return await self.jobs.submit(
+            tenant_id,
+            "build",
+            {"incremental": incremental, "validate_shacl": validate_shacl, **params},
+            if_busy=if_busy,
+            priority=priority,
+        )
 
     async def list_sync_jobs_async(
         self,
@@ -2988,59 +2845,16 @@ class GraphIngestionAndBuildService:
             tenant_id = self.security.enforcer.enforce_tenant(
                 p, tenant_id or p.tenant_id or ""
             )
-        persisted = await self.vector_store.list_sync_jobs(
-            tenant_id=tenant_id, limit=limit, offset=offset
-        )
-        if persisted:
-            return [await self._reconcile_orphaned_job(j) for j in persisted]
-        jobs = list(self._sync_jobs.values())
-        if tenant_id is not None:
-            jobs = [j for j in jobs if j.tenant_id == tenant_id]
-        jobs.sort(key=lambda j: j.created_at, reverse=True)
-        return [await self._reconcile_orphaned_job(j) for j in jobs[offset : offset + limit]]
+        return await self.jobs.list(tenant_id, limit, offset)
 
     async def cancel_sync_job(self, job_id: str) -> SyncJobRecord | None:
-        job = await self.get_sync_job_async(job_id)
-        if job is None:
-            return None
-        self.security.enforce_principal(job.tenant_id, required_role="writer")
-        if job.status in (
-            SyncJobStatus.COMPLETED,
-            SyncJobStatus.FAILED,
-            SyncJobStatus.CANCELLED,
-        ):
-            return job
-
-        self._cancelled_job_ids.add(job_id)
-        task = self.active_job_tasks.pop(job_id, None)
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        latest = await self.vector_store.get_sync_job(job_id) or job
-        if latest.status not in (SyncJobStatus.COMPLETED, SyncJobStatus.FAILED):
-            latest.status = SyncJobStatus.CANCELLED
-            latest.error = "Cancelled by user"
-            latest.completed_at = utc_now_iso()
-            self._sync_jobs[job_id] = latest
-            await self.vector_store.save_sync_job(latest)
-        return latest
+        return await self.jobs.cancel(job_id)
 
     def get_sync_job(self, job_id: str) -> SyncJobRecord | None:
         return self._sync_jobs.get(job_id)
 
     async def get_sync_job_async(self, job_id: str) -> SyncJobRecord | None:
-        persisted = await self.vector_store.get_sync_job(job_id)
-        if persisted is not None:
-            persisted = await self._reconcile_orphaned_job(persisted)
-            self._sync_jobs[job_id] = persisted
-            return persisted
-        if job_id in self._sync_jobs:
-            return await self._reconcile_orphaned_job(self._sync_jobs[job_id])
-        return None
+        return await self.jobs.get(job_id)
 
     def list_dlq_records(self, tenant_id: str | None = None) -> list[DLQFailedChunkRecord]:
         if tenant_id is None:

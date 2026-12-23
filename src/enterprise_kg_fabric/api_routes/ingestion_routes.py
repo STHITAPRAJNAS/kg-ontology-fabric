@@ -437,16 +437,10 @@ def register_ingestion_and_build_routes(
         enforcer.require_role(p, "writer")
         tenant = enforcer.enforce_tenant(p, req.tenant_id)
         if req.wait:
-            return await svc.execute_tracked_build_job(
-                tenant_id=tenant,
-                incremental=req.incremental,
-                validate_shacl=req.validate_shacl,
-            )
+            return await svc.execute_tracked_build_job(tenant_id=tenant, **req.job_params())
         try:
             return await svc.submit_async_build_job(
-                tenant_id=tenant,
-                incremental=req.incremental,
-                validate_shacl=req.validate_shacl,
+                tenant_id=tenant, if_busy=req.if_busy, priority=req.priority, **req.job_params()
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

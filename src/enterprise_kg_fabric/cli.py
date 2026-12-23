@@ -88,6 +88,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bounded-context service role to mount for independent horizontal scaling (default: all)",
     )
 
+    # 1b. `kg-fabric worker`
+    p_work = sub.add_parser(
+        "worker",
+        help="Run queued background jobs (builds, topic clusters, source syncs) apart from the web servers",
+    )
+    p_work.add_argument("--parallel", type=int, default=int(os.getenv("KG_FABRIC_WORKER_PARALLEL", "1")), help="Jobs of different tenants at the same time (default: 1)")
+    p_work.add_argument("--once", action="store_true", help="Stop when the queue is empty, for a CronJob")
+    p_work.add_argument("--sync-interval-sec", type=float, default=0.0, help="Also sync all sources this often (default: 0, off)")
+
     # 2. `kg-fabric mcp`
     p_mcp = sub.add_parser(
         "mcp",
@@ -257,6 +266,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             workers=args.workers,
         )
+        return 0
+
+    if args.command == "worker":
+        import signal
+
+        from .service import EnterpriseKGOntologyService
+
+        async def _work() -> int:
+            svc = EnterpriseKGOntologyService.from_env()
+            if args.sync_interval_sec > 0:
+                svc.start_sync_worker(interval_sec=args.sync_interval_sec)
+            task = asyncio.ensure_future(svc.ingestion.jobs.work(once=args.once, parallel=args.parallel))
+            try:  # Kubernetes stops a pod with SIGTERM: give the running job back to the queue
+                asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+            except NotImplementedError:  # Windows
+                pass
+            try:
+                return await task
+            except asyncio.CancelledError:
+                return 0
+            finally:
+                await svc.close()
+
+        print(f"Ran {_run_async_cli(_work)} job(s).")
         return 0
 
     if args.command == "mcp":

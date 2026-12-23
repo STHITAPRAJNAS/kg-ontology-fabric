@@ -50,6 +50,7 @@ from .auth import (
 )
 from .mcp_server import KGFabricMcpServer
 from .service import EnterpriseKGOntologyService
+from .services.job_service import runs_jobs_here
 
 try:
     API_VERSION = _pkg_version("enterprise-kg-ontology-fabric")
@@ -109,6 +110,8 @@ def create_kg_fabric_app(
             await svc.warmup()
         if worker_enabled and role in {"all", "ingestion"}:
             svc.start_sync_worker(interval_sec=worker_interval)
+        if runs_jobs_here() and role in {"all", "ingestion"}:
+            svc.ingestion.jobs.start_polling()
         try:
             yield
         finally:

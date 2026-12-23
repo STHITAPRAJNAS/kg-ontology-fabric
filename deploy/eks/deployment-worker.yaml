@@ -1,0 +1,52 @@
+# Runs background jobs apart from the web servers. Set KG_FABRIC_JOB_WORKER=external on the API pods.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kg-fabric-worker
+  namespace: kg-ontology-fabric
+  labels:
+    app: kg-fabric-worker
+spec:
+  replicas: 2 # one job per tenant at a time; more replicas serve more tenants
+  selector:
+    matchLabels:
+      app: kg-fabric-worker
+  template:
+    metadata:
+      labels:
+        app: kg-fabric-worker
+    spec:
+      serviceAccountName: kg-fabric-sa
+      terminationGracePeriodSeconds: 60 # on SIGTERM the running job goes back to the queue
+      containers:
+        - name: worker
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/enterprise-kg-ontology-fabric:0.3.0
+          command: ["kg-fabric", "worker", "--sync-interval-sec", "900"]
+          env:
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: GRAPH_BACKEND
+              value: "neptune"
+            - name: KG_FABRIC_DOMAIN_PACK
+              value: "cloud_sre"
+            - name: NEPTUNE_ENDPOINT
+              value: "https://kg-fabric-cluster.cluster-xxxx.us-east-1.neptune.amazonaws.com:8182"
+            - name: PGVECTOR_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: kg-fabric-db-secrets
+                  key: aurora_pgvector_dsn
+            - name: PII_REDACTION_MODE
+              value: "replace_tag"
+            - name: PII_HMAC_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kg-fabric-db-secrets
+                  key: pii_hmac_key
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
