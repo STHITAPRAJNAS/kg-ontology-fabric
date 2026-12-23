@@ -16,6 +16,7 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 
 ### Fixed (2026-12-23)
 - **Reviewing a concept re-saved the whole ontology** to log the review, and could overwrite an ontology change made at the same moment. Reviews now have their own table, `kg_concept_audit`. The audit list no longer names concepts the caller may not see.
+- **Sending an OKF bundle again did not update the graph.** A changed relation was ignored when the text was the same, and a removed file kept its facts. Changes now apply. Removed files are reported, and deleted with `remove_missing`. The same fix covers catalog tables whose keys change. After the upgrade, documents that carry their own facts are read once more, without an LLM.
 - **Swapped facts** are turned round and checked again instead of being lost.
 - **Reversed facts.** qwen3:8b accepted "B depends on A" when the source said "A depends on B". A claim that passes is now asked about again without showing which way round it was. This adds LLM calls, and some correct facts now wait in the held list.
 - **Lost work.** When a call failed or the budget ran out while a concept was written or a fact was checked, the page counted as done until its next edit. The next build now continues it.

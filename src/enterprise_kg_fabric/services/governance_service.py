@@ -29,6 +29,7 @@ from ..models import (
     domain_matches_filter,
     normalize_domain_path,
     utc_now_iso,
+    RawDocumentInput,
 )
 from ..okf_bundles import (
     OKFBundleExportResponse,
@@ -1621,6 +1622,7 @@ class OntologyGovernanceService:
         docs = prop.staged_documents if prop.staged_ingest_pending else []
         if docs:
             self.security.require_role("writer")
+            await self._remove_documents(prop.tenant_id, prop.staged_removals)
         created = (
             await self._ingestion.ingest_raw_documents(docs)
             if (docs and self._ingestion is not None)
@@ -1826,13 +1828,46 @@ class OntologyGovernanceService:
     def list_builtin_okf_bundles() -> list[dict[str, Any]]:
         return list_builtin_okf_bundles()
 
+    async def _outdated_bundle_documents(
+        self,
+        tenant_id: str,
+        request: OKFBundleIngestionRequest,
+        bundle_id: str,
+        docs: Sequence[RawDocumentInput],
+        caller_acl_groups: list[str] | None,
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        """
+        `(kb_id, doc_id)` to delete, and the names of files that were not sent again. Leftover parts of a
+        file that was sent are always deleted. A missing file is deleted only with `remove_missing`.
+        """
+        sent_ids = {d.doc_id for d in docs}
+        sent_paths = {str(d.metadata.get("okf_path")) for d in docs}
+        remove: set[str] = set()
+        missing: set[str] = set()
+        for chk in await self.vector_store.fetch_kb_chunks(request.kb_id, tenant_id=tenant_id):
+            path = str(chk.metadata.get("okf_path") or "")
+            if chk.metadata.get("okf_bundle_id") != bundle_id or not path or chk.doc_id in sent_ids:
+                continue
+            if caller_acl_groups is not None and not _is_acl_allowed(chk.acl_groups, caller_acl_groups):
+                continue
+            if path not in sent_paths:
+                missing.add(path)
+                if not request.remove_missing:
+                    continue
+            remove.add(chk.doc_id)
+        return [(request.kb_id, d) for d in sorted(remove)], sorted(missing)
+
+    async def _remove_documents(self, tenant_id: str, documents: Sequence[tuple[str, str]]) -> None:
+        for kb_id, doc_id in documents if self._ingestion is not None else ():
+            await self._ingestion.delete_document(tenant_id, kb_id, doc_id)
+
     async def ingest_okf_bundle(
         self, request: OKFBundleIngestionRequest
     ) -> OKFBundleIngestionReport:
         if request.shared_across_tenants or request.tenant_id == SHARED_TENANT_ID:
             if get_current_principal() is not None:
                 self.security.require_platform_admin()
-        safe_tenant, _ = self.security.enforce_principal(
+        safe_tenant, caller_acls = self.security.enforce_principal(
             request.tenant_id,
             required_role="writer" if request.stage_as_proposal else "admin",
         )
@@ -1858,6 +1893,10 @@ class OntologyGovernanceService:
             extract_prose_with_llm=request.extract_prose_with_llm,
         )
 
+        removals, missing_files = await self._outdated_bundle_documents(
+            safe_tenant, request, stats["bundle_id"], docs, caller_acls
+        )
+
         if request.stage_as_proposal:
             prop_title = (
                 request.proposal_title.strip()
@@ -1876,6 +1915,7 @@ class OntologyGovernanceService:
                 base_tbox=snapshot_base_tbox(base_tbox),
                 draft_tbox=draft_tbox,
                 staged_documents=docs,
+                staged_removals=removals,
                 acl_groups=list(request.default_acl_groups or ["public"]),
                 created_by=actor,
             )
@@ -1892,6 +1932,7 @@ class OntologyGovernanceService:
                 concept_files_parsed=stats["concept_files_parsed"],
                 ignored_non_okf_files=stats["ignored_non_okf_files"],
                 log_entries_parsed=stats["log_entries_parsed"],
+                files_not_in_bundle=missing_files,
                 domain_classes_induced=stats["domain_classes_induced"],
                 domain_relations_induced=stats["domain_relations_induced"],
                 subclass_relations_induced=stats["subclass_relations_induced"],
@@ -1939,6 +1980,7 @@ class OntologyGovernanceService:
         await self.apply_ontology_evolution(prior_tbox, draft_tbox)
         await self.save_and_publish_tbox(draft_tbox)
 
+        await self._remove_documents(safe_tenant, removals)
         created_chunks = (
             await self._ingestion.ingest_raw_documents(docs)
             if (docs and self._ingestion is not None)
@@ -1963,6 +2005,8 @@ class OntologyGovernanceService:
             concept_files_parsed=stats["concept_files_parsed"],
             ignored_non_okf_files=stats["ignored_non_okf_files"],
             log_entries_parsed=stats["log_entries_parsed"],
+            files_not_in_bundle=missing_files,
+            documents_removed=len(removals),
             domain_classes_induced=stats["domain_classes_induced"],
             domain_relations_induced=stats["domain_relations_induced"],
             subclass_relations_induced=stats["subclass_relations_induced"],

@@ -176,6 +176,13 @@ class OKFBundleIngestionRequest(BaseModel):
     )
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     auto_build_graph: bool = True
+    remove_missing: bool = Field(
+        default=False,
+        description=(
+            "True when `files` is the whole bundle: files of an earlier version that are not in it are "
+            "deleted with their facts. False only reports them, so a partial upload deletes nothing."
+        ),
+    )
     extract_prose_with_llm: bool = Field(
         default=False,
         description=(
@@ -206,6 +213,10 @@ class OKFBundleIngestionReport(BaseModel):
     concept_files_parsed: int = 0
     ignored_non_okf_files: int = 0
     log_entries_parsed: int = 0
+    files_not_in_bundle: list[str] = Field(
+        default_factory=list, description="Files of an earlier version of this bundle that were not sent again."
+    )
+    documents_removed: int = 0
     domain_classes_induced: int = 0
     domain_relations_induced: int = 0
     subclass_relations_induced: int = 0

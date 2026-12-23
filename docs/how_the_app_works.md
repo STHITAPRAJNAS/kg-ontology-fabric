@@ -181,6 +181,25 @@ It is not one chain. Facts and concepts are two branches from the same picked pa
 
 An exported concept has two kinds of pointer. `sources` are the pages its words come from. `resource` is the table its data is in: if a source page names a table such as `gold.refunds`, and that name fits exactly one catalog table the reader may see, the export links to it. If two tables fit, it does not guess. The page has to name the table; the app does not work out which table a metric comes from.
 
+### When a team writes its own OKF bundle
+
+Send it to `POST /v1/okf/ingest` (or `kg-fabric extract <folder or zip>` to try it without a database). No LLM is used.
+
+| In the bundle | Becomes |
+|---|---|
+| `type:` and the kinds of `relations:` | A proposal to change the ontology |
+| Each file | A thing in the graph |
+| `relations:`, and links in the text | Facts between things |
+| `resource: databricks://...` | A link to the table |
+| The text | Searchable passages |
+
+1. **By default nothing changes yet.** The bundle waits as a proposal. A person looks at the difference and merges it, and then the graph is built. An admin can skip the proposal with `stage_as_proposal: false`.
+2. **To update, send the bundle again** with the same `kb_id` and `bundle_id`. Changed files replace their old facts. Unchanged files cost nothing.
+3. **Removed files** are listed in `files_not_in_bundle`. Send `remove_missing: true` to delete them with their facts. That is off by default, so that sending a few files does not delete the rest.
+4. Files marked as made by a machine, with no reviewer, stay quarantined until someone approves them.
+
+One gap: a definition in an imported bundle is found by search and through the graph, but it is not yet a reviewed concept. It does not take part in concept lookup, steward review or conflict checks.
+
 ### Writing
 
 1. **Assemble.** Chunks are put back into pages from their metadata (page ID, chunk order, title, permissions). LlamaIndex tables work as they are.

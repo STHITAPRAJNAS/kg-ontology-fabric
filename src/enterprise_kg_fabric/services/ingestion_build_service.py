@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -62,6 +63,7 @@ from ..models import (
     VectorChunkRecord,
     VectorKBRegistration,
     utc_now_iso,
+    compute_sha256,
 )
 from ..multimodal_ingestor import MultimodalDocumentIngestor
 from ..ontology_inducer import OWLSHACLCompiler
@@ -1018,6 +1020,13 @@ class GraphIngestionAndBuildService:
             )
             for chk in parsed:
                 chk.metadata["acl_groups"] = list(chk.acl_groups)
+                # Facts that came with the document count as content: an OKF file can change a
+                # relation, or a catalog a key, without changing a word of its text.
+                given = [chk.metadata.get(k) for k in ("structured_entities", "structured_triples")]
+                if any(given):
+                    chk.content_sha256 = compute_sha256(
+                        f"{chk.text}\x1f{json.dumps(given, sort_keys=True, default=str)}"
+                    )
             all_chunks.extend(parsed)
             by_kb[kb_id] = parsed
 

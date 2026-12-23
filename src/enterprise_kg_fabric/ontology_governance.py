@@ -122,6 +122,10 @@ class OntologyProposalRecord(BaseModel):
         default_factory=list,
         description="Optional catalog/contract documents staged to ingest when this proposal is merged.",
     )
+    staged_removals: list[tuple[str, str]] = Field(
+        default_factory=list,
+        description="`(kb_id, doc_id)` of earlier bundle documents to delete when this proposal is merged.",
+    )
     comments: list[OntologyProposalComment] = Field(default_factory=list)
     acl_groups: list[str] = Field(
         default_factory=lambda: ["public"],

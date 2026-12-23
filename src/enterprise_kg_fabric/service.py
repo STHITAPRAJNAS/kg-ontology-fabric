@@ -124,6 +124,9 @@ class _FacadeIngestionBridge:
     ) -> list[VectorChunkRecord]:
         return await self._facade.ingest_raw_documents(documents, native_kb_dim=native_kb_dim)
 
+    async def delete_document(self, tenant_id: str, kb_id: str, doc_id: str) -> dict[str, Any]:
+        return await self._facade.delete_document(tenant_id, kb_id, doc_id)
+
     async def build_or_update_knowledge_graph(
         self, tenant_id: str = "enterprise_default", incremental: bool = True, **kwargs: Any
     ) -> KGGraphBuildReport:

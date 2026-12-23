@@ -123,6 +123,8 @@ class IngestionAndBuildContract(Protocol):
         native_kb_dim: int = 768,
     ) -> list[VectorChunkRecord]: ...
 
+    async def delete_document(self, tenant_id: str, kb_id: str, doc_id: str) -> dict[str, Any]: ...
+
     async def build_or_update_knowledge_graph(
         self,
         tenant_id: str = "enterprise_default",
