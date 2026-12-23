@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -51,6 +51,9 @@ class BuildGraphRequest(BaseModel):
     idempotency_key: str | None = None
     extraction_version: str | None = None
     verifier_mode: str | None = None
+    page_selection: Literal["scored", "all"] | None = None
+    llm_budget: int | None = Field(default=None, ge=0)
+    max_chunks_per_page: int = Field(default=12, ge=1, le=500)
 
 
 class ResolveHeldFactRequest(BaseModel):

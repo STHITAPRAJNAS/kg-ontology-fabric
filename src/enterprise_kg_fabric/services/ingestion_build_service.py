@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -1390,6 +1391,40 @@ class GraphIngestionAndBuildService:
         return await self.graph_store.get_entities_by_ids(tenant_id, list(candidate_ids))
 
     @staticmethod
+    def _prioritize_page_chunks(
+        page_chunks: Sequence[VectorChunkRecord],
+        max_chunks_per_page: int,
+    ) -> list[VectorChunkRecord]:
+        """
+        Within a selected page, prioritizes chunks with Markdown/HTML tables, section headings,
+        and named technical/business entities up to `max_chunks_per_page`, returning them in
+        original page order.
+        """
+        if max_chunks_per_page <= 0 or len(page_chunks) <= max_chunks_per_page:
+            return list(page_chunks)
+
+        scored_indices: list[tuple[float, int]] = []
+        for idx, chk in enumerate(page_chunks):
+            txt = chk.text or ""
+            priority = 0.0
+            if re.search(r"^\s*\|.+\|\s*$", txt, flags=re.M) or "<table" in txt.lower():
+                priority += 3.0
+            if re.search(r"^\s*#{1,4}\s+\S+", txt, flags=re.M) or bool(chk.section_path.strip()):
+                priority += 2.0
+            entity_hits = len(
+                re.findall(
+                    r"\b(?:[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-zA-Z0-9]+-[a-zA-Z0-9-]+|[A-Z]{2,}(?:-\d+)?)\b",
+                    txt,
+                )
+            )
+            priority += min(3.0, entity_hits * 0.5)
+            scored_indices.append((priority, idx))
+
+        scored_indices.sort(key=lambda pair: (-pair[0], pair[1]))
+        chosen_set = {idx for _, idx in scored_indices[:max_chunks_per_page]}
+        return [chk for idx, chk in enumerate(page_chunks) if idx in chosen_set]
+
+    @staticmethod
     def _compute_batch_idempotency_key(
         tenant_id: str,
         schema_epoch: str,
@@ -1397,6 +1432,7 @@ class GraphIngestionAndBuildService:
         incremental: bool,
         chunks: Sequence[VectorChunkRecord],
         verifier_mode: str = "exact",
+        selected_page_signatures: Sequence[str] = (),
     ) -> str:
         payload = "|".join(
             [
@@ -1405,6 +1441,7 @@ class GraphIngestionAndBuildService:
                 extraction_version,
                 verifier_mode,
                 "inc" if incremental else "full",
+                *sorted(selected_page_signatures),
                 *(
                     f"{c.kb_id}:{c.chunk_id}:{c.content_sha256}"
                     for c in sorted(chunks, key=lambda x: (x.kb_id, x.chunk_id))
@@ -1428,6 +1465,9 @@ class GraphIngestionAndBuildService:
         idempotency_key: str | None = None,
         extraction_version: str | None = None,
         verifier_mode: str | None = None,
+        page_selection: Any = None,
+        llm_budget: Any = None,
+        max_chunks_per_page: int = 12,
     ) -> KGGraphBuildReport:
         with otel_span("kg_fabric.build_or_update_knowledge_graph"):
             if tenant_id == SHARED_TENANT_ID and get_current_principal() is not None:
@@ -1471,61 +1511,234 @@ class GraphIngestionAndBuildService:
             schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
             registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=safe_tenant)
             target_kb_filter = set(kb_ids) if kb_ids else None
+            live_llm_active = bool(getattr(self.kg_extractor, "use_live_llm", False))
+            eff_page_selection = (
+                page_selection
+                if page_selection in ("scored", "all")
+                else ("scored" if live_llm_active else "all")
+            )
+
+            from ..llm_budget import LLMBudget
+            from ..llm_extractor import ExtractionBudgetExhaustedError
+
+            if isinstance(llm_budget, LLMBudget):
+                active_budget = llm_budget
+            elif isinstance(llm_budget, int):
+                active_budget = LLMBudget(max_calls=max(0, llm_budget))
+            else:
+                active_budget = LLMBudget(max_calls=10**9)
+
             total_chunks_inspected = 0
             delta_chunks_to_extract: list[VectorChunkRecord] = []
             modified_chunk_ids: list[str] = []
+            stale_unselected_chunk_ids: list[tuple[str, str]] = []
+            pages_total = 0
+            pages_selected = 0
+            pages_deferred = 0
+            selected_page_sigs: list[str] = []
 
-            for kb in registered_kbs:
-                if target_kb_filter is not None and kb.kb_id not in target_kb_filter:
-                    continue
-                if incremental:
-                    total_chunks_inspected += await self.vector_store.count_kb_chunks(
-                        kb.kb_id, tenant_id=safe_tenant
-                    )
-                    budget = (
-                        None
-                        if not max_chunks
-                        else max_chunks - len(delta_chunks_to_extract)
-                    )
-                    if budget is not None and budget <= 0:
-                        continue
-                    per_kb_limit = budget
-                    if max_chunks_per_kb is not None and max_chunks_per_kb > 0:
-                        per_kb_limit = (
-                            min(budget, max_chunks_per_kb)
-                            if budget is not None
-                            else max_chunks_per_kb
-                        )
-                    delta = await self.vector_store.fetch_kb_chunks(
-                        kb.kb_id,
-                        only_unindexed_or_changed=True,
-                        target_tbox_version=schema_epoch,
-                        tenant_id=safe_tenant,
-                        resolve_reference_text=True,
-                        limit=per_kb_limit,
-                        target_extraction_version=eff_ext_ver,
-                    )
-                    delta_chunks_to_extract.extend(delta)
-                    for chk in delta:
-                        modified_chunk_ids.append(chk.chunk_id)
-                else:
-                    all_kb_chunks = await self.vector_store.fetch_kb_chunks(
+            if eff_page_selection == "scored":
+                from ..page_assembler import PageRecord, assemble_pages, page_text
+                from ..page_scorer import PageKind, score_pages
+                from ..page_selection import SelectionStatus, select_pages
+
+                regs_by_id = {
+                    kb.kb_id: kb
+                    for kb in registered_kbs
+                    if target_kb_filter is None or kb.kb_id in target_kb_filter
+                }
+                prose_chunks_by_id: dict[str, VectorChunkRecord] = {}
+                zero_model_kb_doc_ids: dict[str, set[str]] = {}
+                watermarks_by_kb: dict[str, dict[str, KBWatermarkState]] = {}
+
+                for kb in regs_by_id.values():
+                    kb_all = await self.vector_store.fetch_kb_chunks(
                         kb.kb_id,
                         only_unindexed_or_changed=False,
                         tenant_id=safe_tenant,
                         resolve_reference_text=True,
-                        limit=(
-                            max_chunks_per_kb
-                            if (max_chunks_per_kb and max_chunks_per_kb > 0)
-                            else None
-                        ),
                     )
-                    total_chunks_inspected += len(all_kb_chunks)
-                    delta_chunks_to_extract.extend(all_kb_chunks)
-                    for chk in all_kb_chunks:
-                        modified_chunk_ids.append(chk.chunk_id)
+                    total_chunks_inspected += len(kb_all)
+                    watermarks_by_kb[kb.kb_id] = await self.vector_store.fetch_watermarks_for_kb(
+                        kb.kb_id
+                    )
+                    for chk in kb_all:
+                        if chk.metadata.get("zero_model_parsed") is True:
+                            zero_model_kb_doc_ids.setdefault(kb.kb_id, set()).add(chk.doc_id)
+                        else:
+                            prose_chunks_by_id[chk.chunk_id] = chk
 
-            skipped_chunks = total_chunks_inspected - len(delta_chunks_to_extract)
+                pages, _ = assemble_pages(prose_chunks_by_id.values(), regs_by_id)
+                pages_by_key: dict[tuple[str, str], PageRecord] = {
+                    (p.kb_id, p.page_id): p for p in pages
+                }
+                texts = {
+                    f"{p.kb_id}::{p.page_id}": page_text(p, prose_chunks_by_id) for p in pages
+                }
+                miss_qs: list[str] = []
+                fetch_misses = getattr(self.vector_store, "list_promoted_demand_questions", None)
+                if callable(fetch_misses):
+                    miss_qs = list(await fetch_misses(safe_tenant))
+                scores = score_pages(
+                    pages,
+                    texts,
+                    demand_questions=miss_qs,
+                    embedding_provider=self.embedding_provider,
+                )
+                # Bound max_pages by 50% extraction share when an explicit integer/budget ceiling was provided
+                explicit_max_pages: int | None = None
+                if isinstance(llm_budget, (int, LLMBudget)):
+                    ext_quota = active_budget.snapshot()["allocated_by_stage"].get("EXTRACTION", 0)
+                    if ext_quota < 10**8:
+                        explicit_max_pages = max(1, ext_quota)
+                selections = select_pages(
+                    scores,
+                    pages=pages_by_key,
+                    max_pages=explicit_max_pages,
+                )
+
+                # Tiny-corpus quickstart guard: if a 1..3 page tenant had 0 selected pages solely
+                # because every page was < 40 words (not archived/template/meeting-notes/duplicate),
+                # select them rather than silently doing nothing.
+                if (
+                    selections
+                    and len(selections) <= 3
+                    and not any(
+                        s.status in (SelectionStatus.SELECTED, SelectionStatus.EXPLORATION)
+                        for s in selections
+                    )
+                ):
+                    for s in selections:
+                        if s.kind == PageKind.SKIP and any(
+                            "under 40 words" in r for r in s.reasons
+                        ) and not s.score_json.get("duplicate_of"):
+                            s.status = SelectionStatus.SELECTED
+                            s.reasons.append("selected (small-corpus quickstart)")
+
+                if selections:
+                    await self.vector_store.save_page_selections(selections)
+
+                pages_total = len(selections)
+                selected_keys: set[tuple[str, str]] = set()
+                for sel in selections:
+                    if sel.status in (SelectionStatus.SELECTED, SelectionStatus.EXPLORATION):
+                        pages_selected += 1
+                        selected_keys.add((sel.kb_id, sel.page_id))
+                        selected_page_sigs.append(
+                            f"{sel.kb_id}:{sel.page_id}:{sel.content_sha256}"
+                        )
+                    elif sel.status == SelectionStatus.DEFERRED:
+                        pages_deferred += 1
+
+                # 1. Always process zero-model (code, CSV, SQL, warehouse, OKF) chunks with 0 LLM calls
+                for kid, zm_docs in sorted(zero_model_kb_doc_ids.items()):
+                    zm_chunks = await self.vector_store.fetch_kb_chunks(
+                        kid,
+                        only_unindexed_or_changed=incremental,
+                        target_tbox_version=schema_epoch if incremental else None,
+                        tenant_id=safe_tenant,
+                        resolve_reference_text=True,
+                        target_extraction_version=eff_ext_ver if incremental else None,
+                        doc_ids=sorted(zm_docs),
+                    )
+                    for chk in zm_chunks:
+                        if chk.metadata.get("zero_model_parsed") is True:
+                            delta_chunks_to_extract.append(chk)
+                            modified_chunk_ids.append(chk.chunk_id)
+
+                # 2. Selected prose pages: prioritize headings, tables & named-entity chunks up to `max_chunks_per_page`.
+                #    Unselected pages keep existing facts unless their content hash changed since last watermark!
+                for (kid, pid), prec in sorted(pages_by_key.items()):
+                    wm_map = watermarks_by_kb.get(kid, {})
+                    ordered_p_chunks = [
+                        prose_chunks_by_id[cid]
+                        for cid in prec.chunk_ids
+                        if cid in prose_chunks_by_id
+                    ]
+                    if (kid, pid) in selected_keys:
+                        prioritized = self._prioritize_page_chunks(
+                            ordered_p_chunks, max_chunks_per_page
+                        )
+                        for chk in prioritized:
+                            wm = wm_map.get(chk.chunk_id)
+                            needs_extract = (
+                                not incremental
+                                or wm is None
+                                or wm.content_sha256 != chk.content_sha256
+                                or wm.tbox_version != schema_epoch
+                                or wm.extraction_version != eff_ext_ver
+                            )
+                            if needs_extract:
+                                delta_chunks_to_extract.append(chk)
+                                modified_chunk_ids.append(chk.chunk_id)
+                    else:
+                        for chk in ordered_p_chunks:
+                            wm = wm_map.get(chk.chunk_id)
+                            if wm is not None and wm.content_sha256 != chk.content_sha256:
+                                stale_unselected_chunk_ids.append((kid, chk.chunk_id))
+
+                if max_chunks and max_chunks > 0:
+                    delta_chunks_to_extract = delta_chunks_to_extract[:max_chunks]
+            else:
+                for kb in registered_kbs:
+                    if target_kb_filter is not None and kb.kb_id not in target_kb_filter:
+                        continue
+                    if incremental:
+                        total_chunks_inspected += await self.vector_store.count_kb_chunks(
+                            kb.kb_id, tenant_id=safe_tenant
+                        )
+                        budget = (
+                            None
+                            if not max_chunks
+                            else max_chunks - len(delta_chunks_to_extract)
+                        )
+                        if budget is not None and budget <= 0:
+                            continue
+                        per_kb_limit = budget
+                        if max_chunks_per_kb is not None and max_chunks_per_kb > 0:
+                            per_kb_limit = (
+                                min(budget, max_chunks_per_kb)
+                                if budget is not None
+                                else max_chunks_per_kb
+                            )
+                        delta = await self.vector_store.fetch_kb_chunks(
+                            kb.kb_id,
+                            only_unindexed_or_changed=True,
+                            target_tbox_version=schema_epoch,
+                            tenant_id=safe_tenant,
+                            resolve_reference_text=True,
+                            limit=per_kb_limit,
+                            target_extraction_version=eff_ext_ver,
+                        )
+                        delta_chunks_to_extract.extend(delta)
+                        for chk in delta:
+                            modified_chunk_ids.append(chk.chunk_id)
+                    else:
+                        all_kb_chunks = await self.vector_store.fetch_kb_chunks(
+                            kb.kb_id,
+                            only_unindexed_or_changed=False,
+                            tenant_id=safe_tenant,
+                            resolve_reference_text=True,
+                            limit=(
+                                max_chunks_per_kb
+                                if (max_chunks_per_kb and max_chunks_per_kb > 0)
+                                else None
+                            ),
+                        )
+                        total_chunks_inspected += len(all_kb_chunks)
+                        delta_chunks_to_extract.extend(all_kb_chunks)
+                        for chk in all_kb_chunks:
+                            modified_chunk_ids.append(chk.chunk_id)
+
+            if stale_unselected_chunk_ids:
+                stale_cids = [cid for _, cid in stale_unselected_chunk_ids]
+                await self.vector_store.delete_held_facts_for_chunks(
+                    safe_tenant, stale_cids, only_held=True
+                )
+                await self._retract_chunks_from_graph(safe_tenant, stale_cids)
+                await self.vector_store.delete_watermarks_for_chunks(stale_unselected_chunk_ids)
+
+            skipped_chunks = max(0, total_chunks_inspected - len(delta_chunks_to_extract))
 
             eff_idem_key = (
                 idempotency_key.strip()
@@ -1537,6 +1750,7 @@ class GraphIngestionAndBuildService:
                     incremental,
                     delta_chunks_to_extract,
                     eff_verifier,
+                    selected_page_sigs,
                 )
             )
 
@@ -1576,12 +1790,18 @@ class GraphIngestionAndBuildService:
                     "max_concurrency": self.llm_concurrency,
                     "allow_dynamic_emergent": allow_dynamic_emergent,
                 }
-                if "verifier_mode" in batch_params or any(
+                has_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in batch_params.values()
-                ):
+                )
+                if "verifier_mode" in batch_params or has_varkw:
                     batch_kwargs["verifier_mode"] = eff_verifier
+                if "budget" in batch_params or has_varkw:
+                    batch_kwargs["budget"] = active_budget
                 batch_results = await self.kg_extractor.extract_batch_async(**batch_kwargs)
                 for chk, outcome in batch_results:
+                    if isinstance(outcome, ExtractionBudgetExhaustedError):
+                        # Running out of budget leaves chunks unwatermarked & deferred, not failed in DLQ
+                        continue
                     if isinstance(outcome, Exception):
                         dlq_rec = DLQFailedChunkRecord(
                             dlq_id=f"dlq_{uuid.uuid4().hex[:10]}",
@@ -1804,6 +2024,10 @@ class GraphIngestionAndBuildService:
                     held_facts_quarantined=len(held_records_batch),
                     hydration_failures=hyd_rep.failed_kbs,
                     skipped_missing_acl=hyd_rep.skipped_missing_acl,
+                    pages_total=pages_total,
+                    pages_selected=pages_selected,
+                    pages_deferred=pages_deferred,
+                    llm_calls_by_stage=active_budget.snapshot()["used_by_stage"],
                 )
                 if saga is not None:
                     saga.stage = GraphBuildSagaStage.COMPLETED

@@ -16,6 +16,7 @@ from .claim_checker import (
     RuleClaimChecker,
 )
 from .llama_index_bridge import LlamaIndexSchemaAndDynamicExtractor
+from .llm_budget import LLMBudget, LLMStage
 from .models import (
     ChunkExtractionResult,
     EnterpriseCompiledTBox,
@@ -69,6 +70,10 @@ _PLACEHOLDER_PHRASES = ("not mentioned", "not explicitly", "not specified", "not
 
 class ExtractionUnavailableError(RuntimeError):
     """Raised when `use_live_llm=True` and the configured live LLM provider fails or its circuit breaker is open."""
+
+
+class ExtractionBudgetExhaustedError(RuntimeError):
+    """Raised when `LLMBudget` has no remaining extraction slots; leaves the chunk unwatermarked/deferred."""
 
 
 def _is_grounded_entity_name(name: str, text_lower: str) -> bool:
@@ -476,6 +481,7 @@ class StructuredLLMExtractorAdapter:
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
         verifier_mode: str | None = None,
+        budget: LLMBudget | None = None,
     ) -> ChunkExtractionResult:
         eff_verifier = (verifier_mode or self.default_verifier_mode or "exact").strip().lower()
         verifier = QuoteProvenanceVerifier(mode=eff_verifier)
@@ -514,6 +520,10 @@ class StructuredLLMExtractorAdapter:
                 )
 
         if live_caller is not None:
+            if budget is not None and not budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag):
+                raise ExtractionBudgetExhaustedError(
+                    f"LLM extraction budget exhausted before chunk '{chunk.chunk_id}'."
+                )
             try:
                 payload = live_caller(chunk, tbox)
                 self.circuit_breaker.record_success()
@@ -562,9 +572,28 @@ class StructuredLLMExtractorAdapter:
                 quote_grounded_candidates.append((t, s_cls, pred, o_cls, v_out))
 
             if quote_grounded_candidates:
+                def _budgeted_claim_gen(
+                    prompt: str,
+                    system_prompt: str = "",
+                    *,
+                    json_format: dict[str, Any] | str | None = None,
+                ) -> str | None:
+                    if budget is not None and not budget.reserve(LLMStage.CLAIM_CHECK, chunk.domain_tag):
+                        return None
+                    import inspect as _insp
+
+                    if (
+                        json_format is not None
+                        and "json_format" in _insp.signature(self.generate_text_sync).parameters
+                    ):
+                        return self.generate_text_sync(
+                            prompt, system_prompt, json_format=json_format
+                        )
+                    return self.generate_text_sync(prompt, system_prompt)
+
                 eff_checker: ClaimChecker = self.claim_checker or ChainedClaimChecker(
                     rule_checker=RuleClaimChecker(),
-                    llm_checker=LLMClaimChecker(self.generate_text_sync),
+                    llm_checker=LLMClaimChecker(_budgeted_claim_gen),
                 )
                 claims_to_check = [
                     Claim(
@@ -830,22 +859,21 @@ class StructuredLLMExtractorAdapter:
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
         verifier_mode: str | None = None,
+        budget: LLMBudget | None = None,
     ) -> ChunkExtractionResult:
         import inspect
 
         params = inspect.signature(self.extract_from_chunk).parameters
-        if "verifier_mode" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return self.extract_from_chunk(
-                chunk,
-                tbox=tbox,
-                allow_dynamic_emergent=allow_dynamic_emergent,
-                verifier_mode=verifier_mode,
-            )
-        return self.extract_from_chunk(
-            chunk, tbox=tbox, allow_dynamic_emergent=allow_dynamic_emergent
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        call_kwargs: dict[str, Any] = {
+            "tbox": tbox,
+            "allow_dynamic_emergent": allow_dynamic_emergent,
+        }
+        if "verifier_mode" in params or has_varkw:
+            call_kwargs["verifier_mode"] = verifier_mode
+        if budget is not None and ("budget" in params or has_varkw):
+            call_kwargs["budget"] = budget
+        return self.extract_from_chunk(chunk, **call_kwargs)
 
     async def extract_from_chunk_async(
         self,
@@ -853,6 +881,7 @@ class StructuredLLMExtractorAdapter:
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
         verifier_mode: str | None = None,
+        budget: LLMBudget | None = None,
     ) -> ChunkExtractionResult:
         import asyncio
 
@@ -863,12 +892,14 @@ class StructuredLLMExtractorAdapter:
                 tbox,
                 allow_dynamic_emergent,
                 verifier_mode,
+                budget,
             )
         return self._call_extract_sync(
             chunk,
             tbox=tbox,
             allow_dynamic_emergent=allow_dynamic_emergent,
             verifier_mode=verifier_mode,
+            budget=budget,
         )
 
     async def extract_batch_async(
@@ -878,6 +909,7 @@ class StructuredLLMExtractorAdapter:
         max_concurrency: int = 8,
         allow_dynamic_emergent: bool = True,
         verifier_mode: str | None = None,
+        budget: LLMBudget | None = None,
     ) -> list[tuple[VectorChunkRecord, ChunkExtractionResult | Exception]]:
         """
         Bounded-concurrency non-blocking chunk extraction (`asyncio.Semaphore` + `asyncio.to_thread`).
@@ -897,6 +929,7 @@ class StructuredLLMExtractorAdapter:
                         tbox=tbox,
                         allow_dynamic_emergent=allow_dynamic_emergent,
                         verifier_mode=verifier_mode,
+                        budget=budget,
                     )
                     results.append((chk, res))
                 except Exception as exc:
@@ -915,6 +948,7 @@ class StructuredLLMExtractorAdapter:
                         tbox=tbox,
                         allow_dynamic_emergent=allow_dynamic_emergent,
                         verifier_mode=verifier_mode,
+                        budget=budget,
                     )
                     return chk, res
                 except Exception as exc:

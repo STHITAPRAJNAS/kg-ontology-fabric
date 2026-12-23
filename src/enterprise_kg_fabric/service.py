@@ -668,6 +668,9 @@ class EnterpriseKGOntologyService:
         idempotency_key: str | None = None,
         extraction_version: str | None = None,
         verifier_mode: str | None = None,
+        page_selection: Any = None,
+        llm_budget: Any = None,
+        max_chunks_per_page: int = 12,
     ) -> KGGraphBuildReport:
         return await self.ingestion.build_or_update_knowledge_graph(
             tenant_id=tenant_id,
@@ -683,6 +686,9 @@ class EnterpriseKGOntologyService:
             idempotency_key=idempotency_key,
             extraction_version=extraction_version,
             verifier_mode=verifier_mode,
+            page_selection=page_selection,
+            llm_budget=llm_budget,
+            max_chunks_per_page=max_chunks_per_page,
         )
 
     async def list_held_facts(

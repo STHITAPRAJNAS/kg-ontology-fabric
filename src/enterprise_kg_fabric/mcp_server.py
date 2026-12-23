@@ -325,6 +325,12 @@ class KGFabricMcpServer:
                             "enum": ["exact", "fuzzy", "off"],
                             "default": "exact",
                         },
+                        "page_selection": {
+                            "type": "string",
+                            "enum": ["scored", "all"],
+                        },
+                        "llm_budget": {"type": "integer"},
+                        "max_chunks_per_page": {"type": "integer", "default": 12},
                         "reconcile_sagas_first": {"type": "boolean", "default": False},
                     },
                 },
@@ -926,6 +932,15 @@ class KGFabricMcpServer:
                 verifier_mode=(
                     str(args["verifier_mode"]) if args.get("verifier_mode") else None
                 ),
+                page_selection=(
+                    str(args["page_selection"]) if args.get("page_selection") in ("scored", "all") else None  # type: ignore[arg-type]
+                ),
+                llm_budget=(
+                    int(args["llm_budget"]) if args.get("llm_budget") is not None else None
+                ),
+                max_chunks_per_page=(
+                    int(args["max_chunks_per_page"]) if args.get("max_chunks_per_page") is not None else 12
+                ),
             )
             return report.model_dump()
 
@@ -1454,6 +1469,9 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         idempotency_key: str | None = None,
         extraction_version: str | None = None,
         verifier_mode: str | None = None,
+        page_selection: str | None = None,
+        llm_budget: int | None = None,
+        max_chunks_per_page: int = 12,
         reconcile_sagas_first: bool = False,
     ) -> dict[str, Any]:
         """Builds or incrementally updates the tenant's Knowledge Graph via durable cross-store sagas."""
@@ -1470,6 +1488,9 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
                 "idempotency_key": idempotency_key,
                 "extraction_version": extraction_version,
                 "verifier_mode": verifier_mode,
+                "page_selection": page_selection,
+                "llm_budget": llm_budget,
+                "max_chunks_per_page": max_chunks_per_page,
                 "reconcile_sagas_first": reconcile_sagas_first,
             },
         )

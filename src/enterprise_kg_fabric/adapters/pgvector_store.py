@@ -951,8 +951,12 @@ class PgVectorStorePort(ABC):
         resolve_reference_text: bool = False,
         limit: int | None = None,
         target_extraction_version: str | None = None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[VectorChunkRecord]:
         raise NotImplementedError
+
+    async def fetch_watermarks_for_kb(self, kb_id: str) -> dict[str, KBWatermarkState]:
+        return {}
 
     async def fetch_kb_chunk_hashes(
         self, kb_id: str, tenant_id: str | None = None
@@ -1863,10 +1867,17 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         resolve_reference_text: bool = False,
         limit: int | None = None,
         target_extraction_version: str | None = None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[VectorChunkRecord]:
+        if doc_ids is not None and len(doc_ids) == 0:
+            return []
+        doc_allow = set(doc_ids) if doc_ids is not None else None
         table = self._kb_tables.get(kb_id, {})
         values = [
-            chk for chk in table.values() if tenant_id is None or chk.tenant_id == tenant_id
+            chk
+            for chk in table.values()
+            if (tenant_id is None or chk.tenant_id == tenant_id)
+            and (doc_allow is None or chk.doc_id in doc_allow)
         ]
         if not only_unindexed_or_changed:
             return values[:limit] if limit else values
@@ -1909,6 +1920,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
     ) -> None:
         for wm in watermarks:
             self._watermarks[(wm.kb_id, wm.chunk_id)] = wm
+
+    async def fetch_watermarks_for_kb(self, kb_id: str) -> dict[str, KBWatermarkState]:
+        return {
+            cid: wm.model_copy(deep=True)
+            for (kid, cid), wm in self._watermarks.items()
+            if kid == kb_id and cid != "__legacy_cursor__"
+        }
 
     async def upsert_canonical_entity_embeddings(
         self,
@@ -3482,7 +3500,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         resolve_reference_text: bool = False,
         limit: int | None = None,
         target_extraction_version: str | None = None,
+        doc_ids: Sequence[str] | None = None,
     ) -> list[VectorChunkRecord]:
+        if doc_ids is not None and len(doc_ids) == 0:
+            return []
+        doc_list = list(doc_ids) if doc_ids is not None else None
         async with self._scoped_conn(tenant_id or "*") as conn:
             if only_unindexed_or_changed:
                 rows = await conn.fetch(
@@ -3495,6 +3517,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                       ON c.kb_id = w.kb_id AND c.chunk_id = w.chunk_id
                     WHERE c.kb_id = $1
                       AND ($3::text IS NULL OR c.tenant_id = $3)
+                      AND ($6::text[] IS NULL OR c.doc_id = ANY($6::text[]))
                       AND (w.chunk_id IS NULL OR w.content_sha256 != c.content_sha256
                            OR ($2::text IS NOT NULL AND w.tbox_version != $2)
                            OR ($5::text IS NOT NULL AND w.extraction_version != $5))
@@ -3505,6 +3528,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     tenant_id,
                     limit,
                     target_extraction_version,
+                    doc_list,
                 )
             else:
                 rows = await conn.fetch(
@@ -3515,11 +3539,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     FROM unified_rag_chunks
                     WHERE kb_id = $1
                       AND ($2::text IS NULL OR tenant_id = $2)
+                      AND ($4::text[] IS NULL OR doc_id = ANY($4::text[]))
                     LIMIT $3::int
                     """,
                     kb_id,
                     tenant_id,
                     limit,
+                    doc_list,
                 )
             out: list[VectorChunkRecord] = []
             for r in rows:
@@ -3665,6 +3691,29 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 """,
                 rows,
             )
+
+    async def fetch_watermarks_for_kb(self, kb_id: str) -> dict[str, KBWatermarkState]:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT kb_id, chunk_id, content_sha256, tbox_version, extraction_version, last_indexed_at
+                FROM kb_ingestion_watermarks
+                WHERE kb_id = $1 AND chunk_id <> '__legacy_cursor__'
+                """,
+                kb_id,
+            )
+        return {
+            str(r["chunk_id"]): KBWatermarkState(
+                kb_id=str(r["kb_id"]),
+                chunk_id=str(r["chunk_id"]),
+                content_sha256=str(r["content_sha256"]),
+                tbox_version=str(r["tbox_version"]),
+                extraction_version=str(r["extraction_version"]),
+                last_indexed_at=r["last_indexed_at"].isoformat() if r["last_indexed_at"] else utc_now_iso(),
+            )
+            for r in rows
+        }
 
     async def save_build_saga(self, saga: GraphBuildSagaRecord) -> None:
         async with self._scoped_conn(saga.tenant_id) as conn:

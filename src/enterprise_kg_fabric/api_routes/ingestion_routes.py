@@ -310,6 +310,9 @@ def register_ingestion_and_build_routes(
             idempotency_key=req.idempotency_key,
             extraction_version=req.extraction_version,
             verifier_mode=req.verifier_mode,
+            page_selection=req.page_selection,
+            llm_budget=req.llm_budget,
+            max_chunks_per_page=req.max_chunks_per_page,
         )
 
     @app.get("/v1/graph/held-facts", response_model=list[HeldFactRecord])

@@ -660,6 +660,10 @@ class KGGraphBuildReport(BaseModel):
     held_facts_quarantined: int = 0
     hydration_failures: dict[str, str] = Field(default_factory=dict)
     skipped_missing_acl: dict[str, int] = Field(default_factory=dict)
+    pages_total: int = 0
+    pages_selected: int = 0
+    pages_deferred: int = 0
+    llm_calls_by_stage: dict[str, int] = Field(default_factory=dict)
 
 
 class GraphBuildSagaStage(str, Enum):
