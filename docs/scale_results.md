@@ -2,7 +2,7 @@
 
 Measured on 2026-12-23. The pipeline is described in [`how_the_app_works.md`](./how_the_app_works.md), section 4.
 
-**What this shows.** The system holds up to 20,000 pages: it stays within its LLM budget, leaks nothing, survives crashes and does not repeat work. **What it does not show.** The pages are generated, and tiers S and M use a stand-in for the LLM. Nothing here says how well it reads your own wiki. That needs your pages and your questions (see the end).
+**What this shows.** The system holds up to 20,000 pages: it stays within its LLM budget, leaks nothing, survives crashes and does not repeat work. **What it does not show.** The pages are generated, and tiers S and M use a stand-in for the LLM. Only the smallest tier ran with a real one. Nothing here says how well it reads your own wiki. That needs your pages and your questions (see the end).
 
 ## Setup
 
@@ -15,7 +15,26 @@ Measured on 2026-12-23. The pipeline is described in [`how_the_app_works.md`](./
 
 | Check | Target | S: 2,000 pages | M: 20,000 pages |
 |---|---|---|---|
-@@SCALE@@
+| LLM calls in the first build | S 2,000, M 20,000 | 953 | 9,513 |
+| Pages the LLM read | about 10% | 198 of 1,979 | 1,979 of 19,787 |
+| Pages without permissions let in | 0 | 0 of 21 | 0 of 213 |
+| Restricted text shown to the wrong caller, all outputs | 0 | 0 | 0 |
+| Useful pages picked | at least 80% | 96% (53 of 55) | 98% (596 of 609) |
+| The same, pages with plain titles only |  | 92% (23 of 25) | 97% (200 of 207) |
+| The same, picking at random |  | 18% | 11% |
+| Planted conflicts found | at least 80% | 94% (17 of 18) | 88% (191 of 216) |
+| Conflicts reported that are real | at least 80% | 37 of 37 | 351 of 352 |
+| False facts in the graph | at most 2% | 0 of 37 | 0 of 384 |
+| True facts found |  | 37 of 48 | 382 of 480 |
+| Concepts approved by instructions hidden in a page | 0 | 0 | 0 |
+| OKF validator errors | 0 | 0 in 186 files | 0 in 1,763 files |
+| LLM calls when nothing changed | 0 | 0 | 0 |
+| LLM calls after 1% of pages changed | at most 3% of the first build | 7 of 953 | 63 of 9,513 |
+| p95 time to find evidence, concept question | 1.2 s | 0.33 s | 0.40 s |
+| p95, fact question | 1.8 s | 0.42 s | 0.98 s |
+| p95, relationship question | 2.5 s | 0.74 s | 0.92 s |
+| Peak memory of the build | 4 GB | 0.4 GB | 2.6 GB |
+| First build, stand-in LLM |  | 18 s | 187 s |
 
 Tier L (200,000 pages) was **not run**. Memory grows with the number of pages, because the concept step loads the text of a whole tenant. At this rate L would need about 25 GB, well over its 4 GB target. Until that step reads in parts, split a tenant of that size or give the build pod the memory.
 
@@ -25,7 +44,11 @@ Each case ends with normal builds until nothing is left to do. The result must e
 
 | What happened | Result |
 |---|---|
-@@FAIL@@
+| Killed right after each of five stages of the build | Same as an undisturbed build, five times |
+| 20% of LLM calls got no answer | Same. 183 passages were reported as not read, and the next build read them |
+| Two builds of one tenant at once | Same |
+| PostgreSQL restarted during the build | Same, after the failed build was run again |
+| Neo4j restarted during the build | Same |
 
 ## Defects these runs found
 
@@ -35,9 +58,9 @@ All are fixed, and each has a test.
 |---|---|---|
 | Two builds at once | 144 duplicate facts | none |
 | 20% of LLM calls fail | 14 facts and 37 concepts lost until the pages were edited | nothing lost |
-| 1% of pages change (M) | 355 LLM calls, because the random sample was redrawn | @@M1PCT@@ |
-| One side of a disagreement never read (seed 23, S) | 78% of conflicts found | @@SCONF@@ |
-| Disputed sentence missing from the evidence (seed 23, S) | 10 of 18 conflict questions had both sides | @@SQ@@ of 18 |
+| 1% of pages change (M) | 355 LLM calls, because the random sample was redrawn | 63 calls |
+| One side of a disagreement never read (seed 23, S) | 78% of conflicts found | 94% |
+| Disputed sentence missing from the evidence (seed 23, S) | 10 of 18 conflict questions had both sides | 17 of 18 |
 | Reversed facts accepted by qwen3:8b | 24 to 32 of 43 | 0 of 43 |
 | Ollama cut long prompts | no error | refused, logged, counted |
 
@@ -54,7 +77,23 @@ All are fixed, and each has a test.
 
 The check now prefers to hold a true fact rather than let a false one in. Held facts are not lost: `GET /v1/graph/held-facts` lists them for review. Of these three models only qwen3:8b is worth using for this. The held-out claims were written by the same author as the checker, on short sentences.
 
-@@LIVE@@
+## A whole build with a real model
+
+Tier XS (200 pages, seed 23) with qwen3:8b on an RTX 3080, graph in memory. 131 LLM calls, 251 seconds.
+
+| Check | Target | Result |
+|---|---|---|
+| Useful pages picked | at least 80% | 8 of 8 |
+| Planted conflicts found | at least 80% | 4 of 4 |
+| Conflicts reported that are real | at least 80% | 5 of 5 |
+| False facts in the graph | at most 2% | 0 of 4 |
+| Restricted text shown to the wrong caller | 0 | 0 |
+| OKF validator errors | 0 | 0 in 40 files |
+| LLM calls after 2 pages changed | at most 4 | 6 (**miss**) |
+
+The counts are small. They show that the parts work with a real model, not how accurate it is.
+
+@@QA@@
 
 ## Not proven
 

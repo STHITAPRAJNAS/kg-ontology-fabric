@@ -161,3 +161,24 @@ Release only when all of these are true:
 
 - **2026-12-23:** Live tests with Ollama, PostgreSQL and Neo4j are approved. Use new, isolated databases or volumes for tests; never the existing ones. Keep `OMP_NUM_THREADS=2` and `KG_FABRIC_LLM_CONCURRENCY=1`. Only one agent may use the GPU or test containers at a time.
 - **2026-12-23:** Domain stewards with the `steward` role approve concepts. Admin alone is not enough. See Task 15.
+
+---
+
+## Work after the takeover (2026-12-23)
+
+The first agent stopped at `bb5be02`. The rest was done on branch `feat/selective-okf-pipeline-claude`, in a separate copy.
+
+**Done:** C1–C7 and R2 fixes, Tasks 18 to 23, live tests on PostgreSQL, Neo4j and Ollama, failure runs, and test C2 against ontology-anything.
+
+**Decisions made without the owner.** Please check them:
+
+1. The table of unanswered questions has no embedding column. Nothing used it.
+2. Demand is counted per passage and needs three different callers.
+3. Draft concepts appear in answers, labelled as drafts.
+4. A concept's description is always its first checked claim, never a separate LLM summary.
+5. A claim is asked about twice, the second time without showing its direction. This keeps false facts out and holds back some true ones.
+6. A build waits up to 10 minutes for another build of the same tenant.
+7. Up to a tenth of the picked pages are pages of another source on a topic already picked.
+8. Files missing from a bundle that is sent again are reported, not deleted, unless `remove_missing` is set.
+
+**Open:** test C1, a comparison with NVIDIA Auto Ontology, tier L, 30 real questions, an expert's check of 50 picked pages, and a review of this branch by someone who did not write it.
