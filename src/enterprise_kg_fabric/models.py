@@ -82,9 +82,10 @@ def normalize_ontology_class_name(raw: str | None) -> str:
 def normalize_ontology_predicate(raw: str | None) -> str:
     """
     Normalizes an LLM- or user-proposed ontology relation predicate into UPPER_SNAKE_CASE
-    (e.g. 'requires immediate/deployment' -> 'REQUIRES_IMMEDIATE_DEPLOYMENT').
+    (e.g. 'requires immediate/deployment' -> 'REQUIRES_IMMEDIATE_DEPLOYMENT', 'initiatedBy' -> 'INITIATED_BY').
     """
-    cleaned = re.sub(r"[^A-Z0-9]+", "_", str(raw or "").strip().upper()).strip("_")
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", str(raw or "").strip())
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", words.upper()).strip("_")
     if not cleaned:
         return "RELATED_TO"
     if cleaned[0].isdigit():
@@ -493,7 +494,14 @@ class EnterpriseCompiledTBox(BaseModel):
 
     def resolve_predicate(self, raw_predicate: str) -> str:
         norm = normalize_ontology_predicate(raw_predicate)
-        return self.relation_alias_to_canonical.get(norm, norm)
+        if norm in self.relation_alias_to_canonical or norm in self.relations:
+            return self.relation_alias_to_canonical.get(norm, norm)
+        # A model may write INITIATEDBY for INITIATED_BY
+        flat = norm.replace("_", "")
+        for alias, name in self.relation_alias_to_canonical.items():
+            if alias.replace("_", "") == flat:
+                return name
+        return next((name for name in self.relations if name.replace("_", "") == flat), norm)
 
 
 class VerifierMode(str, Enum):

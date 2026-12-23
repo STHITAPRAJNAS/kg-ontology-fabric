@@ -25,6 +25,7 @@ Guide: [`docs/ontology_as_files.md`](docs/ontology_as_files.md).
 - **Synonyms were exported as `owl:equivalentClass`**, which declares a second class. They are now `skos:altLabel`.
 - **A SHACL check that crashed was reported as passed.** It now counts as failed.
 - **Subclasses were refused** where a relation named their parent class, in the strict fact check, the quality report and the turning of swapped facts.
+- **A second spelling of a relation** (`initiatedBy` or `INITIATEDBY` for `INITIATED_BY`) became a second relation, and its facts were held back. Spellings are now matched.
 - **A proposal that only changed whether a relation is transitive, or its inverse, was lost** on merge.
 - **Reviewing a concept re-saved the whole ontology** to log the review, and could overwrite an ontology change made at the same moment. Reviews now have their own table, `kg_concept_audit`. The audit list no longer names concepts the caller may not see.
 - **Sending an OKF bundle again did not update the graph.** A changed relation was ignored when the text was the same, and a removed file kept its facts. Changes now apply. Removed files are reported, and deleted with `remove_missing`. The same fix covers catalog tables whose keys change. After the upgrade, documents that carry their own facts are read once more, without an LLM.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -393,6 +394,12 @@ _GENERIC_CLASS_TOKENS = frozenset(
     "standard contract agreement note audit rule spec specification metric data artifact document "
     "model".split()
 )
+
+
+def _same_predicate(name: str, known: Collection[str]) -> str:
+    """The known relation that differs only in where the underscores are, else `name`."""
+    flat = name.replace("_", "")
+    return name if name in known else next((k for k in known if k.replace("_", "") == flat), name)
 
 
 def _term_core_tokens(term: str) -> list[str]:
@@ -1104,6 +1111,10 @@ class AutomatedOntologyInducer:
         tbox_version: str = "1.0.0",
         seed_tbox: EnterpriseCompiledTBox | str | None = None,
     ) -> tuple[EnterpriseCompiledTBox, OntologyInductionReport]:
+        # The wording of a definition is not evidence that some other class exists
+        chunks_by_kb = {
+            kid: [c for c in chks if not c.metadata.get("ontology_definition")] for kid, chks in chunks_by_kb.items()
+        }
         total_chunks = sum(len(chks) for chks in chunks_by_kb.values())
         sampled_chunks: list[VectorChunkRecord] = []
         sampled_by_kb: dict[str, list[VectorChunkRecord]] = {}
@@ -1336,7 +1347,7 @@ class AutomatedOntologyInducer:
             }
 
         for r_cand in raw_relations:
-            norm_pred = r_cand.raw_predicate.strip().upper().replace(" ", "_").replace("-", "_")
+            norm_pred = _same_predicate(normalize_ontology_predicate(r_cand.raw_predicate), compiled_relations)
             matched_pred: str | None = None
             dom_classes = [class_alias_map.get(self._norm_key(r_cand.domain_class), r_cand.domain_class)]
             rng_classes = [class_alias_map.get(self._norm_key(r_cand.range_class), r_cand.range_class)]
@@ -1346,6 +1357,9 @@ class AutomatedOntologyInducer:
 
             if norm_pred in relation_alias_map and relation_alias_map[norm_pred] in compiled_relations:
                 matched_pred = relation_alias_map[norm_pred]
+
+            if matched_pred is None and norm_pred in compiled_relations:
+                matched_pred = norm_pred
 
             if matched_pred is None:
                 for canon_pred, (c_doms, c_rngs, c_desc, c_func, c_trans, syn_preds) in _CANONICAL_RELATION_EQUIVALENCES.items():
@@ -2317,7 +2331,7 @@ class AutomatedOntologyInducer:
             for rn, rd in compiled_relations.items()
         }
         for r_cand in raw_relations:
-            norm_pred = normalize_ontology_predicate(r_cand.raw_predicate)
+            norm_pred = _same_predicate(normalize_ontology_predicate(r_cand.raw_predicate), compiled_relations)
             target_pred = (
                 relation_alias_map[norm_pred]
                 if (norm_pred in relation_alias_map and relation_alias_map[norm_pred] in compiled_relations)

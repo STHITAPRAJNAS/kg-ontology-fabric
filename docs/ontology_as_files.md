@@ -99,3 +99,13 @@ By default, builds can still approve new classes by themselves, as before. Set `
 A required property or relation means "required in the graph". Facts read from prose are often incomplete, so expect `min` and `required` to fail there. They fit classes filled from tables and contracts.
 
 Neither Neo4j nor Neptune runs OWL reasoning or SHACL. The app uses the class hierarchy itself and checks SHACL with `pyshacl`. The exported OWL is for tools that do reason.
+
+## Tried with a real model
+
+`examples/run_ontology_files_live.py` loads the payments example and six short wiki pages, with qwen3:8b and `KG_FABRIC_ONTOLOGY_SOURCE=files`. One run on 2026-12-23:
+
+- 8 of the 9 stated facts about three wires reached the graph, and no wrong ones. The ninth was held, because the model misspelled the name of the wire.
+- The files' definitions were unchanged. Eight new classes, `ReturnCode` among them, waited as candidates and were offered as draft files. Some, such as `Treasury`, are a single team and not a class: this is what the review is for.
+- The quality report found the one wire that was created and approved by the same person. It also reported the missing `currency` on all three, which the pages never state.
+
+This shows that the parts work together. It is far too small to measure accuracy.

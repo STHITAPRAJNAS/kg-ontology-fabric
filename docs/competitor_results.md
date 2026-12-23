@@ -8,13 +8,16 @@ Same sentences, same local model (qwen3:8b), one relation at a time. Each system
 
 | Sentences | System | True facts found | Sentences with a false fact |
 |---|---|---|---|
-| **New set (60), run once** | This project | 20 of 30 (67%) | **0 of 60** |
-| | ontology-anything | **29 of 30 (97%)** | 9 of 60 (15%) |
+| **New set (60)** | This project, first run | 20 of 30 (67%) | 0 of 60 |
+| | This project, four later runs | 19 of 30 (63%) | 1 of 60 |
+| | ontology-anything, one run | **29 of 30 (97%)** | 9 of 60 (15%) |
 | First set (120), used to improve this project | This project, before | 13 of 30 | 0 of 120 |
 | | This project, after | 22 of 30 | 1 of 120 |
 | | ontology-anything | 26 of 30 | 32 of 120 |
 
 **Neither wins.** The bar set in advance was fewer false facts *and* no more than 5 points behind on true ones. This project meets the first half only. It keeps out "might", "planned" and "no longer" statements, which make up all nine of the other tool's errors on the new set. It pays for that by leaving out one true fact in three. Those facts are often in the held list, where a person can approve them.
+
+The four later runs agree with each other, two on the same code as the first run and two after the ontology-file changes. All four turned round "The owner of client-file is Customer Data", which the first run got right. So the first result was one fact lucky, and the model does not answer the same way every time.
 
 Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its exact evidence check and `--check-direction`. Its authors use hosted models (Gemini 3 Flash and a decision model), not an 8B local one, so this says nothing about its published scores. The sentences are short, and the author of this project wrote them. Test C1 (its own benchmark and scorer) was not run.
 
@@ -27,6 +30,7 @@ Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its ex
 | Runs as | Managed service in three Regions (N. Virginia, Oregon, Ireland) | You run it, anywhere |
 | Connectors | Glue, Redshift, S3, DynamoDB, Aurora, and Confluence, SharePoint, Google Drive, Salesforce and more through Bedrock knowledge bases. Databricks and Snowflake in preview | Existing pgvector tables, Databricks, Snowflake, Postgres, SQLite, files. **No Confluence or SharePoint connector** |
 | Live data | Runs a read-only SQL query for the answer | Returns the definition and the table. **It does not run the query** |
+| Ontology in Git | Not described in the pages read here | One file per class or relation, checked in CI, with proposed files for new classes ([guide](./ontology_as_files.md)) |
 | Review | Every change is a changeset. A policy applies, holds or drops it. Console with review queue | Drafts, and stewards per domain. API and MCP only, **no review screen for concepts** |
 | Learns from use | Reads agent traces and proposes changes (preview) | Raises the priority of pages that answered questions no concept could |
 | Evaluation | Test sets with baselines in the console | Scripts |
@@ -53,7 +57,7 @@ Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its ex
 
 [This AWS project](https://github.com/aws/context-ontology-accelerator) (Apache 2.0, read at `5d3d4a9`, version 0.4.1) is the closest match in purpose. It drafts an ontology from tables and documents, a steward approves it, and agents use it over MCP.
 
-- **Ahead of this project:** formal reasoning (HermiT, SHACL checks), SQL answers through ontology mappings, governed metrics, a web interface, and an installer.
+- **Ahead of this project:** formal reasoning (HermiT). This project now checks SHACL rules for relations and properties and uses the class hierarchy, but runs no OWL reasoner. Also ahead: SQL answers through ontology mappings, governed metrics, a web interface, and an installer.
 - **Behind, or different:** access is granted per workspace. Its documentation describes no permissions per document. It runs entity extraction over the chunks of every ingested document. It needs an AWS account with Neptune, OpenSearch and Bedrock.
 
 ## NVIDIA Auto Ontology: not comparable

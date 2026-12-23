@@ -2103,6 +2103,7 @@ def compile_okf_bundle(
                     "okf_path": rel_path,
                     "domain_path": root_domain,
                     "zero_model_parsed": True,
+                    "ontology_definition": True,
                     "structured_entities": [],
                     "structured_triples": [],
                 },

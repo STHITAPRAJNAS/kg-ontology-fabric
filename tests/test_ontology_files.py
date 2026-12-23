@@ -472,3 +472,29 @@ async def test_the_rules_of_a_draft_class_do_not_fail_live_data() -> None:
     await _send(svc, _edit(PI, "status: stable", "status: draft"))
     ok, text = OWLSHACLCompiler.validate_abox_with_shacl(await svc.load_or_get_tbox(T), [_ent("w1", "Wire", currency="usd")], [])
     assert ok, text
+
+
+@pytest.mark.asyncio
+async def test_definition_files_are_not_evidence_for_new_classes() -> None:
+    svc = _svc()
+    await _send(svc, _edit("ontology/classes/employee.md", "# Employee\n", "# Employee\n\nThis ontology was developed by Acme Corporation for the knowledge graph.\n"))
+    known = set((await svc.load_or_get_tbox(T)).classes)
+    tbox, _ = await svc.induce_and_align_ontology(tenant_id=T)
+    assert set(tbox.classes) == known
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", ["initiatedBy", "InitiatedBy", "INITIATEDBY", "initiated by", "INITIATED_BY", "requested by", "requestedBy"])
+async def test_a_model_may_spell_a_relation_its_own_way(spelling: str) -> None:
+    assert (await _tbox()).resolve_predicate(spelling) == "INITIATED_BY"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", ["InitiatedBy", "INITIATEDBY"])
+async def test_a_build_does_not_add_a_second_spelling_of_a_known_relation(spelling: str) -> None:
+    from enterprise_kg_fabric.models import normalize_ontology_predicate
+    from enterprise_kg_fabric.ontology_inducer import _same_predicate
+
+    known = (await _tbox()).relations
+    assert _same_predicate(normalize_ontology_predicate(spelling), known) == "INITIATED_BY"
+    assert _same_predicate("INITIATED_FOR", known) == "INITIATED_FOR"
