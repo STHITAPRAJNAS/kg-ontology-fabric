@@ -383,3 +383,34 @@ async def test_a_confluence_source_on_postgres(monkeypatch: pytest.MonkeyPatch) 
         assert (await s.sources.sync(T, "wiki"))["added"] == 0
         await s.purge_tenant(T)
         assert await st.list_content_sources(T) == [] and await st.load_source_items(T, "wiki") == {} and await _acl(s) == {}
+
+
+@pytest.mark.asyncio
+async def test_keyword_search_ranks_by_rare_words_like_bm25() -> None:
+    from enterprise_kg_fabric.adapters.pgvector_store import _plan_lexemes
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    async with _Db() as db:
+        st = await db.app_store()
+        s = EnterpriseKGOntologyService(vector_store=st, canonical_embedding_dim=64)
+        docs = [f"The payment service team wrote payment service notes, payment service rules and payment service plans number {n}." for n in range(300)]
+        docs += ["Error zq7 appears in one short line about the service.", "The payment team."]
+        await s.ingest_raw_documents(
+            [RawDocumentInput(doc_id=f"d{i}", kb_id="kb", tenant_id="a", title="t", content=t, acl_groups=["group:x"] if i == 301 else ["public"]) for i, t in enumerate(docs)]
+        )
+        hits = await st.hybrid_search_chunks("a", "payment service team error zq7", [0.0] * 64, top_k=5)
+        # First in the keyword ranking (1.2 / 61): one rare word beats four common ones that repeat
+        assert next(h for h in hits if h.doc_id == "d300").rrf_score >= round(1.2 / 61, 5)
+        assert not [h for h in await st.hybrid_search_chunks("a", "the of and", [0.1] * 64, top_k=5) if "pg_tsvector_bm25" in h.retrieval_channels]
+        assert "d301" not in {h.doc_id for h in await st.hybrid_search_chunks("a", "payment team", [0.1] * 64, top_k=300, caller_acl_groups=["group:y"])}
+        for odd in ("it's 100% \\ 'quoted' | (a & b) !", "🙂", "a:b:*"):
+            await st.hybrid_search_chunks("a", odd, [0.1] * 64)
+        async with st._scoped_conn("b") as conn:
+            assert await conn.fetchval("SELECT count(*) FROM kg_lexeme_stats") == 0
+        await s.purge_tenant("a")
+        async with st._scoped_conn("a") as conn:
+            assert await conn.fetchval("SELECT count(*) FROM kg_lexeme_stats") == 0
+    plan = _plan_lexemes([("common", 900_000), ("usual", 200_000), ("rare", 40)], 1_000_000, 80.0, 30_000)
+    assert plan.candidates == "'rare'" and [t for t, _ in plan.terms] == ["'rare'", "'usual'", "'common'"]
+    assert "&" in _plan_lexemes([("common", 900_000), ("usual", 200_000)], 1_000_000, 80.0, 30_000).candidates
+    assert _plan_lexemes([], 10, 1.0, 5).candidates == ""

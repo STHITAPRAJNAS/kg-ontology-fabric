@@ -475,11 +475,13 @@ def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvi
         return OpenAIEmbeddingProvider(
             default_dim=default_dim,
             model_name=model_name or "text-embedding-3-small",
+            fallback_on_error=False,  # stand-in vectors in the index would spoil every later search
         )
     if provider == "bedrock":
         return BedrockEmbeddingProvider(
             default_dim=default_dim,
             model_name=model_name or "amazon.titan-embed-text-v2:0",
+            fallback_on_error=False,  # stand-in vectors in the index would spoil every later search
         )
     if provider == "ollama":
         return OllamaEmbeddingProvider(
@@ -490,6 +492,7 @@ def create_embedding_provider_from_env(default_dim: int = 256) -> EmbeddingProvi
         return SentenceTransformerEmbeddingProvider(
             default_dim=default_dim,
             model_name=model_name or "all-MiniLM-L6-v2",
+            fallback_on_error=False,  # stand-in vectors in the index would spoil every later search
         )
     if provider in ("hash", "default", ""):
         return SemanticFeatureHashEmbeddingProvider(default_dim=default_dim)

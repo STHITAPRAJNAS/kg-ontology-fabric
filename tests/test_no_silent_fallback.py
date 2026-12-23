@@ -203,3 +203,17 @@ async def test_one_broken_kb_is_reported() -> None:
 
     bld = await svc.build_or_update_knowledge_graph(tenant_id="t_sync", incremental=True)
     assert "kb_broken_a" in bld.hydration_failures
+
+
+def test_a_chosen_embedding_model_that_fails_is_an_error(monkeypatch) -> None:
+    import pytest
+
+    from enterprise_kg_fabric.vector_clustering import create_embedding_provider_from_env
+
+    for name in ("sentence_transformers", "openai", "bedrock"):
+        monkeypatch.setenv("KG_FABRIC_EMBEDDING_PROVIDER", name)
+        monkeypatch.setenv("KG_FABRIC_EMBEDDING_MODEL", "no/such-model")
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        with pytest.raises(Exception):
+            create_embedding_provider_from_env(64).embed_batch(["text"])

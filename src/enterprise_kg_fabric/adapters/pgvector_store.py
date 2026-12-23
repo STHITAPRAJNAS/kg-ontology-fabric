@@ -4,10 +4,12 @@ import asyncio
 import fnmatch
 import json
 import logging
+import math
 import os
 import re
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Sequence
 
@@ -55,6 +57,8 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_warehouse_connectors",
     "kg_content_sources",
     "kg_source_items",
+    "kg_lexeme_stats",
+    "kg_search_stats",
     "kg_ontology_proposals",
     "kg_build_sagas",
     "kg_held_facts",
@@ -68,6 +72,37 @@ _FORBIDDEN_LEGACY_TABLES = {
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _LexicalPlan:
+    terms: list[tuple[str, float]]  # the word as a tsquery, and its weight
+    candidates: str  # tsquery that finds the chunks to score
+    avg_len: float
+
+
+def _plan_lexemes(words: Sequence[tuple[str, float]], chunks: float, avg_len: float, max_candidates: int) -> _LexicalPlan:
+    """
+    BM25 weights, and a cheap way to find candidates. Scoring every chunk that holds a common word would
+    read most of a large table, so the rarest words are looked up while their chunks stay under
+    `max_candidates`. If even the rarest word is common, chunks that hold two of the rarest are read.
+    """
+    def lit(word: str) -> str:
+        return "'" + word.replace("\\", "\\\\").replace("'", "''") + "'"
+
+    ranked = sorted(((w, min(max(df, 1.0), chunks)) for w, df in words), key=lambda x: (x[1], x[0]))[:64]
+    terms = [(lit(w), math.log(1.0 + (chunks - df + 0.5) / (df + 0.5))) for w, df in ranked]
+    picked: list[str] = []
+    total = 0.0
+    for w, df in ranked:
+        if picked and total + df > max_candidates:
+            break
+        picked.append(lit(w))
+        total += df
+    if total > max_candidates and len(ranked) > 1:
+        rarest = [lit(w) for w, _ in ranked[:4]]
+        picked = [f"({a} & {b})" for i, a in enumerate(rarest) for b in rarest[i + 1 :]]
+    return _LexicalPlan(terms, " | ".join(picked), max(1.0, avg_len))
 
 
 def _citation_fields(metadata: Any) -> dict[str, Any]:
@@ -446,6 +481,22 @@ CREATE TABLE IF NOT EXISTS kg_source_items (
     PRIMARY KEY (tenant_id, source_id, item_id)
 );
 
+-- How common each word is, for BM25. Estimated from a sample, so words seen once are left out
+CREATE TABLE IF NOT EXISTS kg_lexeme_stats (
+    tenant_id TEXT NOT NULL,
+    lexeme TEXT NOT NULL,
+    df REAL NOT NULL,
+    PRIMARY KEY (tenant_id, lexeme)
+);
+
+CREATE TABLE IF NOT EXISTS kg_search_stats (
+    tenant_id TEXT PRIMARY KEY,
+    chunks BIGINT NOT NULL,
+    avg_len REAL NOT NULL,
+    rare_df REAL NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS kg_community_summaries (
     tenant_id TEXT NOT NULL,
     community_id TEXT NOT NULL,
@@ -615,6 +666,10 @@ ALTER TABLE kg_sync_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_lexeme_stats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_lexeme_stats FORCE ROW LEVEL SECURITY;
+ALTER TABLE kg_search_stats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_search_stats FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_content_sources ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_content_sources FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_source_items ENABLE ROW LEVEL SECURITY;
@@ -757,6 +812,28 @@ CREATE POLICY rls_warehouse_connectors_tenant ON kg_warehouse_connectors
 
 DROP POLICY IF EXISTS rls_content_sources_tenant ON kg_content_sources;
 CREATE POLICY rls_content_sources_tenant ON kg_content_sources
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_lexeme_stats_tenant ON kg_lexeme_stats;
+CREATE POLICY rls_lexeme_stats_tenant ON kg_lexeme_stats
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_search_stats_tenant ON kg_search_stats;
+CREATE POLICY rls_search_stats_tenant ON kg_search_stats
     USING (
         current_setting('app.current_tenant_id', true) = '*'
         OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
@@ -2860,6 +2937,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._pool: Any = None
         self._alias_pools: dict[str, Any] = {}
         self._advisory_lock_conns: dict[int, Any] = {}
+        self._lex_refreshing: set[str] = set()
+        self._lex_tasks: set[asyncio.Task[Any]] = set()
         self._source_id_types: dict[str, str] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
         self.source_search_failures_total = 0
@@ -3510,6 +3589,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_source_items WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_lexeme_stats WHERE tenant_id = $1", tenant_id)
+            await conn.execute("DELETE FROM kg_search_stats WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_content_sources WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_ontology_proposals WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_build_sagas WHERE tenant_id = $1", tenant_id)
@@ -5559,6 +5640,80 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 )
             )
 
+    # ---- BM25 -------------------------------------------------------------------------
+
+    _LEX_SAMPLE = 50_000
+    _LEX_CANDIDATES = 30_000
+    _LEX_MAX_AGE_SEC = 3600.0
+
+    async def refresh_search_stats(self, tenant_id: str) -> None:
+        """
+        Estimates how many chunks of the tenant hold each word, from up to 50,000 chunks. Words are
+        counted over all chunks, also those a caller may not see. That shifts scores a little and shows
+        no text.
+        """
+        async with self._scoped_conn(tenant_id) as conn:
+            if not await conn.fetchval("SELECT pg_try_advisory_xact_lock(hashtext('kg_search_stats:' || $1))", tenant_id):
+                return  # another process does it now
+            await conn.execute("SET LOCAL statement_timeout = 0")
+            total = int(await conn.fetchval("SELECT count(*) FROM unified_rag_chunks WHERE tenant_id = $1", tenant_id) or 0)
+            whole = int(await conn.fetchval("SELECT greatest(reltuples, 0)::bigint FROM pg_class WHERE oid = 'unified_rag_chunks'::regclass") or 0)
+            pct = 100.0 if total <= self._LEX_SAMPLE else max(0.01, 100.0 * self._LEX_SAMPLE / total)
+            sample = f"TABLESAMPLE SYSTEM ({pct:.4f}) REPEATABLE (7)" if pct < 100 and whole > self._LEX_SAMPLE else ""
+            owner = tenant_id.replace("'", "''")  # ts_stat takes a statement as text, not parameters
+            text_sql = f"SELECT tsv FROM unified_rag_chunks {sample} WHERE tenant_id = '{owner}'"
+            head = await conn.fetchrow(f"SELECT count(*) AS n, avg(length(tsv))::float8 AS avg_len FROM ({text_sql}) s")
+            seen, avg_len = int(head["n"]), float(head["avg_len"] or 1.0)
+            scale = total / seen if seen else 1.0
+            await conn.execute("DELETE FROM kg_lexeme_stats WHERE tenant_id = $1", tenant_id)
+            await conn.execute(
+                "INSERT INTO kg_lexeme_stats (tenant_id, lexeme, df) "
+                "SELECT $1, word, ndoc * $2::float8 FROM ts_stat($3) WHERE ndoc > 1 AND length(word) <= 200",
+                tenant_id, scale, text_sql,
+            )
+            await conn.execute(
+                "INSERT INTO kg_search_stats (tenant_id, chunks, avg_len, rare_df, updated_at) VALUES ($1, $2, $3, $4, NOW()) "
+                "ON CONFLICT (tenant_id) DO UPDATE SET chunks = EXCLUDED.chunks, avg_len = EXCLUDED.avg_len, "
+                "rare_df = EXCLUDED.rare_df, updated_at = NOW()",
+                tenant_id, total, max(1.0, avg_len), scale,
+            )
+
+    async def _lexical_plan(self, tenant_id: str, query_text: str) -> _LexicalPlan:
+        """The words of the question with their weights, and which of them to look up."""
+        for last_try in (False, True):
+            async with self._scoped_conn(tenant_id) as conn:
+                meta = await conn.fetchrow(
+                    "SELECT chunks, avg_len, rare_df, extract(epoch FROM NOW() - updated_at)::float8 AS age "
+                    "FROM kg_search_stats WHERE tenant_id = $1", tenant_id,
+                )
+                rows = await conn.fetch(
+                    "SELECT t.lexeme, s.df FROM unnest(to_tsvector('english', $2)) AS t "
+                    "LEFT JOIN kg_lexeme_stats s ON s.tenant_id = $1 AND s.lexeme = t.lexeme",
+                    tenant_id, query_text[:4000],
+                )
+            if meta is not None or last_try:
+                break
+            await self.refresh_search_stats(tenant_id)
+        if meta is not None and meta["age"] > self._LEX_MAX_AGE_SEC and tenant_id not in self._lex_refreshing:
+            self._lex_refreshing.add(tenant_id)
+            task = asyncio.create_task(self._refresh_stats_quietly(tenant_id))
+            self._lex_tasks.add(task)
+            task.add_done_callback(self._lex_tasks.discard)
+        n = max(1.0, float(meta["chunks"]) if meta is not None else 1.0)
+        rare = float(meta["rare_df"]) if meta is not None else 1.0
+        return _plan_lexemes(
+            [(r["lexeme"], float(r["df"]) if r["df"] is not None else rare) for r in rows], n,
+            float(meta["avg_len"]) if meta is not None else 100.0, self._LEX_CANDIDATES,
+        )
+
+    async def _refresh_stats_quietly(self, tenant_id: str) -> None:
+        try:
+            await self.refresh_search_stats(tenant_id)
+        except Exception as exc:  # the old numbers are good enough until the next try
+            logger.warning("Word statistics of tenant %s could not be refreshed: %s", tenant_id, exc)
+        finally:
+            self._lex_refreshing.discard(tenant_id)
+
     async def hybrid_search_chunks(
         self,
         tenant_id: str,
@@ -5573,14 +5728,12 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         vec_str = "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]"
         tids = _read_tenant_ids(tenant_id, include_shared)
         dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
+        lex = await self._lexical_plan(tenant_id, query_text)
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
                 """
-                WITH q_ts AS (
-                    SELECT CASE
-                        WHEN plainto_tsquery('english', $3)::text = '' THEN plainto_tsquery('english', $3)
-                        ELSE replace(plainto_tsquery('english', $3)::text, ' & ', ' | ')::tsquery
-                    END AS tsq
+                WITH terms AS MATERIALIZED (
+                    SELECT q::tsquery AS q, idf FROM unnest($10::text[], $11::float8[]) AS t(q, idf)
                 ),
                 dense AS (
                     SELECT chunk_id, kb_id, domain_tag, doc_id, text, acl_groups, metadata,
@@ -5598,12 +5751,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     ORDER BY canonical_embedding <=> $2::vector
                     LIMIT $4
                 ),
-                lexical AS (
-                    SELECT c.chunk_id, c.kb_id, c.domain_tag, c.doc_id, c.text, c.acl_groups, c.metadata,
-                           ROW_NUMBER() OVER (ORDER BY ts_rank_cd(c.tsv, q_ts.tsq) DESC) AS lex_rank
+                -- Candidates hold at least one of the rarer words. All words count in the score.
+                cand AS MATERIALIZED (
+                    SELECT c.chunk_id, c.tsv
                     FROM unified_rag_chunks c
-                    CROSS JOIN q_ts
-                    WHERE c.tenant_id = ANY($1::text[])
+                    WHERE $3::text <> ''
+                      AND c.tsv @@ $3::text::tsquery
+                      AND c.tenant_id = ANY($1::text[])
                       AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
                       AND (
                             $6::text[] IS NULL
@@ -5611,10 +5765,23 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             OR lower(c.domain_tag) LIKE ANY($9::text[])
                       )
                       AND ($8::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $8::text[])
-                      AND q_ts.tsq::text <> ''
-                      AND c.tsv @@ q_ts.tsq
-                    ORDER BY ts_rank_cd(c.tsv, q_ts.tsq) DESC
+                ),
+                best AS (
+                    -- With equal weights, ts_rank_cd of a single word is the number of times it occurs
+                    SELECT cand.chunk_id,
+                           sum(t.idf * x.tf * 2.2 / (x.tf + 1.2 * (0.25 + 0.75 * length(cand.tsv) / $12::float8))) AS score
+                    FROM cand
+                    CROSS JOIN terms t
+                    CROSS JOIN LATERAL (SELECT ts_rank_cd('{1,1,1,1}', cand.tsv, t.q)::float8 AS tf) x
+                    WHERE x.tf > 0
+                    GROUP BY cand.chunk_id
+                    ORDER BY score DESC, cand.chunk_id
                     LIMIT $4
+                ),
+                lexical AS (
+                    SELECT c.chunk_id, c.kb_id, c.domain_tag, c.doc_id, c.text, c.acl_groups, c.metadata,
+                           ROW_NUMBER() OVER (ORDER BY best.score DESC, c.chunk_id) AS lex_rank
+                    FROM best JOIN unified_rag_chunks c USING (chunk_id)
                 ),
                 fused AS (
                     SELECT COALESCE(d.chunk_id, l.chunk_id) AS chunk_id,
@@ -5637,13 +5804,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 """,
                 tids,
                 vec_str,
-                query_text,
+                lex.candidates,
                 max(top_k * 4, 25),
                 kb_filter,
                 dom_exact,
                 top_k,
                 list(caller_acl_groups) if caller_acl_groups is not None else None,
                 dom_prefixes,
+                [q for q, _ in lex.terms],
+                [idf for _, idf in lex.terms],
+                lex.avg_len,
             )
             caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
             results: list[RetrievedChunkContext] = []
