@@ -151,3 +151,31 @@ async def test_page_selection_store_persistence_abac_and_deletion_cascades() -> 
     # Tenant purge cascades to kg_page_selection
     await svc.vector_store.purge_tenant("t_sel")
     assert await svc.vector_store.list_page_selections("t_sel") == []
+
+
+def _titled(kb: str, pid: str, title: str, score: float, kind: PageKind = PageKind.POLICY) -> tuple[PageRecord, PageScore]:
+    rec, sc = _make_page_and_score(kb, pid, space=kb, score=score, kind=kind)
+    rec.title = title
+    return rec, sc
+
+
+def test_other_team_page_on_a_selected_topic_is_pulled_in_within_the_budget() -> None:
+    rows = [_titled("kb_a", f"a{i}", f"Topic number{i} Policy", 0.9 - i / 1000) for i in range(100)]
+    rows.append(_titled("kb_a", "refund", "Late Refund Window Policy", 0.95))
+    rows.append(_titled("kb_a", "own", "Notes on the late refund window", 0.05, PageKind.OTHER))
+    rows += [_titled("kb_b", f"b{i}", f"Subject label{i} Policy", 0.8 - i / 1000) for i in range(100)]
+    rows.append(_titled("kb_b", "other", "Before you touch the late refund window", 0.05, PageKind.OTHER))
+    pages, scores = [r for r, _ in rows], [s for _, s in rows]
+    out = {s.page_id: s for s in select_pages(scores, pages=pages, fraction=0.10, exploration=0.0)}
+    assert out["other"].status == SelectionStatus.SELECTED
+    assert any("same topic as a selected page" in r for r in out["other"].reasons)
+    assert out["own"].status == SelectionStatus.DEFERRED, "only pages of another source can disagree across teams"
+    assert sum(s.status == SelectionStatus.SELECTED for s in out.values()) == 21, "the budget does not grow"
+
+
+def test_common_title_words_do_not_pull_in_pages() -> None:
+    rows = [_titled("kb_a", "g", "Release Notes", 0.95, PageKind.DEFINITION)]
+    rows += [_titled("kb_a", f"a{i}", f"Topic number{i} Policy", 0.9 - i / 1000) for i in range(60)]
+    rows += [_titled("kb_b", f"r{i}", f"Release notes week{i}", 0.05, PageKind.OTHER) for i in range(20)]
+    out = select_pages([s for _, s in rows], pages=[r for r, _ in rows], fraction=0.2, exploration=0.0, min_per_space=0)
+    assert not any(s.kb_id == "kb_b" and s.status == SelectionStatus.SELECTED for s in out)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any
@@ -37,6 +38,56 @@ class PageSelection(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
+# Words that say what a page is, not what it is about
+_FORM_WORDS = frozenset(
+    "a an and definition for glossary guide how kpi metric of overview page policy procedure "
+    "process runbook standard the to".split()
+)
+# A topic that more other pages mention than this is a common phrase, not one concept
+_MAX_COUNTERPARTS = 5
+_MAX_TOPIC_WORDS = 6
+
+
+def _title_words(title: str) -> list[str]:
+    return [w for w in re.findall(r"\w+", title.lower()) if w not in _FORM_WORDS]
+
+
+def _counterparts(
+    chosen: Sequence[PageScore],
+    pool: Sequence[PageScore],
+    page_lookup: Mapping[tuple[str, str], PageRecord],
+) -> list[PageScore]:
+    """
+    Pages of other sources whose title holds the full topic of a chosen page. Two teams that define
+    one thing differently are only noticed when both pages are read, and the second page often has a
+    plain title and a low score.
+    """
+    topics: dict[tuple[str, ...], set[str]] = {}
+    for s in chosen:
+        rec = page_lookup.get((s.kb_id, s.page_id))
+        words = tuple(_title_words(rec.title)) if rec is not None and s.kind != PageKind.OTHER else ()
+        if 2 <= len(words) <= _MAX_TOPIC_WORDS:
+            topics.setdefault(words, set()).add(s.kb_id)
+    found: dict[tuple[str, ...], list[PageScore]] = {}
+    for s in pool:
+        rec = page_lookup.get((s.kb_id, s.page_id))
+        if rec is None:
+            continue
+        words = _title_words(rec.title)
+        grams = {
+            tuple(words[i : i + n])
+            for n in range(2, _MAX_TOPIC_WORDS + 1)
+            for i in range(len(words) - n + 1)
+        }
+        for g in grams & topics.keys():
+            if topics[g] - {s.kb_id}:
+                found.setdefault(g, []).append(s)
+    hits = {
+        (s.kb_id, s.page_id): s for group in found.values() if len(group) <= _MAX_COUNTERPARTS for s in group
+    }
+    return sorted(hits.values(), key=lambda s: (-s.score, s.kb_id, s.page_id))
+
+
 def select_pages(
     scores: Sequence[PageScore],
     *,
@@ -52,7 +103,8 @@ def select_pages(
       1. Rejects near-duplicates (`duplicate_of is not None`).
       2. Guarantees every space up to `min_per_space` top-scoring eligible (`kind != SKIP`) pages
          (subject only to an explicit `max_pages` ceiling if smaller).
-      3. Fills remaining main slots by global descending score.
+      3. Fills remaining main slots by global descending score. Up to a tenth of the main slots go to
+         pages of other sources on the same topic as a page chosen so far.
       4. Reserves `exploration` (default 5%) of total slots for a seeded random sample of
          unselected non-duplicate pages (including `SKIP` pages).
       5. Marks remaining eligible pages `DEFERRED` (not failed) so later runs can pick them up.
@@ -150,14 +202,21 @@ def select_pages(
             if len(selected_keys) >= main_slots:
                 break
 
-    # 3. Global top-score fill up to `main_slots`
-    for cand in eligible:
-        if len(selected_keys) >= main_slots:
-            break
-        ckey = (cand.kb_id, cand.page_id)
-        if ckey not in selected_keys:
-            selected_keys.add(ckey)
-            selected_reasons[ckey] = "top global score"
+    # 3. Global top-score fill up to `main_slots`, with room for the other side of chosen topics
+    def _fill(candidates: Sequence[PageScore], limit: int, reason: str) -> None:
+        for cand in candidates:
+            if len(selected_keys) >= limit:
+                return
+            ckey = (cand.kb_id, cand.page_id)
+            if ckey not in selected_keys:
+                selected_keys.add(ckey)
+                selected_reasons[ckey] = reason
+
+    _fill(eligible, main_slots - main_slots // 10, "top global score")
+    chosen = [s for s in eligible if (s.kb_id, s.page_id) in selected_keys]
+    rest = [s for s in eligible if (s.kb_id, s.page_id) not in selected_keys]
+    _fill(_counterparts(chosen, rest, page_lookup), main_slots, "same topic as a selected page of another source")
+    _fill(eligible, main_slots, "top global score")
 
     # 4. Exploration sample from unselected non-duplicate pages (sorted by ID for input-order invariance)
     exploration_pool = sorted(
