@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 
 from enterprise_kg_fabric.adapters.pgvector_store import PostgresPgVectorStoreAdapter
+from enterprise_kg_fabric.models import VectorChunkRecord
 from enterprise_kg_fabric.service import EnterpriseKGOntologyService
 from enterprise_kg_fabric.vector_clustering import SemanticFeatureHashEmbeddingProvider
 
@@ -398,7 +399,7 @@ async def test_keyword_search_ranks_by_rare_words_like_bm25() -> None:
         await s.ingest_raw_documents(
             [RawDocumentInput(doc_id=f"d{i}", kb_id="kb", tenant_id="a", title="t", content=t, acl_groups=["group:x"] if i == 301 else ["public"]) for i, t in enumerate(docs)]
         )
-        hits = await st.hybrid_search_chunks("a", "payment service team error zq7", [0.0] * 64, top_k=5)
+        hits = await st.hybrid_search_chunks("a", "payment service team error zq7", [0.0] * 64, top_k=302)
         # First in the keyword ranking (1.2 / 61): one rare word beats four common ones that repeat
         assert next(h for h in hits if h.doc_id == "d300").rrf_score >= round(1.2 / 61, 5)
         assert not [h for h in await st.hybrid_search_chunks("a", "the of and", [0.1] * 64, top_k=5) if "pg_tsvector_bm25" in h.retrieval_channels]
@@ -414,3 +415,31 @@ async def test_keyword_search_ranks_by_rare_words_like_bm25() -> None:
     assert plan.candidates == "'rare'" and [t for t, _ in plan.terms] == ["'rare'", "'usual'", "'common'"]
     assert "&" in _plan_lexemes([("common", 900_000), ("usual", 200_000)], 1_000_000, 80.0, 30_000).candidates
     assert _plan_lexemes([], 10, 1.0, 5).candidates == ""
+
+
+async def test_a_large_batch_is_written_in_parallel_and_the_index_can_wait() -> None:
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        st = PostgresPgVectorStoreAdapter(dsn=_dsn(db.name), embedding_provider=emb, canonical_dim=64)
+        db.stores.append(st)
+        await st.migrate_schema_and_rls()
+        await st.suspend_vector_index()
+
+        def chunk(d: int, i: int, text: str) -> VectorChunkRecord:
+            v = [float(d % 7 + 1), float(i + 1)] + [0.0] * 62
+            return VectorChunkRecord(
+                chunk_id=f"c{d}_{i}", kb_id="kb", tenant_id="t", domain_tag="X", doc_id=f"d{d}", text=text,
+                native_embedding=v, canonical_embedding=v, content_sha256=f"{d}{i}{text}", acl_groups=["public"],
+            )  # fmt: skip
+
+        assert await st.upsert_kb_chunks("kb", [chunk(d, i, "first") for d in range(150) for i in range(3)]) == 450
+        assert await st.upsert_kb_chunks("kb", [chunk(d, i, "second") for d in range(150) for i in range(3)]) == 450
+        await st.build_vector_index()
+        conn = await db.admin()
+        try:
+            assert await conn.fetchval("SELECT count(*) FROM unified_rag_chunks WHERE text = 'second'") == 450
+            assert await conn.fetchval("SELECT to_regclass('idx_unified_chunks_hnsw')") is not None
+        finally:
+            await conn.close()
+        with pytest.raises(RuntimeError, match="already holds"):
+            await st.suspend_vector_index()

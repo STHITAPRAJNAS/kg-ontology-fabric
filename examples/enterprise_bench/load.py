@@ -15,6 +15,7 @@ import os
 import random
 import time
 from pathlib import Path
+from typing import Any
 
 T = "bench"
 
@@ -23,6 +24,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bench", type=Path, required=True)
     ap.add_argument("--docs", type=int, default=5000)
+    ap.add_argument("--index-last", action="store_true", help="build the vector index once, after the load")
     ap.add_argument("--out", type=Path, default=Path("bench_load.json"))
     a = ap.parse_args()
     root = (a.bench / "generated_data" / "sources").resolve()
@@ -47,7 +49,9 @@ async def main() -> int:
     svc = EnterpriseKGOntologyService.from_env()
     if hasattr(svc.vector_store, "migrate_schema_and_rls"):
         await svc.vector_store.migrate_schema_and_rls()
-    report = {"documents": len(take), "sources": {}}
+    if a.index_last:
+        await svc.vector_store.suspend_vector_index()  # type: ignore[attr-defined]
+    report: dict[str, Any] = {"documents": len(take), "sources": {}}
     t0 = time.perf_counter()
     for kind in sorted(p.name for p in root.iterdir() if p.is_dir()):
         await svc.sources.register(
@@ -60,6 +64,9 @@ async def main() -> int:
         r = await svc.sources.sync(T, kind)
         report["sources"][kind] = {"added": r["added"], "failed": r["failed_count"], "skipped": r["skipped"], "seconds": round(time.perf_counter() - t)}
         print(kind, report["sources"][kind], flush=True)
+    report["load_seconds"] = round(time.perf_counter() - t0)
+    if a.index_last:
+        await svc.vector_store.build_vector_index()  # type: ignore[attr-defined]
     report["seconds"] = round(time.perf_counter() - t0)
     print({k: v for k, v in report.items() if k != "sources"})
     a.out.write_text(json.dumps(report, indent=1), encoding="utf-8")

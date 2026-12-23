@@ -15,6 +15,6 @@
   "multihop_2hop_compliance_discovery_verified": true,
   "incremental_watermark_skip_ratio": 0.999,
   "bottom_up_emergent_ontology_promotion_verified": true,
-  "w3c_owl_shacl_turtle_bytes": 6936,
+  "w3c_owl_shacl_turtle_bytes": 7015,
   "shacl_conformance_passed": true
 }

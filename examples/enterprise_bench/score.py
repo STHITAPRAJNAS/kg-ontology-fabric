@@ -35,7 +35,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bench", type=Path, required=True)
     ap.add_argument("--ways", default="hybrid,context,bm25")
-    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--every", type=int, default=1, help="only every n-th question")
     ap.add_argument("--out", type=Path, default=Path("bench_score.json"))
     a = ap.parse_args()
     from enterprise_kg_fabric.models import ChunkSearchRequest
@@ -43,7 +43,7 @@ async def main() -> int:
     from enterprise_kg_fabric.services.context_service import ContextRequest
 
     qs = [json.loads(x) for x in (a.bench / "questions.jsonl").open(encoding="utf-8")]
-    qs = [q for q in qs if q["expected_doc_ids"]][: a.limit or None]
+    qs = [q for q in qs if q["expected_doc_ids"]][:: a.every]
     svc = EnterpriseKGOntologyService.from_env()
 
     async def hybrid(q: str) -> list[str]:

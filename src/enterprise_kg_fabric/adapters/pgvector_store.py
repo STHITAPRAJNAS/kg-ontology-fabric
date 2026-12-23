@@ -290,6 +290,13 @@ def validate_legacy_table_access(
             )
 
 
+VECTOR_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_hnsw
+    ON unified_rag_chunks USING hnsw (canonical_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+"""
+
+
 def get_production_pgvector_ddl(canonical_dim: int = 256) -> str:
     """
     Production PostgreSQL 16+ & pgvector 0.7+ DDL for Multi-KB Federation,
@@ -2937,6 +2944,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._pool: Any = None
         self._alias_pools: dict[str, Any] = {}
         self._advisory_lock_conns: dict[int, Any] = {}
+        self.write_parallel = max(1, min(16, int(os.getenv("KG_FABRIC_WRITE_PARALLEL", "4"))))
         self._lex_refreshing: set[str] = set()
         self._lex_tasks: set[asyncio.Task[Any]] = set()
         self._source_id_types: dict[str, str] = {}
@@ -3015,6 +3023,27 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
             if app_role_name:
                 await conn.execute(get_rls_app_role_ddl(app_role_name, app_role_password))
+
+    async def suspend_vector_index(self) -> None:
+        """
+        For the first load of an empty database: writing is many times faster, and the index is built once
+        at the end with `build_vector_index`. Until then vector searches read the whole table.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM unified_rag_chunks)"):
+                raise RuntimeError("The database already holds chunks. Dropping its vector index would slow every search.")
+            await conn.execute("DROP INDEX IF EXISTS idx_unified_chunks_hnsw")
+
+    async def build_vector_index(self) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("SET statement_timeout = 0")
+            try:
+                await conn.execute(VECTOR_INDEX_SQL, timeout=None)
+                await conn.execute("ANALYZE unified_rag_chunks", timeout=None)
+            finally:
+                await conn.execute("RESET statement_timeout")
 
     async def try_acquire_advisory_lock(self, lock_key: int) -> bool:
         pool = await self._get_pool()
@@ -4414,25 +4443,44 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     json.dumps(meta_copy),
                 )
             )
-        for t_id, rows_to_insert in by_tenant.items():
+        sql = """
+            INSERT INTO unified_rag_chunks (
+                chunk_id, kb_id, tenant_id, domain_tag, doc_id, text,
+                content_sha256, canonical_embedding, section_path, acl_groups, metadata
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::vector,$9,$10::jsonb,$11::jsonb)
+            ON CONFLICT (chunk_id) DO UPDATE SET
+                text = EXCLUDED.text,
+                content_sha256 = EXCLUDED.content_sha256,
+                canonical_embedding = EXCLUDED.canonical_embedding,
+                acl_groups = EXCLUDED.acl_groups,
+                metadata = EXCLUDED.metadata,
+                updated_at = NOW()
+            WHERE unified_rag_chunks.tenant_id = EXCLUDED.tenant_id
+        """
+
+        async def write(t_id: str, rows: list[tuple[Any, ...]]) -> None:
             async with self._scoped_conn(t_id) as conn:
-                await conn.executemany(
-                    """
-                    INSERT INTO unified_rag_chunks (
-                        chunk_id, kb_id, tenant_id, domain_tag, doc_id, text,
-                        content_sha256, canonical_embedding, section_path, acl_groups, metadata
-                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::vector,$9,$10::jsonb,$11::jsonb)
-                    ON CONFLICT (chunk_id) DO UPDATE SET
-                        text = EXCLUDED.text,
-                        content_sha256 = EXCLUDED.content_sha256,
-                        canonical_embedding = EXCLUDED.canonical_embedding,
-                        acl_groups = EXCLUDED.acl_groups,
-                        metadata = EXCLUDED.metadata,
-                        updated_at = NOW()
-                    WHERE unified_rag_chunks.tenant_id = EXCLUDED.tenant_id
-                    """,
-                    rows_to_insert,
-                )
+                await conn.executemany(sql, rows)
+
+        for t_id, rows in by_tenant.items():
+            if len(rows) <= 200:
+                await write(t_id, rows)
+                continue
+            # Most of the time goes into the vector index, which several connections can fill at once.
+            # Sorted and split by document: no two connections write the same row, or half a document.
+            rows.sort(key=lambda r: (r[4], r[0]))
+            size = -(-len(rows) // self.write_parallel)
+            cuts = [0]
+            while cuts[-1] < len(rows):
+                end = min(cuts[-1] + size, len(rows))
+                while end < len(rows) and rows[end][4] == rows[end - 1][4]:
+                    end += 1
+                cuts.append(end)
+            # wait for all of them, so that no write is still running when the caller sees the error
+            done = await asyncio.gather(*(write(t_id, rows[i:j]) for i, j in zip(cuts, cuts[1:])), return_exceptions=True)
+            for r in done:
+                if isinstance(r, BaseException):
+                    raise r
         return len(chunks)
 
     async def fetch_kb_chunks(
