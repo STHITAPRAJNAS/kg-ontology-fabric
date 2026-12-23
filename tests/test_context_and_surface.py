@@ -1,0 +1,212 @@
+"""get_context, and the promise that REST and MCP offer the same."""
+from __future__ import annotations
+
+import pytest
+from test_concept_data_pointers import _built
+from test_concept_first_flow import PAY_TEXT, RISK_TEXT, T, _service
+from test_unfinished_work import T as T2
+
+from enterprise_kg_fabric.api import create_kg_fabric_app
+from enterprise_kg_fabric.auth import AuthPrincipal, reset_current_principal, set_current_principal
+from enterprise_kg_fabric.mcp_server import KGFabricMcpServer, create_fastmcp_server
+from enterprise_kg_fabric.models import KGEntityNode, KGRelationEdge, OntologyStatus, UpperOntologyCategory
+from enterprise_kg_fabric.services.context_service import ContextRequest
+from enterprise_kg_fabric.surface import MCP_FOR_ROUTE, MCP_RESOURCE_FOR_ROUTE, REST_ONLY, REVIEW_TOOLS
+
+ALL = ("pay", "risk", "public")
+
+
+async def _ctx(svc, q: str, acl: tuple[str, ...] = ALL, tenant: str = T, **kw):
+    return await svc.get_context(ContextRequest(tenant_id=tenant, query=q, caller_acl_groups=list(acl), **kw))
+
+
+@pytest.mark.asyncio
+async def test_a_question_about_a_concept_returns_cited_definitions_and_both_sides() -> None:
+    svc = await _service()
+    p = await _ctx(svc, "What is settled volume?")
+    assert p.answerable and {i.text for i in p.items} == {PAY_TEXT, RISK_TEXT} and len(p.conflicts) == 1
+    assert all(i.sources[0].url for i in p.items) and "disagree" in p.text and "[1]" in p.text
+    mine = await _ctx(svc, "What is settled volume?", ("pay", "public"))
+    assert [i.text for i in mine.items] == [PAY_TEXT] and not mine.conflicts
+    assert "risk" not in mine.model_dump_json().lower().replace("reversals", "")
+
+
+@pytest.mark.asyncio
+async def test_drafts_can_be_left_out() -> None:
+    p = await _ctx(await _service(), "What is settled volume?", include_drafts=False)
+    assert [i.text for i in p.items] == [PAY_TEXT] and not p.conflicts and "disagree" not in p.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concepts", [True, False])
+async def test_too_little_evidence_is_said_and_not_filled_up(concepts: bool) -> None:
+    p = await _ctx(await _service(concepts), "What is the dividend policy of the Oslo branch?")
+    assert not p.answerable and p.reason == "insufficient_evidence" and not p.items and not p.tables
+    assert "not enough evidence" in p.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concepts", [True, False])
+async def test_facts_are_returned_with_their_source(concepts: bool) -> None:
+    p = await _ctx(await _service(concepts), "What does settlement-engine depend on?")
+    fact = next(i for i in p.items if i.kind == "fact")
+    assert fact.text == "settlement-engine DEPENDS_ON ledger-db" and fact.sources[0].kb_id == "kb1" and p.knowledge_bases == ["kb1"]
+
+
+@pytest.mark.asyncio
+async def test_wide_adds_related_facts_to_a_definition() -> None:
+    svc = await _service()
+    q = "What is the settlement engine?"
+    assert {i.kind for i in (await _ctx(svc, q)).items} == {"definition"}
+    assert {"definition", "fact"} <= {i.kind for i in (await _ctx(svc, q, depth="wide")).items}
+
+
+@pytest.mark.asyncio
+async def test_the_pack_stays_within_the_limit_and_says_what_it_dropped() -> None:
+    from test_concept_first_flow import _concept
+
+    svc = await _service()
+    big = _concept("finance/payments", "Chargeback", "First rule.", ["public"])
+    claim = big.sections[0].claims[0]
+    big.sections[0].claims = [claim.model_copy(update={"text": f"Rule {i}: " + "word " * 40}) for i in range(60)]
+    await svc.vector_store.save_concepts([big])
+    p = await _ctx(svc, "What is chargeback?", max_tokens=500)
+    assert p.approx_tokens <= 500 and len(p.items) + p.left_out == 60 and p.items and [i.ref for i in p.items] == list(range(1, len(p.items) + 1))
+
+
+@pytest.mark.asyncio
+async def test_tables_are_pointers_and_hidden_ones_are_not_mentioned() -> None:
+    svc = await _built(("sales.gold.refunds", ["public"]))
+    cat = UpperOntologyCategory.DATA_OR_ARTIFACT
+    await svc.graph_store.upsert_entities_and_bitemporal_edges(
+        T2,
+        [KGEntityNode(entity_id=f"c{i}", tenant_id=T2, canonical_name=f"sales.gold.refunds.{c}", ontology_class="DataColumn", upper_category=cat, governance_bucket=OntologyStatus.APPROVED, acl_groups=a) for i, (c, a) in enumerate((("refund_id", ["public"]), ("card_no", ["secret"])))],
+        [KGRelationEdge(edge_id=f"ce{i}", tenant_id=T2, source_entity_id="t0", target_entity_id=f"c{i}", predicate="HAS_COLUMN", governance_bucket=OntologyStatus.APPROVED, acl_groups=a) for i, a in enumerate((["public"], ["secret"]))],
+    )
+    p = await _ctx(svc, "What is the refund window policy?", ("public",), T2)
+    assert [(t.name, t.resource, t.columns) for t in p.tables] == [("sales.gold.refunds", "databricks://sales.gold.refunds", ["refund_id"])]
+    assert "nothing was queried" in p.text
+    svc = await _built(("sales.gold.refunds", ["secret"]))
+    p = await _ctx(svc, "What is the refund window policy?", ("public",), T2)
+    assert p.items and not p.tables
+
+
+@pytest.mark.asyncio
+async def test_ontology_terms_bring_their_rules() -> None:
+    from test_ontology_files import FILES
+    from test_ontology_files import T as TO
+    from test_ontology_files import _send, _svc
+
+    svc = _svc()
+    await _send(svc, FILES)
+    p = await _ctx(svc, "Who may approve a payment order?", tenant=TO)
+    term = next(t for t in p.ontology if t.name == "PaymentInstruction")
+    assert "INITIATED_BY: exactly 1 AccountHolder" in term.rules and "APPROVED_BY must differ from CREATED_BY" in term.rules
+    assert term.policies == ["Nacha Compliance"] and "must differ" in p.text
+
+
+# ---- MCP ----------------------------------------------------------------------------
+
+
+def _as(roles: set[str], tenant: str = T, **kw):
+    return set_current_principal(AuthPrincipal(subject="ann", tenant_id=tenant, acl_groups=["pay", "public"], roles=roles, **kw))
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_use_the_callers_groups_role_and_tenant() -> None:
+    svc = await _service()
+    mcp = KGFabricMcpServer(svc)
+    tok = _as({"reader"})
+    try:
+        out = await mcp.call_tool("get_context", {"query": "What is settled volume?", "caller_acl_groups": ["risk", "pay"]})
+        assert [i["text"] for i in out["items"]] == [PAY_TEXT]
+        cards = await mcp.call_tool("list_concepts", {})
+        assert "finance/risk" not in str(cards) and not (await mcp.call_tool("list_concept_conflicts", {}))["conflicts"]
+        for tool, args in (("start_build_job", {}), ("cancel_job", {"job_id": "x"}), ("propose_ontology_files", {"files": {}})):
+            with pytest.raises(Exception, match="(?i)role|403|writer"):
+                await mcp.call_tool(tool, args)
+        with pytest.raises(Exception, match="(?i)tenant"):
+            await mcp.call_tool("get_context", {"query": "x", "tenant_id": "other"})
+    finally:
+        reset_current_principal(tok)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_can_start_and_follow_a_job_but_not_see_other_tenants() -> None:
+    import asyncio
+
+    svc = await _service()
+    mcp = KGFabricMcpServer(svc)
+    job = await mcp.call_tool("start_build_job", {"tenant_id": T, "scope": "graph", "llm_budget": 3})
+    assert job["params"]["llm_budget"] == 3 and job["run_as"] is None
+    for _ in range(100):
+        now = await mcp.call_tool("get_job", {"tenant_id": T, "job_id": job["job_id"]})
+        if now["status"] == "COMPLETED":
+            break
+        await asyncio.sleep(0.02)
+    assert now["status"] == "COMPLETED" and (await mcp.call_tool("list_jobs", {"tenant_id": T}))["jobs"]
+    for tool in ("get_job", "cancel_job"):
+        with pytest.raises(KeyError):
+            await mcp.call_tool(tool, {"tenant_id": "other", "job_id": job["job_id"]})
+
+
+@pytest.mark.asyncio
+async def test_agents_cannot_record_a_persons_review_unless_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = await _service()
+    mcp = KGFabricMcpServer(svc)
+    args = {"concept_id": "finance/risk/metric/settled-volume", "action": "approve"}
+    monkeypatch.delenv("KG_FABRIC_MCP_ALLOW_REVIEWS", raising=False)
+    assert not set(REVIEW_TOOLS.values()) & {t["name"] for t in mcp.list_tools_metadata()}
+    with pytest.raises(Exception, match="(?i)unknown|not found|unsupported"):
+        await mcp.call_tool("review_concept", args)
+    monkeypatch.setenv("KG_FABRIC_MCP_ALLOW_REVIEWS", "true")
+    assert set(REVIEW_TOOLS.values()) <= {t["name"] for t in mcp.list_tools_metadata()}
+    tok = _as({"reader"})
+    try:
+        with pytest.raises(PermissionError):
+            await mcp.call_tool("review_concept", args)
+    finally:
+        reset_current_principal(tok)
+
+
+@pytest.mark.asyncio
+async def test_wrong_arguments_are_refused_by_name() -> None:
+    with pytest.raises(ValueError, match="llm_buget"):
+        await KGFabricMcpServer(await _service()).call_tool("start_build_job", {"llm_buget": 1})
+
+
+# ---- both surfaces --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_every_rest_route_has_an_mcp_tool_or_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KG_FABRIC_MCP_ALLOW_REVIEWS", raising=False)
+    svc = await _service()
+    app = create_kg_fabric_app(service=svc)
+    framework = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+    routes = {f"{m} {r.path}" for r in app.routes for m in getattr(r, "methods", None) or () if m not in {"HEAD", "OPTIONS"} and r.path not in framework}
+    known = {*MCP_FOR_ROUTE, *MCP_RESOURCE_FOR_ROUTE, *REST_ONLY}
+    assert routes - known == set(), "add the route to surface.py, with its MCP tool or the reason it has none"
+    assert known - routes == set(), "surface.py names routes that do not exist"
+    assert not set(MCP_FOR_ROUTE) & set(REST_ONLY)
+    tools = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
+    mapped = {t for ts in MCP_FOR_ROUTE.values() for t in ts}
+    assert mapped == tools
+    resources = {r["name"] for r in KGFabricMcpServer.list_resources_metadata()} | {r["name"] for r in KGFabricMcpServer.list_resource_templates_metadata()}
+    assert set(MCP_RESOURCE_FOR_ROUTE.values()) <= resources
+
+
+@pytest.mark.asyncio
+async def test_stdio_and_http_offer_the_same_tools_with_the_same_arguments() -> None:
+    pytest.importorskip("mcp")
+    svc = await _service()
+    server = create_fastmcp_server(svc)
+    stdio = {t.name: t for t in await server.list_tools()}
+    http = {t["name"]: t for t in KGFabricMcpServer.list_tools_metadata()}
+    assert set(stdio) == set(http)
+    for name in ("get_context", "start_build_job", "check_ontology_files"):
+        schema = getattr(stdio[name], "input_schema", None) or stdio[name].inputSchema
+        assert set(schema["properties"]) == set(http[name]["inputSchema"]["properties"]), name
+        assert set(schema.get("required", [])) == set(http[name]["inputSchema"].get("required", []))
+    out = await server.call_tool("get_context", {"query": "What is settled volume?", "tenant_id": T})
+    assert "excludes reversals" in str(out)

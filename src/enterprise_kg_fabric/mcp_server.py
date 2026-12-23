@@ -18,6 +18,7 @@ from .ontology_governance import (
     OntologyProposalEdits,
     compute_tbox_diff,
 )
+from .mcp_tools import enabled_tools, register_fastmcp
 from .okf_bundles import OKFBundleIngestionRequest
 from .schema_ontology_inducer import SchemaOntologyInductionRequest
 from .models import (
@@ -79,6 +80,10 @@ class KGFabricMcpServer:
 
     @staticmethod
     def list_tools_metadata() -> list[dict[str, Any]]:
+        return [*(t.metadata() for t in enabled_tools().values()), *KGFabricMcpServer._older_tools_metadata()]
+
+    @staticmethod
+    def _older_tools_metadata() -> list[dict[str, Any]]:
         return [
             {
                 "name": "query_hybrid_graph_rag",
@@ -811,6 +816,8 @@ class KGFabricMcpServer:
                 self._enforcer.require_role(principal, "admin")
             elif tool_name in self._WRITER_TOOLS:
                 self._enforcer.require_role(principal, "writer")
+            elif tool_name in enabled_tools():
+                self._enforcer.require_role(principal, enabled_tools()[tool_name].role)
             req_tenant = str(args.get("tenant_id") or principal.tenant_id or "enterprise_default")
             args["tenant_id"] = self._enforcer.enforce_tenant(principal, req_tenant)
             # Enforce tenant isolation recursively on nested registrations & documents
@@ -834,7 +841,8 @@ class KGFabricMcpServer:
                         )
                         sanitized_docs.append(it)
                 args["documents"] = sanitized_docs
-            if "caller_acl_groups" in args or tool_name in {
+            tool = enabled_tools().get(tool_name)
+            if (tool is not None and "caller_acl_groups" in tool.args.model_fields) or "caller_acl_groups" in args or tool_name in {
                 "query_hybrid_graph_rag",
                 "query_graph_rag",
                 "search_concepts",
@@ -855,6 +863,10 @@ class KGFabricMcpServer:
                 args["caller_acl_groups"] = self._enforcer.enforce_acl_groups(
                     principal, list(raw_acls) if isinstance(raw_acls, list) else None
                 )
+
+        if tool_name in enabled_tools():
+            new_tool = enabled_tools()[tool_name]
+            return await new_tool.run(self.service, new_tool.args(**args))
 
         if tool_name in {"query_hybrid_graph_rag", "query_graph_rag"}:
             if args.get("synthesize_with_llm") and principal is not None:
@@ -1325,6 +1337,8 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
     svc = service or EnterpriseKGOntologyService()
     mcp_engine = KGFabricMcpServer(svc)
     fastmcp = _MCPServerCls("enterprise-kg-ontology-fabric")
+
+    register_fastmcp(fastmcp, mcp_engine.call_tool)
 
     @fastmcp.tool()
     async def query_hybrid_graph_rag(

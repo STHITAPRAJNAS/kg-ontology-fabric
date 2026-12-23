@@ -1,0 +1,293 @@
+"""
+One call that gives another agent the context for a question. It finds, filters, cites and packs. It
+never writes an answer, calls no LLM, and never runs a query on a data source: tables are returned as
+pointers for the agent to use with its own rights.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from .. import concept_flow
+from ..graph_analytics import _is_acl_allowed as is_acl_allowed
+from ..concept_retrieval import normalize_concept_surface
+from ..models import (
+    ConceptConflict,
+    EvidenceCitation,
+    EvidenceItem,
+    GraphRAGQueryRequest,
+    OntologyStatus,
+)
+
+if TYPE_CHECKING:
+    from ..service import EnterpriseKGOntologyService
+
+CHARS_PER_TOKEN = 4
+
+
+class ContextRequest(BaseModel):
+    tenant_id: str = "enterprise_default"
+    query: str = Field(min_length=1, max_length=4000)
+    max_tokens: int = Field(default=2000, ge=200, le=32000, description="Upper limit for the text of the pack.")
+    depth: Literal["focused", "wide"] = Field(
+        default="focused",
+        description="focused: stop at the concept that answers the question. wide: also add related facts and passages.",
+    )
+    domain_filter: list[str] | None = None
+    kb_filter: list[str] | None = None
+    as_of_iso: str | None = Field(default=None, description="Facts as they were at this time.")
+    include_drafts: bool = Field(default=True, description="False leaves out concepts no steward has approved.")
+    caller_acl_groups: list[str] | None = None
+
+
+class ContextItem(BaseModel):
+    ref: int = Field(description="Cite this item as [ref].")
+    kind: Literal["definition", "fact", "passage", "theme"]
+    text: str
+    concept_id: str = ""
+    domain: str = ""
+    trust: str = "unverified"
+    status: str = ""
+    stale: bool = False
+    sources: list[EvidenceCitation] = Field(default_factory=list)
+
+
+class TablePointer(BaseModel):
+    name: str
+    resource: str = Field(default="", description="Where the table lives, such as databricks://catalog.schema.table.")
+    description: str = ""
+    columns: list[str] = Field(default_factory=list)
+    why: str = ""
+
+
+class OntologyTerm(BaseModel):
+    name: str
+    description: str
+    parent: str = ""
+    synonyms: list[str] = Field(default_factory=list)
+    policies: list[str] = Field(default_factory=list)
+    rules: list[str] = Field(default_factory=list)
+
+
+class ContextPack(BaseModel):
+    query: str
+    answerable: bool = Field(description="False: there is not enough here to answer. Say so instead of guessing.")
+    reason: str = ""
+    items: list[ContextItem] = Field(default_factory=list)
+    conflicts: list[ConceptConflict] = Field(default_factory=list)
+    tables: list[TablePointer] = Field(default_factory=list)
+    ontology: list[OntologyTerm] = Field(default_factory=list)
+    knowledge_bases: list[str] = Field(default_factory=list)
+    left_out: int = Field(default=0, description="Items dropped to stay under max_tokens.")
+    approx_tokens: int = 0
+    text: str = Field(default="", description="The same pack as Markdown, ready for a prompt.")
+
+
+def _names_in(query: str, names: Iterable[str]) -> bool:
+    padded = f" {normalize_concept_surface(query)} "
+    for n in names:
+        words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", n).replace("_", " ")
+        norm = normalize_concept_surface(words)
+        if len(norm) > 2 and (f" {norm} " in padded or f" {norm}s " in padded):
+            return True
+    return False
+
+
+class ContextService:
+    def __init__(self, service: EnterpriseKGOntologyService) -> None:
+        self.svc = service
+
+    async def get_context(self, req: ContextRequest) -> ContextPack:
+        tenant, acls = self.svc.security.enforce_principal(req.tenant_id, req.caller_acl_groups, required_role="reader")
+        base = GraphRAGQueryRequest(
+            tenant_id=tenant, query=req.query, caller_acl_groups=acls, domain_filter=req.domain_filter,
+            kb_filter=req.kb_filter, as_of_iso=req.as_of_iso, use_adaptive_routing=True, synthesize_with_llm=False,
+        )
+        resp = await self.svc.query_graph_rag(base)
+        evidence = list(resp.evidence)
+        answerable, reason = resp.answerable, resp.fallback_reason
+        if not evidence and not reason:  # a tenant without concepts: the routes do not judge their own results
+            evidence = self._judge(req.query, resp)
+            answerable = bool(evidence)
+            reason = "" if evidence else concept_flow.INSUFFICIENT_EVIDENCE
+        elif req.depth == "wide" and resp.concepts and not resp.graph_facts and req.as_of_iso is None:
+            named = [await self.svc.get_concept(tenant, c.concept_id, caller_acl_groups=acls) for c in resp.concepts]
+            seeds = [c for c in named if c is not None]
+            more = await self.svc.rag_engine.query_related(base.model_copy(update={"use_adaptive_routing": False}), await self.svc.load_or_get_tbox(tenant), seeds)
+            evidence += self._judge(req.query, more, [n for c in seeds for n in (c.title, *c.aliases)])
+
+        conflicts = resp.conflicts
+        if not req.include_drafts:
+            evidence = [e for e in evidence if e.kind != "concept" or e.status == "stable"]
+            left = {e.concept_id for e in evidence if e.concept_id}
+            conflicts = [c for c in conflicts if set(c.concept_ids) <= left]
+            if answerable and not evidence:
+                answerable, reason = False, concept_flow.INSUFFICIENT_EVIDENCE
+
+        pack = ContextPack(query=req.query, answerable=answerable, reason=reason, conflicts=conflicts)
+        if answerable:
+            shown = {e.concept_id for e in evidence if e.concept_id}
+            pack.tables = await self._tables(tenant, acls, req, [c for c in resp.concepts if c.concept_id in shown], evidence)
+        pack.ontology = await self._terms(tenant, req.query)
+        self._fill(pack, evidence, req.max_tokens)
+        return pack
+
+    def _judge(self, query: str, resp: Any, also_named: Sequence[str] = ()) -> list[EvidenceItem]:
+        seeds = concept_flow.named_seed_surfaces(query, resp.seed_entities_matched, ())
+        seeds |= {normalize_concept_surface(n) for n in also_named}
+        themes = [
+            EvidenceItem(
+                kind="community", text=str(c.get("summary") or c.get("title") or ""),
+                citations=[EvidenceCitation(kb_id=str(k)) for k in c.get("contributing_kb_ids", [])],
+            )
+            for c in resp.community_summaries_used
+        ]
+        return [
+            *concept_flow.graph_evidence(resp.graph_facts, seeds),
+            *themes,
+            *concept_flow.chunk_evidence(query, resp.chunk_contexts, self.svc.rag_engine.reranker),
+        ]
+
+    async def _tables(
+        self, tenant: str, acls: list[str] | None, req: ContextRequest, cards: Sequence[Any], evidence: Sequence[EvidenceItem]
+    ) -> list[TablePointer]:
+        """Tables the pages behind the concepts name, if the caller may see them in the catalog."""
+        wanted: dict[str, str] = {}
+        for card in cards:
+            rec = await self.svc.get_concept(tenant, card.concept_id, caller_acl_groups=acls)
+            for name in rec.data_refs if rec is not None else []:
+                wanted.setdefault(name.lower(), f"Named by the sources of '{rec.title}'")
+        out: dict[str, TablePointer] = {}
+        for name, why in list(wanted.items())[:20]:
+            hits = await self.svc.graph_store.search_entities_indexed(
+                tenant_id=tenant, query=name, limit=25, include_quarantined=False, caller_acl_groups=acls
+            )
+            fits = {
+                e.entity_id: e
+                for e in hits
+                if e.ontology_class == "DataTable"
+                and is_acl_allowed(e.acl_groups, acls)
+                and (e.canonical_name.lower() == name or e.canonical_name.lower().endswith(f".{name}"))
+            }
+            if len(fits) != 1:  # unknown, hidden, or it could be several tables
+                continue
+            table = next(iter(fits.values()))
+            facts, _ = await self.svc.graph_store.expand_k_hop_subgraph(
+                tenant_id=tenant, seed_entity_ids=[table.entity_id], max_hops=1, caller_acl_groups=acls
+            )
+            prefix = table.canonical_name.lower() + "."
+            columns = sorted(
+                {
+                    f.target_name[len(prefix):] if f.target_name.lower().startswith(prefix) else f.target_name
+                    for f in facts
+                    if f.source_name == table.canonical_name and f.predicate == "HAS_COLUMN"
+                }
+            )
+            out[table.entity_id] = TablePointer(
+                name=table.canonical_name, resource=str(table.properties.get("resource") or ""),
+                description=" ".join(str(table.properties.get("description") or table.summary or "").split())[:300],
+                columns=columns[:60], why=why,
+            )
+        return list(out.values())
+
+    async def _terms(self, tenant: str, query: str) -> list[OntologyTerm]:
+        """Approved classes that the question names, with their rules."""
+        tbox = await self.svc.load_or_get_tbox(tenant)
+        out = []
+        for name, c in sorted(tbox.classes.items()):
+            if c.status != OntologyStatus.APPROVED or not c.description or not _names_in(query, [name, *c.synonyms]):
+                continue
+            rules = []
+            for r in c.relation_rules:
+                how = (
+                    f"exactly {r.min_count}" if r.min_count is not None and r.min_count == r.max_count
+                    else " and ".join(x for x in (f"at least {r.min_count}" if r.min_count else "", f"at most {r.max_count}" if r.max_count is not None else "") if x)
+                )
+                if how:
+                    rules.append(f"{r.predicate}: {how} {' or '.join(r.target_classes)}")
+                if r.differs_from:
+                    rules.append(f"{r.predicate} must differ from {r.differs_from}")
+            rules += [f"{p.name} is required" for p in c.property_rules if p.required]
+            out.append(
+                OntologyTerm(
+                    name=name, description=c.description, parent=c.parent_class or "", synonyms=c.synonyms,
+                    policies=c.policies, rules=rules,
+                )
+            )
+        return out[:5]
+
+    @staticmethod
+    def _fill(pack: ContextPack, evidence: Sequence[EvidenceItem], max_tokens: int) -> None:
+        """Adds items in order of trust until the text is as long as allowed. Disagreements always stay."""
+        room = max_tokens * CHARS_PER_TOKEN
+        kinds: dict[str, Any] = {"concept": "definition", "graph_fact": "fact", "community": "theme", "chunk": "passage"}
+        order = {"concept": 0, "graph_fact": 1, "community": 2, "chunk": 3}
+        seen: set[str] = set()
+        pack.text = render_pack(pack)
+        for e in sorted(evidence, key=lambda x: order[x.kind]):
+            body = " ".join(e.text.split()) if e.kind != "chunk" else e.text.strip()
+            if not body or body in seen:
+                continue
+            seen.add(body)
+            item = ContextItem(
+                ref=len(pack.items) + 1, kind=kinds[e.kind], text=body, concept_id=e.concept_id, domain=e.domain_path,
+                trust=e.trust, status=e.status, stale=e.stale, sources=e.citations,
+            )
+            pack.items.append(item)
+            text = render_pack(pack)
+            if len(text) > room:
+                if len(pack.items) == 1:  # one long passage is better than none
+                    item.text = body[: max(200, len(body) - (len(text) - room))].rstrip() + " …"
+                    pack.text = render_pack(pack)
+                else:
+                    pack.items.pop()
+                    pack.left_out += 1
+                continue
+            pack.text = text
+        pack.knowledge_bases = sorted({s.kb_id for i in pack.items for s in i.sources if s.kb_id})
+        pack.approx_tokens = (len(pack.text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+_HEADS = (("definition", "Definitions and rules"), ("fact", "Facts"), ("theme", "Themes"), ("passage", "Passages"))
+
+
+def render_pack(pack: ContextPack) -> str:
+    lines = [f"# Context for: {' '.join(pack.query.split())}", ""]
+    if not pack.answerable:
+        lines += ["**There is not enough evidence here to answer this question.**", ""]
+    if pack.conflicts:
+        lines.append("## These sources disagree. Give both sides.")
+        for cf in pack.conflicts:
+            lines += [f'- `{cid}`: "{q}"' for cid, q in sorted(cf.quotes.items())]
+        lines.append("")
+    for kind, head in _HEADS:
+        items = [i for i in pack.items if i.kind == kind]
+        if items:
+            lines.append(f"## {head}")
+            for i in items:
+                labels = [i.domain, i.trust if kind == "definition" else "", "draft" if i.status == "draft" else "", "may be out of date" if i.stale else ""]
+                tag = ", ".join(x for x in labels if x)
+                lines.append(f"- [{i.ref}] {i.text}" + (f" ({tag})" if tag else ""))
+            lines.append("")
+    if pack.ontology:
+        lines.append("## Terms")
+        for t in pack.ontology:
+            lines.append(f"- **{t.name}**" + (f" (a kind of {t.parent})" if t.parent else "") + f": {t.description}")
+            lines += [f"  - {r}" for r in t.rules]
+            lines += [f"  - Governed by: {p}" for p in t.policies]
+        lines.append("")
+    if pack.tables:
+        lines.append("## Tables (pointers only, nothing was queried)")
+        for tb in pack.tables:
+            lines.append(f"- `{tb.name}` {tb.resource}".rstrip() + (f": {tb.description}" if tb.description else ""))
+            if tb.columns:
+                lines.append(f"  - Columns: {', '.join(tb.columns)}")
+        lines.append("")
+    sources = [(i.ref, s) for i in pack.items for s in i.sources[:1]]
+    if sources:
+        lines.append("## Sources")
+        lines += [f"[{n}] {s.title or s.page_id or s.kb_id} {s.url}".rstrip() for n, s in sources]
+    return "\n".join(lines).strip()

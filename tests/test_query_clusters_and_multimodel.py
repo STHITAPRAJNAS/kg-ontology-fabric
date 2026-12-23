@@ -100,7 +100,7 @@ def test_large_scale_entity_ranking_ppr_convergence_and_mcp_v2_compat() -> None:
 
         mcp_srv = create_fastmcp_server(svc)
         tools = await mcp_srv.list_tools()
-        assert len(tools) == 29
+        assert len(tools) == 45
         await svc.close()
 
     asyncio.run(_run())

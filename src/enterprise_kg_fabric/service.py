@@ -98,6 +98,7 @@ from .services import (
     OntologyGovernanceService,
     ServiceSecurityGuard,
 )
+from .services.context_service import ContextPack, ContextRequest, ContextService
 from .vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
@@ -1140,6 +1141,9 @@ class EnterpriseKGOntologyService:
             action=action,
             note=note,
         )
+
+    async def get_context(self, request: ContextRequest) -> ContextPack:
+        return await ContextService(self).get_context(request)
 
     async def propose_ontology_files(self, tenant_id: str, files: dict[str, str]) -> dict[str, Any]:
         return await self.governance.propose_ontology_files(tenant_id, files)

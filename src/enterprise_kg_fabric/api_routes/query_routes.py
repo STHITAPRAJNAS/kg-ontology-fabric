@@ -14,6 +14,7 @@ from ..api_models import (
 )
 from ..auth import AuthEnforcer, AuthPrincipal
 from ..chunk_clusters import ChunkClusterBuildReport
+from ..services.context_service import ContextPack, ContextRequest
 from ..models import (
     AnswerabilityCheckRequest,
     AnswerabilityCheckResponse,
@@ -46,6 +47,17 @@ def register_query_and_retrieval_routes(
     enforcer: AuthEnforcer,
     get_principal: Callable[..., Any],
 ) -> None:
+    @app.post("/v1/context", response_model=ContextPack)
+    async def get_context(
+        req: ContextRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> ContextPack:
+        """The context for one question, cited and within a token limit, for another agent to use."""
+        p = unwrap_principal(principal)
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
+        return await svc.get_context(req)
+
     @app.post("/v1/rag/query", response_model=GraphRAGQueryResponse)
     async def query_rag(
         req: GraphRAGQueryRequest,

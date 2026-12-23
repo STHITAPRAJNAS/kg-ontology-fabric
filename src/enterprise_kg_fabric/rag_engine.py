@@ -348,6 +348,12 @@ class EnterpriseHybridGraphRAGEngine:
             resp.fallback_reason = concept_flow.NO_CONCEPT
         return await self._finish(request, resp, allow_llm_calls, t0)
 
+    async def query_related(
+        self, request: GraphRAGQueryRequest, tbox: EnterpriseCompiledTBox, concepts: Sequence[ConceptRecord]
+    ) -> GraphRAGQueryResponse:
+        """Facts and passages around concepts that were already found. Makes no LLM call."""
+        return await self._query_routes(request, tbox, allow_llm_calls=False, concept_seeds=concepts)
+
     async def _finish(
         self,
         request: GraphRAGQueryRequest,
