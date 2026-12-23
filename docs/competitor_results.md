@@ -28,12 +28,12 @@ Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its ex
 | | AWS Context | This project |
 |---|---|---|
 | Runs as | Managed service in three Regions (N. Virginia, Oregon, Ireland) | You run it, anywhere |
-| Connectors | Glue, Redshift, S3, DynamoDB, Aurora, and Confluence, SharePoint, Google Drive, Salesforce and more through Bedrock knowledge bases. Databricks and Snowflake in preview | Existing pgvector tables, Databricks, Snowflake, Postgres, SQLite, files. **No Confluence or SharePoint connector** |
-| Live data | Runs a read-only SQL query for the answer | Returns the definition and the table. **It does not run the query** |
+| Connectors | Glue, Redshift, S3, DynamoDB, Aurora, and Confluence, SharePoint, Google Drive, Salesforce and more through Bedrock knowledge bases. Databricks and Snowflake in preview | Existing pgvector tables, Databricks, Snowflake, Postgres, SQLite, files, and Confluence and SharePoint with page permissions (tested on simulated servers only) |
+| Live data | Runs a read-only SQL query for the answer | Returns the definition and the table. The calling agent runs the query. This is a design choice |
 | Ontology in Git | Not described in the pages read here | One file per class or relation, checked in CI, with proposed files for new classes ([guide](./ontology_as_files.md)) |
-| Review | Every change is a changeset. A policy applies, holds or drops it. Console with review queue | Drafts, and stewards per domain. API and MCP only, **no review screen for concepts** |
+| Review | Every change is a changeset. A policy applies, holds or drops it. Console with review queue | Drafts, and stewards per domain. A plain web page lists what waits for a decision |
 | Learns from use | Reads agent traces and proposes changes (preview) | Raises the priority of pages that answered questions no concept could |
-| Evaluation | Test sets with baselines in the console | Scripts |
+| Evaluation | Test sets with baselines in the console | A command that scores your own questions |
 | Entity found in two documents with different readers | Keeps the first document's readers. What the second document says about it is [left out, without an error](https://docs.aws.amazon.com/context/latest/userguide/source-acls-unstructured-multiple-documents.html) | A concept is shown only to people who can read all its sources. If two pages share no readers, each gets its own concept |
 | Source without permission data | [Treated as public](https://docs.aws.amazon.com/bedrock/latest/userguide/integrate-managed-kb-context.html) | Refused |
 | Catalog metadata | [Not filtered per user](https://docs.aws.amazon.com/context/latest/userguide/source-acls-limitations.html) | Filtered by group |
@@ -46,10 +46,8 @@ Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its ex
 **How far behind.** For a finished product: far. The largest gaps, in the order worth closing:
 
 1. **Proof on real data.** AWS has named customers. This project has generated pages.
-2. **Confluence and SharePoint connectors** that also bring page permissions.
-3. **A review screen** for stewards.
-4. **Answers from live tables**, not only the definition.
-5. **An evaluation screen**, and learning from agent traces.
+2. **Connectors used on real sites.** The Confluence and SharePoint ones here have only met simulated servers.
+3. **An evaluation screen**, and learning from agent traces.
 
 **Where this project is ahead on paper:** permissions on text from several sources, disagreements between teams, choosing what to read, export, and running outside AWS. These are design differences found in the documents. They were not tested side by side.
 

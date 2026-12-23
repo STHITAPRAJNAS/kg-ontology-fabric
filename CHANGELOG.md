@@ -21,7 +21,22 @@ Guide: [`docs/ontology_as_files.md`](docs/ontology_as_files.md).
 - `kg-fabric check-ontology` checks the files in CI. `kg-fabric propose-ontology` writes draft files for classes that builds found. REST: `POST /v1/ontology/files/check` and `/propose`.
 - `KG_FABRIC_ONTOLOGY_SOURCE=files` makes every new class wait for a reviewed file.
 
+### Added: sources, jobs, and one call for agents (2026-12-23)
+Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_and_sharepoint.md), [`docs/agents_api_and_mcp.md`](docs/agents_api_and_mcp.md).
+
+- **Confluence Cloud, Confluence Data Center and SharePoint sources** with edits, removals and page permissions, including inherited restrictions. Tested against simulated servers only.
+- **`get_context`** (REST `POST /v1/context`, MCP): cited context within a token limit, with disagreements, table pointers and ontology terms. It calls no LLM.
+- **18 more MCP tools**, 47 in total. A test keeps REST and MCP equal.
+- **A job queue in PostgreSQL** for builds, clusters and syncs, with `kg-fabric worker`, takeover of lost jobs, retries and priorities.
+- **`/ui` shows what waits for a decision:** draft concepts, disagreements, held facts, draft ontology files, and sources.
+- **`kg-fabric eval-context`** scores the context on your own questions.
+- `KG_FABRIC_JWT_PRINCIPAL_CLAIMS` turns verified JWT claims into `group:` and `user:` tokens.
+
 ### Fixed (2026-12-23)
+- **A background build ignored most of its settings**, such as `scope`, `kb_ids` and `llm_budget`.
+- **Running jobs were listed as failed** by other processes after 45 seconds.
+- **One broken source stopped the scheduled sync** of every tenant.
+- **True facts were refused because of a "not" that belongs to something else**, as in "A cannot start until B answers" and "Cases that A cannot close go to B". The checker model now decides on these.
 - **Synonyms were exported as `owl:equivalentClass`**, which declares a second class. They are now `skos:altLabel`.
 - **A SHACL check that crashed was reported as passed.** It now counts as failed.
 - **Subclasses were refused** where a relation named their parent class, in the strict fact check, the quality report and the turning of swapped facts.

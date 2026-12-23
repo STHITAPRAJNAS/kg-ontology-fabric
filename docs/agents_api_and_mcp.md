@@ -1,0 +1,52 @@
+# For Agents: One Call, and What Else There Is
+
+This service builds and serves context. It writes no answer and runs no query on your tables.
+
+## get_context
+
+REST `POST /v1/context`, MCP tool `get_context`.
+
+```json
+{"tenant_id": "acme", "query": "When is the wire cutoff?", "max_tokens": 2000, "depth": "focused"}
+```
+
+The reply holds, for this caller's permissions only:
+
+| Field | Meaning |
+|---|---|
+| `answerable`, `reason` | `false`: there is not enough here. Say so instead of guessing |
+| `items` | Definitions, facts and passages, each with `ref`, sources, `trust` and `status` |
+| `conflicts` | Two teams define this differently, with both quotes |
+| `tables` | Tables that hold the data: name, address, columns. Your agent runs the query |
+| `ontology` | Classes and relations in the question, with their rules |
+| `text` | All of this as Markdown, ready for a prompt |
+
+`depth: "wide"` adds related facts and passages. `include_drafts: false` leaves out concepts that no steward approved. No LLM is called.
+
+## API and MCP
+
+Every REST route is on the MCP side too, or [`surface.py`](../src/enterprise_kg_fabric/surface.py) says why not. A test fails when a route is missing there. REST only: deleting data, changing permissions, connecting sources, and monitoring.
+
+Approving a concept, settling a disagreement and accepting a held fact are decisions of a person. Agents do not get these tools unless you set `KG_FABRIC_MCP_ALLOW_REVIEWS=true`.
+
+## Background jobs
+
+Builds, topic clusters and source syncs run as jobs in a PostgreSQL queue.
+
+- One job of a tenant runs at a time. Others wait (`if_busy: "queue"`) or are refused (`"refuse"`).
+- If a worker dies, another one takes the job over. A job that fails is tried up to three times.
+- Follow a job with `GET /v1/jobs/{id}` or `get_job`.
+- By default the web server runs the jobs itself. For production, set `KG_FABRIC_JOB_WORKER=external` on the web servers and run `kg-fabric worker`. See `deploy/eks/deployment-worker.yaml`.
+
+## Score it on your own questions
+
+```bash
+kg-fabric eval-context --tenant acme --questions questions.jsonl --out result.json
+```
+
+```json
+{"q": "When is the wire cutoff?", "answer": ["17:00", "5 pm"], "page": "12345"}
+{"q": "What does the CEO earn?", "answer": null}
+```
+
+It counts how often the answer was in the context, how often the right page was cited, and how often it said "not enough" when that was right. It calls no LLM. Take real questions, with answers that a person looked up.

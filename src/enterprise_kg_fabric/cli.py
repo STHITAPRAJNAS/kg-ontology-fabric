@@ -199,6 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--questions", default="", help="Optional path to newline-delimited demand questions file")
     p_sc.add_argument("--out", required=True, help="Output CSV file path")
 
+    p_ev = sub.add_parser(
+        "eval-context",
+        help="Score get_context on your own questions, without an LLM (format: see eval_context.py)",
+    )
+    p_ev.add_argument("--tenant", required=True, help="Tenant ID")
+    p_ev.add_argument("--questions", required=True, help='JSON lines: {"q": ..., "answer": ... or null, "page": optional, "groups": optional}')
+    p_ev.add_argument("--max-tokens", type=int, default=2000)
+    p_ev.add_argument("--out", default="", help="Write every question with its result to this JSON file")
+
     # 8. `kg-fabric check-ontology` and `kg-fabric propose-ontology`
     p_chk = sub.add_parser(
         "check-ontology",
@@ -290,6 +299,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 await svc.close()
 
         print(f"Ran {_run_async_cli(_work)} job(s).")
+        return 0
+
+    if args.command == "eval-context":
+        import json
+        from pathlib import Path
+
+        from .eval_context import read_questions, score_context
+        from .service import EnterpriseKGOntologyService
+
+        try:
+            questions = read_questions(Path(args.questions))
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        async def _score() -> dict[str, object]:
+            svc = EnterpriseKGOntologyService.from_env()
+            try:
+                return await score_context(svc, args.tenant, questions, args.max_tokens)
+            finally:
+                await svc.close()
+
+        report = _run_async_cli(_score)
+        if args.out:
+            Path(args.out).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+        for name, value in report.items():
+            if name != "rows":
+                print(f"{name}: {value}")
+        for row in report["rows"]:
+            if not row["ok"]:
+                print(f"MISSED: {row['q']}")
         return 0
 
     if args.command == "mcp":

@@ -313,7 +313,9 @@ class StructuredLLMExtractorAdapter:
             "Allowed Classes:\n" + "\n".join(classes)
             + "\nAllowed Predicates (subject class -> object class):\n" + "\n".join(preds)
             + "\nExtract every fact the text states for these predicates, between every pair of "
-            "names it holds for. Write names exactly as they appear in the text."
+            "names it holds for. Write names exactly as they appear in the text, with every word that "
+            "belongs to the name ('Policy A-1', not 'A-1') and nothing else: no 'the', no 'every "
+            "Friday', no 'the front page of'."
         )
 
     def _build_extraction_prompt(

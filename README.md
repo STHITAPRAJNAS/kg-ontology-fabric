@@ -2,7 +2,7 @@
 
 **Practical, ACL-aware GraphRAG and quote-verified ontology fabric over existing heterogeneous enterprise knowledge — without copying your vector tables.**
 
-`enterprise-kg-ontology-fabric` connects existing PostgreSQL `pgvector` tables (even across incompatible `384d`–`1536d` embedding models), data warehouses (`Databricks`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), and raw files (Markdown, PDFs/Office via Docling, source code, CSVs, transcripts, and OKF/ODCS/OSI specs) into a governed ontology (W3C OWL 2 / SHACL) and bi-temporal OpenCypher knowledge graph (`Neo4j 5` / `Amazon Neptune`), served via **CLI (`kg-fabric`), FastAPI REST, Python SDK, and 29 MCP tools**.
+`enterprise-kg-ontology-fabric` connects existing PostgreSQL `pgvector` tables (even across incompatible `384d`–`1536d` embedding models), data warehouses (`Databricks`, `Snowflake`, `Postgres`, `SQLite`, `dbt`), and raw files (Markdown, PDFs/Office via Docling, source code, CSVs, transcripts, and OKF/ODCS/OSI specs) into a governed ontology (W3C OWL 2 / SHACL) and bi-temporal OpenCypher knowledge graph (`Neo4j 5` / `Amazon Neptune`), served via **CLI (`kg-fabric`), FastAPI REST, Python SDK, and 47 MCP tools**.
 
 ---
 
@@ -128,7 +128,7 @@ Every storage, model, warehouse, verification, and serialization boundary is def
 | **Extraction & Quote Verification** | Zero-model deterministic (`--offline` / AST / SQL / CSV / OKF), Local GPU `Ollama` (`qwen3:8b`), `Anthropic` (`claude-haiku-5-5`), `Google Gemini`, `OpenAI`/vLLM, `AWS Bedrock` — gated by `QuoteProvenanceVerifier` (`--verifier exact` default, `fuzzy`, or `off`) + RLS `kg_held_facts` quarantine. |
 | **Federated Embedding Spaces** | Multi-model native fan-out (`nomic-embed-text`, `all-MiniLM-L6-v2`, `BAAI/bge-small-en-v1.5`, `OpenAI`, `Gemini`, `Bedrock`, or offline `hash`) via `FederatedEmbeddingModelRouter`. |
 | **Retrieval Routes & `p95` Budgets** | `FACTUAL_VECTOR` (`1,800 ms`), `STRUCTURED_AGGREGATION` (`2,000 ms`), `GLOBAL_SENSEMAKING` (`2,000 ms`), `LOCAL_MULTIHOP_PPR` (`2,500 ms`), `HYBRID_DRIFT` (`2,800 ms`) — with calibrated confidence & deterministic low-confidence fallback. |
-| **Exports & Agent Surfaces** | `okf` / `okf_zip` (bidirectional Git Markdown bundles), `property_graph` JSON (`held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `osi.yaml`, `graphml`, `neo4j_csv`, `mermaid`, FastAPI REST, and **29 MCP Tools** (HTTP + `stdio`). |
+| **Exports & Agent Surfaces** | `okf` / `okf_zip` (bidirectional Git Markdown bundles), `property_graph` JSON (`held` + `source_locator`), `jsonld` (W3C JSON-LD + `prov:wasQuotedFrom`), `turtle` (W3C OWL 2 / SHACL), `osi.yaml`, `graphml`, `neo4j_csv`, `mermaid`, FastAPI REST, and **47 MCP Tools** (HTTP + `stdio`). |
 
 ---
 
@@ -182,6 +182,8 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 ## Documentation
 
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
+* **[Connect Confluence and SharePoint](./docs/connect_confluence_and_sharepoint.md)** — Pages, edits, removals, and who may read each page.
+* **[For Agents: `get_context`, API and MCP](./docs/agents_api_and_mcp.md)** — One call for cited context, background jobs, and scoring on your own questions.
 * **[Writing the Ontology as OKF Files](./docs/ontology_as_files.md)** — Class and relation files, rules, the CI check, and drafts for new classes.
 * **[Scale, Failure and Accuracy Results](./docs/scale_results.md)** and **[Comparison With Other Tools](./docs/competitor_results.md)** — Targets, results, misses, and what is not proven yet.
 * **[Data Warehouses (`Databricks`), Bidirectional OKF Bundles & Verified Extraction Guide](./docs/databricks_okf_and_verified_extraction_guide.md)** — `WarehouseCatalogAdapterPort`, local Databricks Unity Catalog benchmark emulation, bidirectional `KBs/Docs/Warehouses <-> OKF` workflows, `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, and universal exports.

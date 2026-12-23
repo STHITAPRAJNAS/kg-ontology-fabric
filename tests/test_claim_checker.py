@@ -326,3 +326,23 @@ def test_a_fact_written_the_wrong_way_round_is_turned_and_checked_again() -> Non
         ("dispute-portal", "CloudService", "chargeback-queue", "MessageQueue")
     ]
     assert [(h.subject_name, h.object_name) for h in r.held_triples] == [("audit-api", "ledger-db")]
+
+
+def test_a_not_about_something_else_does_not_refuse_the_fact() -> None:
+    from enterprise_kg_fabric.claim_checker import Claim, ClaimVerdict, RuleClaimChecker
+
+    def rule(s: str, o: str, quote: str) -> ClaimVerdict | None:
+        return RuleClaimChecker().check_optional(Claim(s, "REL", "rel", o, quote))
+
+    for s, o, quote in (
+        ("printer", "font-server", "printer cannot start until font-server answers."),
+        ("ledger", "fx-rates", "Until fx-rates is up, ledger will not open."),
+        ("Vendor Care", "Contract Law", "Problems that Vendor Care cannot solve land with Contract Law."),
+        ("Intake", "Review", "If Intake does not agree, it asks Review."),
+    ):
+        assert rule(s, o, quote) is None, quote  # left to the model
+    for s, o, quote in (
+        ("Night Desk", "Leads", "The Night Desk does not call the Leads."),
+        ("printer", "font-server", "printer never uses font-server."),
+    ):
+        assert rule(s, o, quote) == ClaimVerdict.CONTRADICTS, quote

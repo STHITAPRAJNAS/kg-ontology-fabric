@@ -35,10 +35,14 @@ _DEFER_TO_LLM_CONSTRUCTIONS_RE = re.compile(
     r"not\s+just\b|"
     r"not\s+merely\b|"
     r"(?:cannot|can['\u2019]t|can\s+not|could\s+not|couldn['\u2019]t|will\s+not|won['\u2019]t|"
-    r"do\s+not|does\s+not|did\s+not|never|not|unable\s+to|impossible)\b[^.;]{0,120}\b(?:without|unless|except)\b"
+    r"do\s+not|does\s+not|did\s+not|never|not|unable\s+to|impossible)\b[^.;]{0,120}\b(?:without|unless|except|until)\b|"
+    r"\b(?:until|unless)\b[^.;]{0,120}\b(?:not|cannot|can['\u2019]t|won['\u2019]t|never)\b"
     r")",
     re.IGNORECASE,
 )
+# "Cases that A cannot close go to B" and "If A does not know, it asks B" deny something about A, not
+# the link between A and B.
+_SUBORDINATE_BEFORE_RE = re.compile(r"\b(?:that|which|whom?|if|when|whenever|where|what|whatever|once)\s+(?:the\s+|our\s+)?$", re.IGNORECASE)
 
 
 class ClaimVerdict(str, Enum):
@@ -107,6 +111,8 @@ class RuleClaimChecker:
             if len(neg_hits) >= 2:
                 return None
             if len(neg_hits) == 1:
+                if _SUBORDINATE_BEFORE_RE.search(q_low[: min(s_span[0], o_span[0])]):
+                    return None
                 return ClaimVerdict.CONTRADICTS
         prefix = q_low[: min(s_span[0], o_span[0])]
         if _LEADING_NEGATION_RE.search(prefix):

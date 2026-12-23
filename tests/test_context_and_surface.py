@@ -237,3 +237,27 @@ async def test_a_team_without_ontology_files_gets_drafts_for_everything() -> Non
         r = await c.post("/v1/ontology/files/propose", json={"tenant_id": "a", "files": {}})
         assert r.status_code == 200 and r.json()["files"] == {}
         assert (await c.post("/v1/ontology/files/propose", json={"tenant_id": "a"})).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_scoring_real_questions(tmp_path) -> None:
+    from enterprise_kg_fabric.eval_context import read_questions, score_context
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    f = tmp_path / "q.jsonl"
+    f.write_text(
+        '{"q": "When does the wire cutoff happen?", "answer": ["17:00", "5 pm"], "page": "Wire guide"}\n\n'
+        '{"q": "When does the wire cutoff happen?", "answer": "18:45", "page": "Other page"}\n'
+        '{"q": "Which zebra won the regatta?", "answer": null}\n',
+        encoding="utf-8",
+    )
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=64)
+    await svc.ingest_raw_documents(
+        [RawDocumentInput(doc_id="d1", kb_id="kb", tenant_id="a", title="Wire guide", content="The wire cutoff happens at 17:00 Eastern on business days.")]
+    )
+    rep = await score_context(svc, "a", read_questions(f))
+    assert rep["answer_found"] == "1 of 2" and rep["right_page_cited"] == "1 of 2" and rep["said_not_enough_when_right"] == "1 of 1", rep
+    for bad in ('{"q": "x"}', '{"q": "x", "answer": ""}', "[]", ""):
+        f.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            read_questions(f)
