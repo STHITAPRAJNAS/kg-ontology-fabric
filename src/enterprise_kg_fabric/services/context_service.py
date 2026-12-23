@@ -106,7 +106,7 @@ class ContextService:
             tenant_id=tenant, query=req.query, caller_acl_groups=acls, domain_filter=req.domain_filter,
             kb_filter=req.kb_filter, as_of_iso=req.as_of_iso, use_adaptive_routing=True, synthesize_with_llm=False,
         )
-        resp = await self.svc.query_graph_rag(base)
+        resp = await self.svc.query_graph_rag(base, llm=False)
         evidence = list(resp.evidence)
         answerable, reason = resp.answerable, resp.fallback_reason
         if not evidence and not reason:  # a tenant without concepts: the routes do not judge their own results

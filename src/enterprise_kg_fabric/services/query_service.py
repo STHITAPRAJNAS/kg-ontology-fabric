@@ -268,14 +268,15 @@ class GraphQueryAndRetrievalService:
         report["tenant_id"] = safe_tenant
         return report
 
-    async def query_graph_rag(self, request: GraphRAGQueryRequest) -> GraphRAGQueryResponse:
+    async def query_graph_rag(self, request: GraphRAGQueryRequest, *, llm: bool = True) -> GraphRAGQueryResponse:
+        """`llm=False` also stops the model from planning the lookup of a counting question."""
         with otel_span("kg_fabric.query_graph_rag"):
             req_role = "writer" if request.synthesize_with_llm else "reader"
             safe_tenant, safe_acls = self.security.enforce_principal(
                 request.tenant_id, request.caller_acl_groups, required_role=req_role
             )
             p = get_current_principal()
-            allow_llm_calls = (p is None) or p.is_admin or ("writer" in p.roles)
+            allow_llm_calls = llm and (p is None or p.is_admin or "writer" in p.roles)
             scoped_req = request.model_copy(
                 update={"tenant_id": safe_tenant, "caller_acl_groups": safe_acls}
             )

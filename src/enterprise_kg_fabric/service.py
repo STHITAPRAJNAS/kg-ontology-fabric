@@ -1205,8 +1205,8 @@ class EnterpriseKGOntologyService:
             tenant_id=tenant_id, cases=cases, min_confidence=min_confidence
         )
 
-    async def query_graph_rag(self, request: GraphRAGQueryRequest) -> GraphRAGQueryResponse:
-        return await self.query.query_graph_rag(request)
+    async def query_graph_rag(self, request: GraphRAGQueryRequest, *, llm: bool = True) -> GraphRAGQueryResponse:
+        return await self.query.query_graph_rag(request, llm=llm)
 
     async def check_answerable(
         self, request: AnswerabilityCheckRequest

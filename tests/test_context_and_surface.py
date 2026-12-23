@@ -261,3 +261,29 @@ async def test_scoring_real_questions(tmp_path) -> None:
         f.write_text(bad, encoding="utf-8")
         with pytest.raises(ValueError):
             read_questions(f)
+
+
+@pytest.mark.asyncio
+async def test_get_context_never_calls_a_model() -> None:
+    from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
+    from enterprise_kg_fabric.models import GraphRAGQueryRequest
+
+    asked: list[str] = []
+
+    class Model(StructuredLLMExtractorAdapter):
+        async def generate_text_async(self, prompt: str, *a, **k):  # type: ignore[no-untyped-def,override]
+            asked.append(prompt)
+
+        def generate_text_sync(self, prompt: str, *a, **k):  # type: ignore[no-untyped-def,override]
+            asked.append(prompt)
+
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=64, llm_extractor=Model(provider="ollama", model_name="m", use_live_llm=True))
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    await svc.ingest_raw_documents([RawDocumentInput(doc_id="d", kb_id="kb", tenant_id="a", title="Teams", content="Each team owns a service. The ledger team owns the ledger service.")])
+    for q in ("How many teams own a service?", "What is a wire?", "Summarize the main themes", "List all systems that depend on ledger"):
+        for depth in ("focused", "wide"):
+            await svc.get_context(ContextRequest(tenant_id="a", query=q, depth=depth))
+    assert asked == []
+    await svc.query_graph_rag(GraphRAGQueryRequest(tenant_id="a", query="How many teams own a service?", use_adaptive_routing=True))
+    assert asked  # the same question through the older call does ask, so this test can fail
