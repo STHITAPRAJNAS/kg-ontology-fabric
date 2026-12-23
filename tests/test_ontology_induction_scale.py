@@ -562,3 +562,27 @@ def test_kb_level_induction_does_not_approve_a_class_no_cited_text_mentions() ->
     invented = tbox.classes["PaymentServiceWarpDrive"]
     assert invented.status == OntologyStatus.QUARANTINED_CANDIDATE
     assert invented.source_kb_ids == [] and invented.support_chunk_count == 0
+
+
+def test_exactly_parsed_chunks_never_reach_the_llm_during_induction() -> None:
+    """Went unnoticed because without a running Ollama the call failed before it was counted."""
+
+    class _Counting(StructuredLLMExtractorAdapter):
+        calls = 0
+
+        def generate_text_sync(self, prompt: str, system_prompt: str = "", **_: object) -> str | None:
+            type(self).calls += 1
+            return "{}"
+
+    inducer = AutomatedOntologyInducer(
+        embedding_provider=SemanticFeatureHashEmbeddingProvider(default_dim=64),
+        llm_extractor=_Counting(provider="ollama", model_name="fake", use_live_llm=True),
+    )
+    chunk = VectorChunkRecord(
+        chunk_id="c", kb_id="k", tenant_id="t", doc_id="d", text="def pay(): ...", domain_tag="engineering",
+        metadata={"zero_model_parsed": True},
+    )  # fmt: skip
+    inducer.induce_enterprise_tbox({"k": [chunk]}, "t")
+    assert _Counting.calls == 0
+    inducer.induce_enterprise_tbox({"k": [chunk.model_copy(update={"metadata": {}})]}, "t")
+    assert _Counting.calls == 1

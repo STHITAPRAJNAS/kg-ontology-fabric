@@ -1123,8 +1123,13 @@ class AutomatedOntologyInducer:
             raw_classes.extend(c_list)
             raw_relations.extend(r_list)
         if self.llm_extractor is not None and getattr(self.llm_extractor, "use_live_llm", False):
+            # Code, CSV and warehouse chunks were parsed exactly: the LLM has nothing to add
+            prose_by_kb = {
+                kid: [c for c in chks if c.metadata.get("zero_model_parsed") is not True]
+                for kid, chks in sampled_by_kb.items()
+            }
             llm_c, llm_r = self._induce_llm_candidates_staged(
-                sampled_by_kb, seed_tbox=resolved_seed
+                prose_by_kb, seed_tbox=resolved_seed
             )
             raw_classes.extend(llm_c)
             raw_relations.extend(llm_r)
