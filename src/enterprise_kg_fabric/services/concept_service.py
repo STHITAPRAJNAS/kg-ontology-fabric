@@ -444,6 +444,38 @@ class ConceptService:
             include_shared=include_shared,
         )
 
+    async def search_concepts(
+        self,
+        tenant_id: str,
+        query: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        top_k: int = 5,
+        include_drafts: bool = False,
+        now: datetime | str | None = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        from ..concept_retrieval import search_concepts as _search_concepts
+
+        safe_tenant, safe_acls = self.security.enforce_principal(
+            tenant_id,
+            list(caller_acl_groups) if caller_acl_groups is not None else None,
+            required_role="reader",
+        )
+        return await _search_concepts(
+            safe_tenant,
+            query,
+            caller_acl_groups=safe_acls,
+            domain_filter=domain_filter,
+            top_k=top_k,
+            include_drafts=include_drafts,
+            vector_store=self.vector_store,
+            embedding_provider=self.embedding_provider,
+            now=now,
+            include_shared=include_shared,
+        )
+
     async def review_concept(
         self,
         tenant_id: str,

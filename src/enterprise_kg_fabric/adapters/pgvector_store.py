@@ -1037,6 +1037,20 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def search_concept_records(
+        self,
+        tenant_id: str,
+        query_text: str,
+        query_embedding: Sequence[float],
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 40,
+        include_shared: bool = True,
+    ) -> list[dict[str, Any]]:
+        return []
+
     async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
         return False
 
@@ -1342,6 +1356,65 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             out.append(rec.model_copy(deep=True))
         out.sort(key=lambda c: (c.domain_path, c.concept_id))
         return out
+
+    async def search_concept_records(
+        self,
+        tenant_id: str,
+        query_text: str,
+        query_embedding: Sequence[float],
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 40,
+        include_shared: bool = True,
+    ) -> list[dict[str, Any]]:
+        from ..concept_retrieval import (
+            compute_lexical_concept_score,
+            extract_query_concept_target,
+            match_concept_tier,
+            query_content_tokens,
+        )
+
+        visible = await self.list_concepts(
+            tenant_id,
+            caller_acl_groups=caller_acl_groups,
+            domain_filter=domain_filter,
+            statuses=statuses,
+            include_shared=include_shared,
+            include_hidden_internal=False,
+        )
+        if not visible:
+            return []
+        norm_q, core_q = extract_query_concept_target(query_text)
+        q_tokens = query_content_tokens(query_text)
+        q_vec = list(query_embedding)
+        rows: list[dict[str, Any]] = []
+        for rec in visible:
+            c_vec = self._concept_embeddings.get((rec.tenant_id, rec.concept_id))
+            if c_vec is None:
+                stxt = self._build_concept_search_text(rec) or rec.title
+                c_vec = self.embedding_provider.embed_text(stxt, dim=self.canonical_dim)
+                self._concept_embeddings[(rec.tenant_id, rec.concept_id)] = list(c_vec)
+            vec_sim = cosine_similarity(q_vec, c_vec) if q_vec and c_vec else 0.0
+            lex_sc = compute_lexical_concept_score(rec, q_tokens)
+            tier = match_concept_tier(rec, norm_q, core_q)
+            rows.append(
+                {
+                    "concept": rec,
+                    "lexical_score": lex_sc,
+                    "vector_score": max(0.0, float(vec_sim)),
+                    "_tier": tier,
+                }
+            )
+        rows.sort(
+            key=lambda r: (
+                -r["_tier"],
+                -(r["lexical_score"] + 0.5 * r["vector_score"]),
+                r["concept"].concept_id,
+            )
+        )
+        return rows[: max(1, int(limit))]
 
     async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
         existed = self._concepts.pop((tenant_id, concept_id), None) is not None
@@ -4532,6 +4605,94 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 continue
             out.append(rec)
         return out
+
+    async def search_concept_records(
+        self,
+        tenant_id: str,
+        query_text: str,
+        query_embedding: Sequence[float],
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        limit: int = 40,
+        include_shared: bool = True,
+    ) -> list[dict[str, Any]]:
+        from ..concept_models import ConceptRecord
+        from ..concept_retrieval import extract_query_concept_target
+
+        acl_list = (
+            [str(g).lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
+        )
+        st_list = [str(s).lower() for s in statuses] if statuses else None
+        dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
+        tenants = [tenant_id, SHARED_TENANT_ID] if include_shared else [tenant_id]
+        vec_str = "[" + ",".join(f"{float(v):.6f}" for v in query_embedding) + "]"
+        safe_lim = max(1, int(limit))
+        norm_q, core_q = extract_query_concept_target(query_text)
+        exact_probes = sorted({p for p in (norm_q, core_q) if p})
+
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                WITH filtered AS (
+                    SELECT
+                        concept_id,
+                        concept_json,
+                        ts_rank_cd(tsv, websearch_to_tsquery('english', $6)) AS lex_score,
+                        CASE
+                            WHEN canonical_embedding IS NOT NULL
+                            THEN GREATEST(0.0, 1.0 - (canonical_embedding <=> $7::vector))
+                            ELSE 0.0
+                        END AS vec_score,
+                        CASE
+                            WHEN btrim(regexp_replace(lower(title), '[^a-z0-9]+', ' ', 'g')) = ANY($9::text[])
+                              OR EXISTS (
+                                    SELECT 1
+                                    FROM jsonb_array_elements_text(aliases) AS al(val)
+                                    WHERE btrim(regexp_replace(lower(al.val), '[^a-z0-9]+', ' ', 'g')) = ANY($9::text[])
+                              )
+                            THEN 100.0
+                            ELSE 0.0
+                        END AS exact_boost
+                    FROM kg_concepts
+                    WHERE tenant_id = ANY($1::text[])
+                      AND NOT (acl_groups ? '__acl_conflict_hidden__')
+                      AND ($2::text[] IS NULL OR status = ANY($2::text[]))
+                      AND ($3::text[] IS NULL OR acl_groups ? 'public' OR acl_groups ?| $3::text[])
+                      AND (
+                            $4::text[] IS NULL
+                            OR lower(domain_path) = ANY($4::text[])
+                            OR lower(domain_path) LIKE ANY($5::text[])
+                      )
+                ),
+                exact_or_top AS (
+                    SELECT *
+                    FROM filtered
+                    ORDER BY (exact_boost + lex_score + 0.5 * vec_score) DESC, concept_id ASC
+                    LIMIT $8
+                )
+                SELECT concept_json, lex_score, vec_score
+                FROM exact_or_top
+                """,
+                tenants,
+                st_list,
+                acl_list,
+                dom_exact,
+                dom_prefixes,
+                query_text,
+                vec_str,
+                safe_lim,
+                exact_probes,
+            )
+        return [
+            {
+                "concept": ConceptRecord.model_validate(self._parse_json_safe(r["concept_json"])),
+                "lexical_score": float(r["lex_score"] or 0.0),
+                "vector_score": float(r["vec_score"] or 0.0),
+            }
+            for r in rows
+        ]
 
     async def delete_concept(self, tenant_id: str, concept_id: str) -> bool:
         async with self._scoped_conn(tenant_id) as conn:

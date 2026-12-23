@@ -1066,6 +1066,29 @@ class EnterpriseKGOntologyService:
             include_shared=include_shared,
         )
 
+    async def search_concepts(
+        self,
+        tenant_id: str,
+        query: str,
+        *,
+        caller_acl_groups: Sequence[str] | None = None,
+        domain_filter: Sequence[str] | None = None,
+        top_k: int = 5,
+        include_drafts: bool = False,
+        now: Any = None,
+        include_shared: bool = True,
+    ) -> list[Any]:
+        return await self.concepts.search_concepts(
+            tenant_id=tenant_id,
+            query=query,
+            caller_acl_groups=caller_acl_groups,
+            domain_filter=domain_filter,
+            top_k=top_k,
+            include_drafts=include_drafts,
+            now=now,
+            include_shared=include_shared,
+        )
+
     async def review_concept(
         self,
         tenant_id: str,

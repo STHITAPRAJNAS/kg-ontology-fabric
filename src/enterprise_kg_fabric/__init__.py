@@ -94,6 +94,7 @@ from .okf_bundles import (
     validate_okf_v03_bundle,
 )
 from .acl import combine_acls, resolve_row_acl
+from .concept_retrieval import ConceptCard, search_concepts
 from .claim_checker import (
     ChainedClaimChecker,
     Claim,
@@ -417,6 +418,8 @@ __all__ = [
     "HydrationReport",
     "combine_acls",
     "resolve_row_acl",
+    "ConceptCard",
+    "search_concepts",
     "Claim",
     "ClaimVerdict",
     "ClaimChecker",
