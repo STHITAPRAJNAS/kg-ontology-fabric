@@ -2572,6 +2572,23 @@ def export_okf_bundle_files(
         "steward_verified_at",
     }
 
+    table_nodes = {
+        eid: e for eid, e in visible_entities.items() if e.ontology_class == "DataTable" and eid in path_by_eid
+    }
+
+    def _tables_for(names: Sequence[str]) -> list[tuple[str, Any]]:
+        """Visible tables that the pages name. A short name that fits several tables is left out."""
+        found: dict[str, Any] = {}
+        for name in names:
+            fits = [
+                eid
+                for eid, e in table_nodes.items()
+                if e.canonical_name.lower() == name or e.canonical_name.lower().endswith(f".{name}")
+            ]
+            if len(fits) == 1:
+                found[fits[0]] = table_nodes[fits[0]]
+        return sorted(found.items(), key=lambda kv: kv[1].canonical_name)
+
     def _render_synthesized_concept_file(
         c_rec: Any,
         rel_path: str,
@@ -2641,6 +2658,14 @@ def export_okf_bundle_files(
         ]
         if ver_items:
             fm_c["verified"] = ver_items
+        tables = _tables_for(c_rec.data_refs)
+        if len(tables) == 1 and _RESOURCE_TABLE_FQN_RE.match(str(tables[0][1].properties.get("resource") or "")):
+            fm_c["resource"] = str(tables[0][1].properties["resource"])
+        fm_relations, prose_rel_lines = list(fm_relations), list(prose_rel_lines)
+        for t_eid, t_ent in tables:
+            href = posixpath.relpath(path_by_eid[t_eid], src_dir)
+            fm_relations.append({"type": "describes_asset", "target": href})
+            prose_rel_lines.append(f"- **DESCRIBES_ASSET**: [{t_ent.canonical_name}]({href})")
         if fm_relations:
             fm_c["relations"] = fm_relations
 

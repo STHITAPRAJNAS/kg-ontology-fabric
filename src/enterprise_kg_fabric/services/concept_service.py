@@ -20,6 +20,7 @@ from ..concept_models import (
     ConceptRecord,
     ConceptSection,
     VerificationEvent,
+    table_mentions,
 )
 from ..concept_writer import ConceptWriter, _has_polarity_flip, missing_runbook_steps
 from ..llm_budget import LLMBudget
@@ -182,6 +183,7 @@ class ConceptService:
                             )
                         )
                 updated.sections = new_sections
+                updated.data_refs = []  # they may come from the text that is gone
                 updated.description = new_sections[0].claims[0].text if new_sections else ""
                 # Meaning changed, so earlier reviews no longer cover this content (OKF v0.3 trust rule)
                 updated.generated_at = self._next_generated_at(updated)
@@ -503,6 +505,9 @@ class ConceptService:
                 if new_rec is None or (prior is None and not new_rec.sections):
                     continue
 
+                new_rec.data_refs = table_mentions(
+                    "\n".join(texts.get(f"{p.kb_id}::{p.page_id}", texts.get(p.page_id, "")) for p in grp_pages)
+                )
                 if prior is not None:
                     # Task 16 meaning-preservation check: if normalized claims did not change,
                     # preserve `generated_at`, `status`, and `verified` reviews!

@@ -177,7 +177,9 @@ A large wiki is mostly notes, news and old plans. Reading every chunk with an LL
 
 Each can be made alone. `scope: "graph"` in `POST /v1/graph/build` makes the ontology and the facts, `scope: "okf"` writes the concepts, and `"all"` (the default) does both. Writing or reviewing a concept never changes the ontology.
 
-One link is still missing: a concept written from a wiki page points to that page, but not to the warehouse table that holds its data, or to its ontology class. Tables loaded from a catalog do carry a `resource` pointer.
+It is not one chain. Facts and concepts are two branches from the same picked pages, and they meet in the bundle. A fact is only "A, relation, B", so a definition or a policy exception cannot be rebuilt from the graph.
+
+An exported concept has two kinds of pointer. `sources` are the pages its words come from. `resource` is the table its data is in: if a source page names a table such as `gold.refunds`, and that name fits exactly one catalog table the reader may see, the export links to it. If two tables fit, it does not guess. The page has to name the table; the app does not work out which table a metric comes from.
 
 ### Writing
 

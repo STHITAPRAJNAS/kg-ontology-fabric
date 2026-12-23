@@ -101,6 +101,15 @@ class VerificationEvent(BaseModel):
     at: str
 
 
+_TABLE_NAME_RE = re.compile(r"(?<![\w.@/:-])[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*){1,3}(?![\w@/-]|\.\w)", re.IGNORECASE)
+
+
+def table_mentions(text: str, limit: int = 50) -> list[str]:
+    """Dotted names in `text` that could be tables, in lower case. Whether they are is checked later."""
+    names = sorted({m.group(0).lower() for m in _TABLE_NAME_RE.finditer(text)} - {"e.g", "i.e"})
+    return names[:limit]
+
+
 class ConceptRecord(BaseModel):
     concept_id: str
     tenant_id: str = "enterprise_default"
@@ -121,6 +130,9 @@ class ConceptRecord(BaseModel):
     conflict_ids: list[str] = Field(default_factory=list)
     variant_concept_ids: list[str] = Field(default_factory=list)
     draft_reason: str = ""
+    # Names of tables that the source pages mention, such as "gold.refunds". An export turns a name into
+    # a pointer only when it fits exactly one table the caller may see.
+    data_refs: list[str] = Field(default_factory=list)
     content_sha256: str = ""
 
     def model_post_init(self, __context: object) -> None:

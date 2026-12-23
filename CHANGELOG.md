@@ -12,6 +12,7 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - Questions that no concept could answer raise the priority of the pages that did, once three different callers have asked.
 
 - Ontology and OKF concepts can be built apart: `scope` is `graph`, `okf` or `all` in `POST /v1/graph/build` and the MCP build tool.
+- An exported concept links to the catalog tables that its source pages name (`resource` and `describes_asset`).
 
 ### Fixed (2026-12-23)
 - **Reviewing a concept re-saved the whole ontology** to log the review, and could overwrite an ontology change made at the same moment. Reviews now have their own table, `kg_concept_audit`. The audit list no longer names concepts the caller may not see.
