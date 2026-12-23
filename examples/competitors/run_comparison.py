@@ -79,9 +79,10 @@ def run_ours(docs: list[dict], model: str) -> tuple[dict[str, set[Fact]], dict]:
 
 
 def run_ontology_anything(docs: list[dict], model: str, command: str, url: str, work: Path) -> tuple[dict[str, set[Fact]], dict]:
+    # Its `ollama` provider kind made qwen3:8b write without end. This kind works, so it is the one compared.
     (work / "config.toml").write_text(
-        f'default_provider = "local"\n[[providers]]\nname = "local"\nkind = "ollama"\nbase_url = "{url}"\n'
-        f'text_model = "{model}"\nnum_ctx = 8192\nthink = false\n',
+        f'[[providers]]\nname = "local"\nkind = "openai_compatible"\nbase_url = "{url}/v1"\n'
+        f'text_model = "{model}"\ntimeout_secs = 120\n',
         encoding="utf-8",
     )
     out: dict[str, set[Fact]] = {}
