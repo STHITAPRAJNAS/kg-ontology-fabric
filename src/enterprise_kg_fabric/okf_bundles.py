@@ -1502,6 +1502,17 @@ def compile_okf_bundle(
                 sub_rel.range_classes.append(parent_cls)
         subclass_relations_induced += 1
 
+    # 1b. Files that define a class or a relation are schema, not things in the graph
+    from .ontology_files import compile_ontology_files, ontology_file_type
+
+    onto = compile_ontology_files(files, draft, kb_id, bundle_id)
+    for name, cdef in onto.classes.items():
+        cdef.domain_path = cdef.domain_path or normalize_domain_path(root_domain)
+        discovered_domains.add(cdef.domain_path)
+        induced_classes.add(name)
+        subclass_relations_induced += bool(cdef.parent_class)
+    induced_relations.update(onto.relations)
+
     # 2. First pass over non-reserved `.md` files: validate frontmatter `type`, resolve `domain_path`, & index concept paths
     concepts_by_key: dict[str, dict[str, Any]] = {}
     name_to_key: dict[str, str] = {}
@@ -1515,6 +1526,8 @@ def compile_okf_bundle(
         if fm is None or not isinstance(raw_type, str) or not raw_type.strip():
             # Per OKF v0.2/v0.3 spec: files without frontmatter `type` (e.g. README.md) are ignored.
             ignored_non_okf += 1
+            continue
+        if ontology_file_type(fm) is not None:
             continue
 
         cls_name = _normalize_okf_type_name(raw_type)
@@ -1710,6 +1723,8 @@ def compile_okf_bundle(
             induced_relations.add(pred)
         else:
             rdef = draft.relations[pred]
+            if rdef.defined_in:
+                return  # its own file says where it may start and end
             if subj_cls not in rdef.domain_classes and rdef.domain_classes:
                 rdef.domain_classes.append(subj_cls)
             if obj_cls not in rdef.range_classes and rdef.range_classes:
@@ -2069,13 +2084,46 @@ def compile_okf_bundle(
                 )
             )
 
+    # The wording of a definition stays searchable, without turning the class into a thing in the graph.
+    for rel_path, name in onto.paths.items():
+        doc_slug = re.sub(r"[^A-Za-z0-9_]+", "_", f"{bundle_id}_{_concept_key_from_path(rel_path)}").strip("_")
+        docs.append(
+            RawDocumentInput(
+                doc_id=f"okf_{doc_slug}"[:120],
+                kb_id=kb_id,
+                tenant_id=tenant_id,
+                domain_tag=root_domain or "okf_bundle",
+                title=name,
+                source_uri=f"okf://{bundle_id}/{rel_path}",
+                acl_groups=list(base_acls),
+                content=_split_frontmatter(files[rel_path], rel_path)[1].strip() or name,
+                metadata={
+                    "okf_bundle_id": bundle_id,
+                    "okf_version": okf_version,
+                    "okf_path": rel_path,
+                    "domain_path": root_domain,
+                    "zero_model_parsed": True,
+                    "structured_entities": [],
+                    "structured_triples": [],
+                },
+            )
+        )
+    schema_links = set()
+    for link in unresolved_links:
+        src, _, tgt = link.partition(" -> ")
+        base = "" if tgt.startswith("/") else posixpath.dirname(src)
+        if posixpath.normpath(posixpath.join(base, tgt.lstrip("/"))) in onto.paths:
+            schema_links.add(link)
+    unresolved_links = [x for x in unresolved_links if x not in schema_links]
+
     draft.updated_at = utc_now_iso()
     stats = {
         "bundle_id": bundle_id,
         "bundle_title": bundle_title,
         "okf_version": okf_version,
         "domain_paths_discovered": sorted(d for d in discovered_domains if d),
-        "concept_files_parsed": len(concepts_by_key),
+        "concept_files_parsed": len(concepts_by_key) + len(onto.paths),
+        "ontology_names": sorted({*onto.classes, *onto.relations}),
         "ignored_non_okf_files": ignored_non_okf,
         "log_entries_parsed": log_entries,
         "domain_classes_induced": len(induced_classes),

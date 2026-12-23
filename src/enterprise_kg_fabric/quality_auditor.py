@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import deque
+from collections import Counter, deque
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
@@ -299,11 +299,14 @@ class KGQualityAuditor:
             )
             if not shacl_conforms:
                 shacl_violations = max(1, shacl_report.lower().count("constraint violation"))
+                broken = Counter(re.findall(r"Result Path: (?:\w+:|<\S*[#/])(\w+)", shacl_report))
+                where = ", ".join(f"{name} ({n})" for name, n in broken.most_common(5))
                 findings.append(
                     QualityIssueFinding(
                         severity="HIGH",
                         category="TBOX",
-                        message=f"W3C SHACL validation failed with {shacl_violations} violation(s).",
+                        message=f"W3C SHACL validation failed with {shacl_violations} violation(s)"
+                        + (f": {where}." if where else "."),
                         remediation="Inspect GET /v1/ontology/export.ttl and align missing entity/edge properties.",
                     )
                 )
@@ -386,8 +389,8 @@ class KGQualityAuditor:
                 dr_violations += 1
                 dr_violating_ids.append(edge.edge_id)
                 continue
-            dom_ok = (not rel_def.domain_classes) or (src.ontology_class in rel_def.domain_classes)
-            rng_ok = (not rel_def.range_classes) or (tgt.ontology_class in rel_def.range_classes)
+            dom_ok = (not rel_def.domain_classes) or tbox.is_a(src.ontology_class, rel_def.domain_classes)
+            rng_ok = (not rel_def.range_classes) or tbox.is_a(tgt.ontology_class, rel_def.range_classes)
             if not (dom_ok and rng_ok):
                 dr_violations += 1
                 dr_violating_ids.append(edge.edge_id)

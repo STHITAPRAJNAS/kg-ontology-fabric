@@ -190,7 +190,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--questions", default="", help="Optional path to newline-delimited demand questions file")
     p_sc.add_argument("--out", required=True, help="Output CSV file path")
 
-    # 8. `kg-fabric version`
+    # 8. `kg-fabric check-ontology` and `kg-fabric propose-ontology`
+    p_chk = sub.add_parser(
+        "check-ontology",
+        help="Check a folder of ontology files (no database needed); exit code 1 if anything is wrong",
+    )
+    p_chk.add_argument("folder", help="Bundle folder with the ontology files")
+    p_chk.add_argument("--turtle", default="", help="Also write the compiled OWL, SHACL and SKOS to this file")
+    p_prop = sub.add_parser(
+        "propose-ontology",
+        help="List or write draft files for classes and relations that builds found and the folder does not define",
+    )
+    p_prop.add_argument("folder", help="Bundle folder with the ontology files")
+    p_prop.add_argument("--tenant", required=True, help="Tenant ID")
+    p_prop.add_argument("--write", action="store_true", help="Write the new files (default: only list them)")
+
+    # 9. `kg-fabric version`
     sub.add_parser("version", help="Print installed kg-fabric version")
 
     return parser
@@ -458,6 +473,58 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         rep_out = _run_async_cli(_run_repair)
         print(_json.dumps(rep_out, indent=2))
+        return 0
+
+    if args.command in {"check-ontology", "propose-ontology"}:
+        from pathlib import Path
+
+        folder = Path(args.folder)
+        files = {
+            p.relative_to(folder).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(folder.rglob("*.md"))
+            if not any(part.startswith(".") for part in p.relative_to(folder).parts)
+        }
+        from .ontology_files import check_ontology_files, compile_ontology_files, has_ontology_files
+
+        if args.command == "check-ontology":
+            problems = check_ontology_files(files)
+            if not problems and not has_ontology_files(files):
+                problems = [f"{folder}: no ontology files found."]
+            for line in problems:
+                print(line)
+            if problems:
+                print(f"{len(problems)} problem(s).")
+                return 1
+            if args.turtle:
+                from .models import EnterpriseCompiledTBox
+                from .ontology_inducer import OWLSHACLCompiler
+
+                tbox = EnterpriseCompiledTBox(tenant_id="check")
+                compile_ontology_files(files, tbox, "check", "check")
+                Path(args.turtle).write_text(OWLSHACLCompiler.export_turtle(tbox), encoding="utf-8")
+            print("The ontology files are fine.")
+            return 0
+
+        from .service import EnterpriseKGOntologyService
+
+        svc = EnterpriseKGOntologyService.from_env()
+
+        async def _run_propose() -> dict[str, dict[str, str] | list[str]]:
+            try:
+                return await svc.propose_ontology_files(args.tenant, files)
+            finally:
+                await svc.close()
+
+        found = _run_async_cli(_run_propose)
+        for path, text in found["files"].items():  # type: ignore[index]
+            print(f"{'wrote' if args.write else 'new'}: {path}")
+            if args.write:
+                target = folder / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("x", encoding="utf-8", newline="\n") as fh:  # never overwrite
+                    fh.write(text)
+        for note in found["notes"]:  # type: ignore[index]
+            print(f"note: {note}")
         return 0
 
     if args.command == "import-page-metadata":

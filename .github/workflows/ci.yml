@@ -25,6 +25,8 @@ jobs:
         run: ruff check src tests
       - name: Run full pytest suite
         run: pytest tests/ -v
+      - name: Check the example ontology
+        run: kg-fabric check-ontology examples/ontology_payments
       - name: Build sdist & wheel and verify isolated install
         run: |
           python -m build

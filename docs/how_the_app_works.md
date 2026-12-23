@@ -181,6 +181,10 @@ It is not one chain. Facts and concepts are two branches from the same picked pa
 
 An exported concept has two kinds of pointer. `sources` are the pages its words come from. `resource` is the table its data is in: if a source page names a table such as `gold.refunds`, and that name fits exactly one catalog table the reader may see, the export links to it. If two tables fit, it does not guess. The page has to name the table; the app does not work out which table a metric comes from.
 
+### The ontology as files
+
+The classes and relations can also be written as OKF files, reviewed in Git and compiled into the schema. A build then cannot change them. See [Writing the ontology as OKF files](./ontology_as_files.md).
+
 ### When a team writes its own OKF bundle
 
 Send it to `POST /v1/okf/ingest` (or `kg-fabric extract <folder or zip>` to try it without a database). No LLM is used.

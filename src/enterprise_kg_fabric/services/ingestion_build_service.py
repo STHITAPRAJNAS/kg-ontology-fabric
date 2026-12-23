@@ -2218,6 +2218,7 @@ class GraphIngestionAndBuildService:
                         tbox=tbox,
                         entities=ents_for_shacl,
                         edges=edges_for_shacl,
+                        complete=False,  # a build sees only the pages it changed
                     )
 
                 # Persist planned entity IDs on saga BEFORE graph write so crash reconciliation knows exact touch set

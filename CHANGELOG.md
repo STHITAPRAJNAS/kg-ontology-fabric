@@ -14,7 +14,18 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - Ontology and OKF concepts can be built apart: `scope` is `graph`, `okf` or `all` in `POST /v1/graph/build` and the MCP build tool.
 - An exported concept links to the catalog tables that its source pages name (`resource` and `describes_asset`).
 
+### Added: the ontology as reviewed files (2026-12-23)
+Guide: [`docs/ontology_as_files.md`](docs/ontology_as_files.md).
+
+- One OKF file per class or relation (`type: Ontology Class`, `type: Ontology Relation`) compiles into the schema, with parents, synonyms, disjoint classes, policies, and rules for relations and properties. **Changed:** such a file used to become an item in the graph.
+- `kg-fabric check-ontology` checks the files in CI. `kg-fabric propose-ontology` writes draft files for classes that builds found. REST: `POST /v1/ontology/files/check` and `/propose`.
+- `KG_FABRIC_ONTOLOGY_SOURCE=files` makes every new class wait for a reviewed file.
+
 ### Fixed (2026-12-23)
+- **Synonyms were exported as `owl:equivalentClass`**, which declares a second class. They are now `skos:altLabel`.
+- **A SHACL check that crashed was reported as passed.** It now counts as failed.
+- **Subclasses were refused** where a relation named their parent class, in the strict fact check, the quality report and the turning of swapped facts.
+- **A proposal that only changed whether a relation is transitive, or its inverse, was lost** on merge.
 - **Reviewing a concept re-saved the whole ontology** to log the review, and could overwrite an ontology change made at the same moment. Reviews now have their own table, `kg_concept_audit`. The audit list no longer names concepts the caller may not see.
 - **Sending an OKF bundle again did not update the graph.** A changed relation was ignored when the text was the same, and a removed file kept its facts. Changes now apply. Removed files are reported, and deleted with `remove_missing`. The same fix covers catalog tables whose keys change. After the upgrade, documents that carry their own facts are read once more, without an LLM.
 - **Swapped facts** are turned round and checked again instead of being lost.

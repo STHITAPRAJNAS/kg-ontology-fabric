@@ -251,3 +251,30 @@ async def test_concept_reviews_are_kept_per_tenant() -> None:
                 OntologyAuditEntry(entry_id="e1", tenant_id=tenant, action="CONCEPT_APPROVE", concept_kind="OKF_CONCEPT", concept_name=f"c-{tenant}")
             )
         assert [e.concept_name for e in await store.list_concept_audit("t1")] == ["c-t1"]
+
+
+@pytest.mark.asyncio
+async def test_ontology_rules_survive_postgres_and_a_staged_change() -> None:
+    from enterprise_kg_fabric.okf_bundles import OKFBundleIngestionRequest
+    from enterprise_kg_fabric.ontology_governance import MergeOntologyProposalRequest
+
+    root = Path(__file__).parents[1] / "examples" / "ontology_payments"
+    files = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in root.rglob("*.md")}
+    pi = "ontology/classes/payment_instruction.md"
+    async with _Db() as db:
+
+        async def service() -> EnterpriseKGOntologyService:
+            return EnterpriseKGOntologyService(vector_store=await db.app_store(), canonical_embedding_dim=64)
+
+        def request(f: dict[str, str], staged: bool) -> OKFBundleIngestionRequest:
+            return OKFBundleIngestionRequest(tenant_id="t", kb_id="onto", bundle_id="onto", files=f, stage_as_proposal=staged)
+
+        await (await service()).ingest_okf_bundle(request(files, False))
+        before = (await (await service()).load_or_get_tbox("t")).classes["PaymentInstruction"]
+        assert before.relation_rules[0].max_count == 1 and before.disjoint_with == ["SettlementRecord"]
+        staged = await (await service()).ingest_okf_bundle(request({**files, pi: files[pi].replace("max: 1", "max: 2")}, True))
+        svc = await service()
+        assert (await svc.load_or_get_tbox("t")).classes["PaymentInstruction"].relation_rules[0].max_count == 1
+        await svc.merge_ontology_proposal(staged.proposal_id, MergeOntologyProposalRequest(tenant_id="t"))
+        after = (await (await service()).load_or_get_tbox("t")).classes["PaymentInstruction"]
+        assert after.relation_rules[0].max_count == 2 and after.defined_in == f"okf://onto/{pi}"

@@ -1140,6 +1140,9 @@ class EnterpriseKGOntologyService:
             note=note,
         )
 
+    async def propose_ontology_files(self, tenant_id: str, files: dict[str, str]) -> dict[str, Any]:
+        return await self.governance.propose_ontology_files(tenant_id, files)
+
     async def export_ontology_okf_bundle(
         self,
         tenant_id: str = "enterprise_default",

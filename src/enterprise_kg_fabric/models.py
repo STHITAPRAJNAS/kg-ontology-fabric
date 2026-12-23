@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -322,6 +322,26 @@ class VectorChunkRecord(BaseModel):
             self.native_embedding_dim = len(self.native_embedding)
 
 
+class OntologyRelationRule(BaseModel):
+    """What one class requires of one relation, checked with SHACL."""
+
+    predicate: str
+    target_classes: list[str] = Field(default_factory=list)
+    min_count: int | None = None
+    max_count: int | None = None
+    differs_from: str | None = Field(
+        default=None, description="Predicate that may not lead to the same item, e.g. maker and approver."
+    )
+
+
+class OntologyPropertyRule(BaseModel):
+    """What one class requires of one property, checked with SHACL."""
+
+    name: str
+    required: bool = False
+    pattern: str = ""
+
+
 class OntologyClassDef(BaseModel):
     """Terminological Box (TBox) Class Definition with cross-KB alignment & Domain/Subdomain provenance."""
 
@@ -342,6 +362,14 @@ class OntologyClassDef(BaseModel):
     )
     synonyms: list[str] = Field(default_factory=list)
     required_properties: list[str] = Field(default_factory=list)
+    property_rules: list[OntologyPropertyRule] = Field(default_factory=list)
+    relation_rules: list[OntologyRelationRule] = Field(default_factory=list)
+    disjoint_with: list[str] = Field(default_factory=list)
+    policies: list[str] = Field(default_factory=list, description="Titles of the policies that govern this class.")
+    defined_in: str = Field(
+        default="",
+        description="`okf://<bundle>/<path>` of the ontology file that defines this class. Builds may not change it then.",
+    )
     source_kb_ids: list[str] = Field(default_factory=list)
     support_chunk_count: int = 1
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
@@ -371,6 +399,10 @@ class OntologyRelationDef(BaseModel):
     is_functional: bool = False
     is_transitive: bool = False
     inverse_predicate: str | None = None
+    defined_in: str = Field(
+        default="",
+        description="`okf://<bundle>/<path>` of the ontology file that defines this relation. Builds may not change it then.",
+    )
     source_kb_ids: list[str] = Field(default_factory=list)
     support_chunk_count: int = 1
     confidence: float = Field(default=0.90, ge=0.0, le=1.0)
@@ -447,6 +479,17 @@ class EnterpriseCompiledTBox(BaseModel):
     def resolve_class(self, raw_class_name: str) -> str:
         norm = re.sub(r"[^a-z0-9]", "", raw_class_name.strip().lower())
         return self.class_alias_to_canonical.get(norm, normalize_ontology_class_name(raw_class_name))
+
+    def is_a(self, class_name: str, wanted: Collection[str]) -> bool:
+        """True if the class, or a class above it, is one of `wanted`."""
+        seen: set[str] = set()
+        cur: str | None = class_name
+        while cur and cur not in seen:
+            if cur in wanted:
+                return True
+            seen.add(cur)
+            cur = self.classes[cur].parent_class if cur in self.classes else None
+        return False
 
     def resolve_predicate(self, raw_predicate: str) -> str:
         norm = normalize_ontology_predicate(raw_predicate)

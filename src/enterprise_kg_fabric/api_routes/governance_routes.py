@@ -416,6 +416,37 @@ def register_governance_routes(
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/v1/ontology/files/check")
+    async def check_ontology_files_endpoint(
+        req: OKFBundleIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        unwrap_principal(principal)
+        from ..okf_bundles import load_okf_bundle_files
+        from ..ontology_files import check_ontology_files
+
+        try:
+            problems = check_ontology_files(load_okf_bundle_files(req))
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": not problems, "problems": problems}
+
+    @app.post("/v1/ontology/files/propose")
+    async def propose_ontology_files_endpoint(
+        req: OKFBundleIngestionRequest,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        """Draft files for what builds found and the given files do not define. Changes nothing."""
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "writer")
+        tenant = enforcer.enforce_tenant(p, req.tenant_id)
+        from ..okf_bundles import load_okf_bundle_files
+
+        try:
+            return await svc.propose_ontology_files(tenant, load_okf_bundle_files(req))
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/okf/ingest", response_model=OKFBundleIngestionReport)
     async def ingest_okf_bundle_endpoint(
         req: OKFBundleIngestionRequest,

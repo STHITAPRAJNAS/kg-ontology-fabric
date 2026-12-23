@@ -5,7 +5,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from rdflib import OWL, RDF, RDFS, SH, XSD, BNode, Graph, Literal, Namespace, URIRef
+from rdflib import OWL, RDF, RDFS, SH, SKOS, XSD, BNode, Graph, Literal, Namespace, URIRef
+from rdflib.collection import Collection as RdfList
 
 from .domain_packs import DomainRulePack, resolve_domain_pack
 from .models import (
@@ -2434,8 +2435,11 @@ class OWLSHACLCompiler:
         return cleaned
 
     @staticmethod
-    def export_turtle(tbox: EnterpriseCompiledTBox) -> str:
+    def export_turtle(tbox: EnterpriseCompiledTBox, complete: bool = True) -> str:
+        """`complete=False` leaves out rules about missing facts, for checking only a part of the graph."""
+        iri = OWLSHACLCompiler._safe_iri_local
         g = Graph()
+        g.bind("skos", SKOS)
         g.bind("ent", ENT_NS)
         g.bind("upper", UPPER_NS)
         g.bind("owl", OWL)
@@ -2470,7 +2474,15 @@ class OWLSHACLCompiler:
             if cls_def.external_ref and cls_def.external_ref.startswith(("http://", "https://", "urn:")):
                 g.add((c_uri, RDFS.seeAlso, URIRef(cls_def.external_ref)))
             for syn in cls_def.synonyms:
-                g.add((c_uri, OWL.equivalentClass, ENT_NS[OWLSHACLCompiler._safe_iri_local(syn)]))
+                # A synonym is another word for the class. `owl:equivalentClass` would declare a second class.
+                g.add((c_uri, SKOS.altLabel, Literal(syn)))
+            for other in cls_def.disjoint_with:
+                g.add((c_uri, OWL.disjointWith, ENT_NS[iri(other)]))
+            for policy in cls_def.policies:
+                g.add((ENT_NS.governedBy, RDF.type, OWL.AnnotationProperty))
+                g.add((c_uri, ENT_NS.governedBy, Literal(policy)))
+            if cls_def.status == OntologyStatus.DEPRECATED:
+                g.add((c_uri, OWL.deprecated, Literal(True)))
 
             # SHACL NodeShape ensuring every entity node has a canonicalName string
             shape_uri = ENT_NS[f"{safe_cls}Shape"]
@@ -2481,6 +2493,37 @@ class OWLSHACLCompiler:
             g.add((prop_bnode, SH.path, ENT_NS.canonicalName))
             g.add((prop_bnode, SH.datatype, XSD.string))
             g.add((prop_bnode, SH.minCount, Literal(1, datatype=XSD.integer)))
+            if cls_def.status != OntologyStatus.APPROVED:
+                continue  # a draft rule must not fail live data
+            for rule in cls_def.property_rules:
+                node = BNode()
+                g.add((shape_uri, SH.property, node))
+                g.add((node, SH.path, ENT_NS[iri(rule.name)]))
+                if rule.required and complete:
+                    g.add((node, SH.minCount, Literal(1)))
+                if rule.pattern:
+                    g.add((node, SH.pattern, Literal(rule.pattern)))
+            for rel in cls_def.relation_rules:
+                node = BNode()
+                g.add((shape_uri, SH.property, node))
+                g.add((node, SH.path, ENT_NS[iri(rel.predicate)]))
+                if rel.min_count and complete:
+                    g.add((node, SH.minCount, Literal(rel.min_count)))
+                if rel.max_count is not None:
+                    g.add((node, SH.maxCount, Literal(rel.max_count)))
+                if rel.differs_from:
+                    g.add((node, SH.disjoint, ENT_NS[iri(rel.differs_from)]))
+                if len(rel.target_classes) == 1:
+                    g.add((node, SH["class"], ENT_NS[iri(rel.target_classes[0])]))
+                elif rel.target_classes:
+                    options = []
+                    for target in rel.target_classes:
+                        option = BNode()
+                        g.add((option, SH["class"], ENT_NS[iri(target)]))
+                        options.append(option)
+                    head = BNode()
+                    RdfList(g, head, options)
+                    g.add((node, SH["or"], head))
 
         # 3. Declare Induced ObjectProperties (Relations)
         for pred_name, rel_def in tbox.relations.items():
@@ -2492,6 +2535,12 @@ class OWLSHACLCompiler:
                 g.add((p_uri, RDF.type, OWL.TransitiveProperty))
             g.add((p_uri, RDFS.label, Literal(pred_name)))
             g.add((p_uri, RDFS.comment, Literal(rel_def.description)))
+            for syn in rel_def.synonyms:
+                g.add((p_uri, SKOS.altLabel, Literal(syn)))
+            if rel_def.inverse_predicate:
+                g.add((p_uri, OWL.inverseOf, ENT_NS[iri(rel_def.inverse_predicate)]))
+            if rel_def.status == OntologyStatus.DEPRECATED:
+                g.add((p_uri, OWL.deprecated, Literal(True)))
             if len(rel_def.domain_classes) == 1:
                 g.add((p_uri, RDFS.domain, ENT_NS[OWLSHACLCompiler._safe_iri_local(rel_def.domain_classes[0])]))
             if len(rel_def.range_classes) == 1:
@@ -2504,17 +2553,27 @@ class OWLSHACLCompiler:
         tbox: EnterpriseCompiledTBox,
         entities: Sequence[KGEntityNode],
         edges: Sequence[KGRelationEdge],
+        complete: bool = True,
     ) -> tuple[bool, str]:
-        shacl_ttl = OWLSHACLCompiler.export_turtle(tbox)
+        shacl_ttl = OWLSHACLCompiler.export_turtle(tbox, complete=complete)
         shapes_graph = Graph().parse(data=shacl_ttl, format="turtle")
 
         data_graph = Graph()
         data_graph.bind("ent", ENT_NS)
+        # A rule for a class also holds for the classes below it.
+        for triple in shapes_graph.triples((None, RDFS.subClassOf, None)):
+            data_graph.add(triple)
+        ruled = {p.name for c in tbox.classes.values() for p in c.property_rules}
 
         for ent in entities:
             e_uri = ENT_NS[OWLSHACLCompiler._safe_iri_local(ent.entity_id)]
             data_graph.add((e_uri, RDF.type, ENT_NS[OWLSHACLCompiler._safe_iri_local(ent.ontology_class)]))
             data_graph.add((e_uri, ENT_NS.canonicalName, Literal(ent.canonical_name, datatype=XSD.string)))
+            for name in ruled & set(ent.properties):
+                raw = ent.properties[name]
+                for value in raw if isinstance(raw, (list, tuple)) else [raw]:
+                    if value not in (None, ""):
+                        data_graph.add((e_uri, ENT_NS[OWLSHACLCompiler._safe_iri_local(name)], Literal(str(value))))
 
         entity_id_map = {
             e.entity_id: ENT_NS[OWLSHACLCompiler._safe_iri_local(e.entity_id)]
@@ -2539,4 +2598,4 @@ class OWLSHACLCompiler:
             )
             return bool(conforms), str(results_text)
         except Exception as exc:
-            return True, f"Fallback RDFS validation passed ({exc})"
+            return False, f"The SHACL check could not run: {exc}"

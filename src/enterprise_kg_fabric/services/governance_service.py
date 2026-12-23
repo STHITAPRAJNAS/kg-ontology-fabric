@@ -41,6 +41,12 @@ from ..okf_bundles import (
     load_okf_bundle_files,
     pack_okf_bundle_zip_bytes,
 )
+from ..ontology_files import (
+    definitions_without_a_file,
+    keep_file_definitions,
+    propose_ontology_files,
+    refuse_change_to_file_definition,
+)
 from ..ontology_governance import (
     CommentOntologyProposalRequest,
     CreateOntologyProposalRequest,
@@ -609,6 +615,7 @@ class OntologyGovernanceService:
                 for alias, canon in list(aliases.items()):
                     if canon == entry.concept_name:
                         aliases[alias] = entry.target_name
+        keep_file_definitions(new, prior)
 
     async def induce_ontology_from_schema(
         self,
@@ -646,6 +653,7 @@ class OntologyGovernanceService:
                     if norm:
                         tbox.relation_alias_to_canonical[norm] = rname
 
+            keep_file_definitions(tbox, prior_tbox)
             tbox.updated_at = utc_now_iso()
             await self.apply_ontology_evolution(prior_tbox, tbox)
             await self.save_and_publish_tbox(tbox)
@@ -700,6 +708,9 @@ class OntologyGovernanceService:
                 )
             )
 
+        refuse_change_to_file_definition(
+            tbox, [c.class_name for c in classes], [r.predicate for r in relations]
+        )
         for cls_def in classes:
             seeded = cls_def.model_copy(
                 update={"status": OntologyStatus.APPROVED, "confidence": 1.0}
@@ -884,6 +895,11 @@ class OntologyGovernanceService:
         if action not in {"approve", "reject", "merge"}:
             raise ValueError("action must be 'approve', 'reject', or 'merge'.")
 
+        refuse_change_to_file_definition(
+            tbox,
+            [req.concept_name] if kind == "CLASS" else [],
+            [req.concept_name] if kind == "RELATION" else [],
+        )
         actor = self.security.current_actor("local_admin")
         graph_items_updated = 0
         c_relinks: dict[str, str] = {}
@@ -1897,6 +1913,14 @@ class OntologyGovernanceService:
             safe_tenant, request, stats["bundle_id"], docs, caller_acls
         )
 
+        for kind, name, path in definitions_without_a_file(
+            draft_tbox, stats["bundle_id"], stats["ontology_names"]
+        ):
+            missing_files = sorted({*missing_files, f"{path} (was {name})" if path in files else path})
+            if request.remove_missing:
+                group = draft_tbox.classes if kind == "CLASS" else draft_tbox.relations
+                group[name].status = OntologyStatus.DEPRECATED
+
         if request.stage_as_proposal:
             prop_title = (
                 request.proposal_title.strip()
@@ -2018,6 +2042,13 @@ class OntologyGovernanceService:
             documents_ingested=len(docs),
             chunks_created=len(created_chunks),
         )
+
+    async def propose_ontology_files(self, tenant_id: str, files: dict[str, str]) -> dict[str, Any]:
+        """Draft files for classes and relations that builds found and `files` do not define. Changes nothing."""
+        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        new, notes = propose_ontology_files(tbox, files)
+        return {"files": new, "notes": notes}
 
     async def export_ontology_okf_bundle(
         self,

@@ -332,6 +332,13 @@ def apply_edits_to_draft_tbox(
     } & CORE_META_CLASSES
     if core:
         raise ValueError(f"Core catalog classes cannot be changed by a proposal: {sorted(core)}")
+    from .ontology_files import refuse_change_to_file_definition
+
+    refuse_change_to_file_definition(
+        draft_tbox,
+        [*(c.class_name for c in edits.upsert_classes), *edits.deprecate_classes, *edits.merge_classes],
+        [*(r.predicate for r in edits.upsert_relations), *edits.deprecate_relations, *edits.merge_relations],
+    )
     applied: list[str] = []
     c_merges = pending_class_merges if pending_class_merges is not None else {}
     r_merges = pending_relation_merges if pending_relation_merges is not None else {}
@@ -739,6 +746,7 @@ def _class_sig(c: OntologyClassDef) -> tuple[Any, ...]:
         c.parent_class,
         tuple(sorted(c.synonyms)),
         tuple(sorted(c.required_properties)),
+        repr((c.property_rules, c.relation_rules, sorted(c.disjoint_with), sorted(c.policies), c.defined_in)),
         c.status.value,
     )
 
@@ -751,6 +759,9 @@ def _relation_sig(r: OntologyRelationDef) -> tuple[Any, ...]:
         tuple(sorted(r.range_classes)),
         tuple(sorted(r.synonyms)),
         r.is_functional,
+        r.is_transitive,
+        r.inverse_predicate,
+        r.defined_in,
         r.status.value,
     )
 
@@ -839,6 +850,15 @@ def rebase_proposal_onto_live(
     for alias, canon in draft.relation_alias_to_canonical.items():
         if snap is None or snap.relation_alias_to_canonical.get(alias) != canon:
             eff.relation_alias_to_canonical[alias] = canon
+
+    if snap is not None:
+        for old, kept, live in (
+            (snap.class_alias_to_canonical, draft.class_alias_to_canonical, eff.class_alias_to_canonical),
+            (snap.relation_alias_to_canonical, draft.relation_alias_to_canonical, eff.relation_alias_to_canonical),
+        ):
+            for alias, canon in old.items():
+                if alias not in kept and live.get(alias) == canon:
+                    del live[alias]  # the branch dropped this synonym
 
     return eff, conflicts
 
@@ -949,6 +969,10 @@ def compute_tbox_diff(
                     "before": list(b_cls.required_properties),
                     "after": list(d_cls.required_properties),
                 }
+            for name in ("parent_class", "property_rules", "relation_rules", "disjoint_with", "policies", "defined_in"):
+                before, after = b_cls.model_dump()[name], d_cls.model_dump()[name]
+                if before != after:
+                    changes[name] = {"before": before, "after": after}
             if b_cls.status != d_cls.status:
                 changes["status"] = {"before": b_cls.status.value, "after": d_cls.status.value}
 

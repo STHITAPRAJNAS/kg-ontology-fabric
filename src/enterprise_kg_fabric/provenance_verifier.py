@@ -305,12 +305,12 @@ class QuoteProvenanceVerifier:
                     verified=False, hold_reason=f"UNAPPROVED_PREDICATE:{predicate}"
                 )
             if self.enforce_tbox_domain_range:
-                if rel_def.domain_classes and subject_class not in rel_def.domain_classes:
+                if rel_def.domain_classes and not tbox.is_a(subject_class, rel_def.domain_classes):
                     return TripleVerificationOutcome(
                         verified=False,
                         hold_reason=f"DOMAIN_CLASS_MISMATCH:{subject_class}_NOT_IN_{rel_def.domain_classes}",
                     )
-                if rel_def.range_classes and object_class not in rel_def.range_classes:
+                if rel_def.range_classes and not tbox.is_a(object_class, rel_def.range_classes):
                     return TripleVerificationOutcome(
                         verified=False,
                         hold_reason=f"RANGE_CLASS_MISMATCH:{object_class}_NOT_IN_{rel_def.range_classes}",

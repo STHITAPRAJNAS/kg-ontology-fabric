@@ -116,8 +116,8 @@ def _classes_when_turned(
 
     def fits(first: str, second: str) -> bool:
         return rel is None or (
-            (not rel.domain_classes or first in rel.domain_classes)
-            and (not rel.range_classes or second in rel.range_classes)
+            (not rel.domain_classes or tbox.is_a(first, rel.domain_classes))
+            and (not rel.range_classes or tbox.is_a(second, rel.range_classes))
         )
 
     if fits(object_class, subject_class):
@@ -282,9 +282,8 @@ class StructuredLLMExtractorAdapter:
 
             def _rel_rank(item: tuple[str, Any]) -> tuple[int, int, int, float, str]:
                 rname, rdef = item
-                endpoint_overlap = len(
-                    (set(rdef.domain_classes) | set(rdef.range_classes)) & selected_cls_names
-                )
+                ends = set(rdef.domain_classes) | set(rdef.range_classes)
+                endpoint_overlap = sum(1 for c in selected_cls_names if tbox.is_a(c, ends))
                 rel_tokens = set(
                     re.findall(r"[a-z0-9]{3,}", f"{rname} {rdef.description[:100]}".lower())
                 )
@@ -302,7 +301,7 @@ class StructuredLLMExtractorAdapter:
             active_rels.sort(key=lambda kv: kv[0])
 
         classes = [
-            f"- {name}" + (f": {c.description[:160]}" if c.description else "")
+            f"- {name}" + (f" (a kind of {c.parent_class})" if c.parent_class else "") + (f": {c.description[:160]}" if c.description else "")
             for name, c in active_classes
         ]
         preds = [
