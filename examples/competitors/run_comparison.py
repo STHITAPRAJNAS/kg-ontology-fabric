@@ -88,6 +88,8 @@ def run_ontology_anything(docs: list[dict], model: str, command: str, url: str, 
     errors = 0
     for pred, ((s, _), (o, _)) in ENDS.items():
         part = [d for d in docs if d["predicate"] == pred]
+        if not part:
+            continue
         rel = {"name": pred, "source": s, "target": o, "description": part[0]["predicate_description"]}
         schema = {"entity_types": [{"name": n, "properties": {"name": {"type": "string", "required": True}}, "keys": ["name"]} for n in dict.fromkeys((s, o))], "relation_types": [rel]}
         (work / f"{pred}.json").write_text(json.dumps(schema), encoding="utf-8")
