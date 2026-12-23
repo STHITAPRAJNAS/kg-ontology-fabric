@@ -122,8 +122,8 @@ async def test_upgrade_from_the_last_release_keeps_data_and_can_run_twice() -> N
         adm = await db.admin()
         await adm.execute((FIXTURES / "schema_v0_2.sql").read_text(encoding="utf-8"))
         await adm.execute(
-            "INSERT INTO unified_rag_chunks (chunk_id, kb_id, tenant_id, domain_tag, doc_id, text, content_sha256) "
-            "VALUES ('c1','k','t1','finance','d1','kept text','h')"
+            "INSERT INTO unified_rag_chunks (chunk_id, kb_id, tenant_id, domain_tag, doc_id, text, content_sha256, canonical_embedding) "
+            "VALUES ('c1','k','t1','finance','d1','kept text','h',array_fill(0.1, ARRAY[64])::vector)"
         )
         await adm.close()
         store = await db.app_store()
