@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import re
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .claim_checker import (
+    ChainedClaimChecker,
+    Claim,
+    ClaimChecker,
+    ClaimVerdict,
+    LLMClaimChecker,
+    RuleClaimChecker,
+)
 from .llama_index_bridge import LlamaIndexSchemaAndDynamicExtractor
 from .models import (
     ChunkExtractionResult,
@@ -56,6 +65,10 @@ _PLACEHOLDER_NAMES = frozenset(
     "unknown none null n/a na unspecified undefined other various it they this that".split()
 )
 _PLACEHOLDER_PHRASES = ("not mentioned", "not explicitly", "not specified", "not stated", "not provided", "not applicable")
+
+
+class ExtractionUnavailableError(RuntimeError):
+    """Raised when `use_live_llm=True` and the configured live LLM provider fails or its circuit breaker is open."""
 
 
 def _is_grounded_entity_name(name: str, text_lower: str) -> bool:
@@ -112,8 +125,10 @@ class StructuredLLMExtractorAdapter:
         ollama_base_url: str | None = None,
         ollama_timeout_sec: float = 120.0,
         default_verifier_mode: str | None = None,
+        claim_checker: ClaimChecker | None = None,
     ):
         self.provider = provider
+        self.claim_checker = claim_checker
         self.default_verifier_mode = (
             default_verifier_mode or os.environ.get("KG_FABRIC_VERIFIER_MODE", "exact")
         ).strip().lower() or "exact"
@@ -477,7 +492,7 @@ class StructuredLLMExtractorAdapter:
             return det_only
 
         live_caller = None
-        if self.use_live_llm and self.circuit_breaker.state != "OPEN":
+        if self.use_live_llm:
             if self.provider == "ollama":
                 live_caller = self._call_ollama_structured
             elif self.provider in ("gemini", "auto") and self.api_key:
@@ -489,30 +504,93 @@ class StructuredLLMExtractorAdapter:
             elif self.provider == "bedrock":
                 live_caller = self._call_bedrock_structured
 
+            if live_caller is None and self.provider != "auto":
+                raise ExtractionUnavailableError(
+                    f"Live LLM provider '{self.provider}' is unavailable or missing credentials."
+                )
+            if live_caller is not None and self.circuit_breaker.state == "OPEN":
+                raise ExtractionUnavailableError(
+                    f"Live LLM circuit breaker is OPEN for '{self.active_backend}'."
+                )
+
         if live_caller is not None:
             try:
                 payload = live_caller(chunk, tbox)
                 self.circuit_breaker.record_success()
-                entities: list[ExtractedEntityMention] = []
-                triples: list[ExtractedRelationTriple] = []
-                held_triples: list[HeldFactRecord] = []
-                for t in payload.triples:
-                    s_cls = tbox.resolve_class(t.subject_class)
-                    o_cls = tbox.resolve_class(t.object_class)
-                    pred = tbox.resolve_predicate(t.predicate)
-                    v_out = verifier.verify_triple(
-                        chunk=chunk,
-                        subject_name=t.subject,
-                        subject_class=s_cls,
-                        predicate=pred,
-                        object_name=t.object,
-                        object_class=o_cls,
-                        evidence_quote=t.evidence_quote,
-                        tbox=tbox,
-                        allow_dynamic_emergent=allow_dynamic_emergent,
-                        is_deterministic=False,
+            except Exception as exc:
+                self.circuit_breaker.record_failure()
+                raise ExtractionUnavailableError(
+                    f"Live LLM extraction failed for chunk '{chunk.chunk_id}' ({self.active_backend}): {exc}"
+                ) from exc
+
+            entities: list[ExtractedEntityMention] = []
+            triples: list[ExtractedRelationTriple] = []
+            held_triples: list[HeldFactRecord] = []
+            quote_grounded_candidates: list[tuple[Any, str, str, str, Any]] = []
+            for t in payload.triples:
+                s_cls = tbox.resolve_class(t.subject_class)
+                o_cls = tbox.resolve_class(t.object_class)
+                pred = tbox.resolve_predicate(t.predicate)
+                v_out = verifier.verify_triple(
+                    chunk=chunk,
+                    subject_name=t.subject,
+                    subject_class=s_cls,
+                    predicate=pred,
+                    object_name=t.object,
+                    object_class=o_cls,
+                    evidence_quote=t.evidence_quote,
+                    tbox=tbox,
+                    allow_dynamic_emergent=allow_dynamic_emergent,
+                    is_deterministic=False,
+                )
+                if not v_out.verified:
+                    held_triples.append(
+                        verifier.build_held_record(
+                            chunk=chunk,
+                            subject_name=t.subject,
+                            subject_class=s_cls,
+                            predicate=pred,
+                            object_name=t.object,
+                            object_class=o_cls,
+                            evidence_quote=t.evidence_quote,
+                            confidence=t.confidence,
+                            verifier_mode=eff_verifier,
+                            outcome=v_out,
+                        )
                     )
-                    if not v_out.verified:
+                    continue
+                quote_grounded_candidates.append((t, s_cls, pred, o_cls, v_out))
+
+            if quote_grounded_candidates:
+                eff_checker: ClaimChecker = self.claim_checker or ChainedClaimChecker(
+                    rule_checker=RuleClaimChecker(),
+                    llm_checker=LLMClaimChecker(self.generate_text_sync),
+                )
+                claims_to_check = [
+                    Claim(
+                        subject=t.subject,
+                        predicate=pred,
+                        predicate_description=(
+                            tbox.relations[pred].description if pred in tbox.relations else pred
+                        ),
+                        object=t.object,
+                        quote=v_out.matched_quote or t.evidence_quote,
+                    )
+                    for (t, _s_cls, pred, _o_cls, v_out) in quote_grounded_candidates
+                ]
+                verdicts = eff_checker.check_batch(claims_to_check)
+                if len(verdicts) != len(quote_grounded_candidates):
+                    verdicts = [ClaimVerdict.UNCLEAR] * len(quote_grounded_candidates)
+
+                for (t, s_cls, pred, o_cls, v_out), verdict in zip(
+                    quote_grounded_candidates, verdicts
+                ):
+                    if verdict != ClaimVerdict.SUPPORTS:
+                        reason = (
+                            "CLAIM_CONTRADICTED"
+                            if verdict == ClaimVerdict.CONTRADICTS
+                            else "CLAIM_UNCLEAR"
+                        )
                         held_triples.append(
                             verifier.build_held_record(
                                 chunk=chunk,
@@ -524,7 +602,7 @@ class StructuredLLMExtractorAdapter:
                                 evidence_quote=t.evidence_quote,
                                 confidence=t.confidence,
                                 verifier_mode=eff_verifier,
-                                outcome=v_out,
+                                outcome=replace(v_out, verified=False, hold_reason=reason),
                             )
                         )
                         continue
@@ -563,24 +641,22 @@ class StructuredLLMExtractorAdapter:
                             source_locator=v_out.locator,
                         )
                     )
-                base_result = ChunkExtractionResult(
-                    chunk_id=chunk.chunk_id,
-                    kb_id=chunk.kb_id,
-                    acl_groups=list(chunk.acl_groups),
-                    entities=entities,
-                    triples=triples,
-                    held_triples=held_triples,
+            base_result = ChunkExtractionResult(
+                chunk_id=chunk.chunk_id,
+                kb_id=chunk.kb_id,
+                acl_groups=list(chunk.acl_groups),
+                entities=entities,
+                triples=triples,
+                held_triples=held_triples,
+            )
+            if chunk.metadata.get("structured_entities") or chunk.metadata.get("structured_triples"):
+                det = self.fallback.extract_from_chunk(
+                    chunk.model_copy(update={"text": ""}),
+                    tbox=tbox,
+                    allow_dynamic_emergent=allow_dynamic_emergent,
                 )
-                if chunk.metadata.get("structured_entities") or chunk.metadata.get("structured_triples"):
-                    det = self.fallback.extract_from_chunk(
-                        chunk.model_copy(update={"text": ""}),
-                        tbox=tbox,
-                        allow_dynamic_emergent=allow_dynamic_emergent,
-                    )
-                    base_result.entities = [*det.entities, *base_result.entities]
-                    base_result.triples = [*det.triples, *base_result.triples]
-            except Exception:
-                self.circuit_breaker.record_failure()
+                base_result.entities = [*det.entities, *base_result.entities]
+                base_result.triples = [*det.triples, *base_result.triples]
 
         if base_result is None:
             base_result = self.fallback.extract_from_chunk(

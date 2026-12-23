@@ -1244,11 +1244,27 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
                 parsed_output=_LLMStructuredExtractionPayload(
                     triples=[
                         _LLMStructuredTriple(
-                            subject="payment-router-01", subject_class="Service",
-                            predicate="DEPENDS_ON", object="ledger-db-01", object_class="Database",
+                            subject="payment-router-01",
+                            subject_class="Service",
+                            predicate="DEPENDS_ON",
+                            object="ledger-db-01",
+                            object_class="Database",
+                            evidence_quote="payment-router-01 depends on ledger-db-01.",
                         )
                     ]
                 ),
+            )
+
+        def create(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=0, output_tokens=0),
+                content=[
+                    SimpleNamespace(
+                        type="text",
+                        text='{"verdicts": [{"index": 0, "verdict": "supports"}]}',
+                    )
+                ],
             )
 
     llm = StructuredLLMExtractorAdapter(provider="anthropic", use_live_llm=True)
@@ -1272,7 +1288,7 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     ]
     assert seen["model"] == "claude-haiku-5-5" and "temperature" not in seen
     assert "Allowed Classes" in seen["system"] and seen["messages"][0]["content"].startswith("Text:")
-    assert llm.llm_usage == {"calls": 1, "input_tokens": 700, "output_tokens": 150}
+    assert llm.llm_usage == {"calls": 2, "input_tokens": 700, "output_tokens": 150}
 
     # "auto" must never pick Anthropic just because a key is present in the environment
     assert StructuredLLMExtractorAdapter(provider="auto", use_live_llm=True).active_backend == (

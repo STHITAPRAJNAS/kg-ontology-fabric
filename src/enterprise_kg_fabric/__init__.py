@@ -91,6 +91,16 @@ from .okf_bundles import (
     get_builtin_okf_bundle,
     list_builtin_okf_bundles,
     pack_okf_bundle_zip_bytes,
+    validate_okf_v03_bundle,
+)
+from .acl import combine_acls, resolve_row_acl
+from .claim_checker import (
+    ChainedClaimChecker,
+    Claim,
+    ClaimChecker,
+    ClaimVerdict,
+    LLMClaimChecker,
+    RuleClaimChecker,
 )
 from .domain_packs import (
     BUILTIN_DOMAIN_PACKS,
@@ -120,7 +130,11 @@ from .llama_index_bridge import (
     LlamaTextNode,
     PIIRedactor,
 )
-from .llm_extractor import AsyncCircuitBreaker, StructuredLLMExtractorAdapter
+from .llm_extractor import (
+    AsyncCircuitBreaker,
+    ExtractionUnavailableError,
+    StructuredLLMExtractorAdapter,
+)
 from .mcp_server import KGFabricMcpServer, create_fastmcp_server
 from .models import (
     SHARED_TENANT_ID,
@@ -147,6 +161,7 @@ from .models import (
     GraphTopologyQualityMetrics,
     HeldFactRecord,
     HeldFactStatus,
+    HydrationReport,
     KBSourceType,
     KBWatermarkState,
     KGEntityNode,
@@ -391,7 +406,18 @@ __all__ = [
     "LlamaIndexHierarchicalNodeParser",
     "LlamaIndexSchemaAndDynamicExtractor",
     "AsyncCircuitBreaker",
+    "ExtractionUnavailableError",
     "StructuredLLMExtractorAdapter",
+    "HydrationReport",
+    "combine_acls",
+    "resolve_row_acl",
+    "Claim",
+    "ClaimVerdict",
+    "ClaimChecker",
+    "RuleClaimChecker",
+    "LLMClaimChecker",
+    "ChainedClaimChecker",
+    "validate_okf_v03_bundle",
     "MultimodalDocumentIngestor",
     "GraphAnalyticsEngine",
     "AdaptiveQueryRouter",

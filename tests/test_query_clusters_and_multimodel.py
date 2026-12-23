@@ -582,6 +582,14 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                         },
                     }
                 )
+            if "format" in json and isinstance(json["format"], dict) and "verdicts" in json["format"].get("properties", {}):
+                return _FakeResp(
+                    {
+                        "prompt_eval_count": 0,
+                        "eval_count": 0,
+                        "message": {"content": '{"verdicts": [{"index": 0, "verdict": "supports"}]}'},
+                    }
+                )
             if "format" in json:
                 return _FakeResp(
                     {
@@ -592,10 +600,14 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                                 '{"triples": ['
                                 '{"subject": "payment-router-01", "subject_class": "Microservice", '
                                 '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
-                                '"object_class": "DatabaseCluster", "confidence": 0.96, "qualifiers": {}},'
+                                '"object_class": "DatabaseCluster", '
+                                '"evidence_quote": "Microservice payment-router-01 depends on aurora-ledger-01 in production.", '
+                                '"confidence": 0.96, "qualifiers": {}},'
                                 '{"subject": "invented-hallucination-99", "subject_class": "Microservice", '
                                 '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
-                                '"object_class": "DatabaseCluster", "confidence": 0.80, "qualifiers": {}}'
+                                '"object_class": "DatabaseCluster", '
+                                '"evidence_quote": "Microservice payment-router-01 depends on aurora-ledger-01 in production.", '
+                                '"confidence": 0.80, "qualifiers": {}}'
                                 "]}"
                             )
                         },
@@ -642,7 +654,7 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
 
     txt_out = llm.generate_text_sync("Score faithfulness", "Judge")
     assert txt_out == "0.95"  # `<think>...</think>` stripped!
-    assert llm.llm_usage["calls"] == 2
+    assert llm.llm_usage["calls"] == 3
     assert llm.llm_usage["input_tokens"] == 200
     assert llm.llm_usage["output_tokens"] == 65
 

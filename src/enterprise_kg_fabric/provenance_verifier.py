@@ -263,7 +263,7 @@ class QuoteProvenanceVerifier:
         self,
         mode: VerifierMode | str = VerifierMode.EXACT,
         fuzzy_threshold: float = 0.82,
-        require_explicit_quote: bool = False,
+        require_explicit_quote: bool = True,
         enforce_tbox_domain_range: bool = False,
     ) -> None:
         if isinstance(mode, VerifierMode):
