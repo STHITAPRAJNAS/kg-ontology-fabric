@@ -190,3 +190,20 @@ def test_exploration_sample_barely_moves_when_a_few_pages_change() -> None:
 
     before, after = sample(rows), sample(rows[:1000] + rows[1003:])
     assert len(before) == 10 and len(before - after) <= 1, "a new sample means reading unchanged pages again"
+
+
+def test_hundreds_of_tiny_spaces_do_not_use_up_the_budget() -> None:
+    """One tracker made a space per project: 378 spaces took every slot, and no page was picked for its score."""
+    scores = [PageScore(page_id=f"tiny{i}", kb_id="tracker", kind=PageKind.OTHER, score=0.35) for i in range(400)]
+    scores += [PageScore(page_id=f"policy{i}", kb_id="wiki", kind=PageKind.POLICY, score=0.9) for i in range(300)]
+    scores += [PageScore(page_id=f"note{i}", kb_id="chat", kind=PageKind.OTHER, score=0.3) for i in range(3300)]
+    pages = [
+        PageRecord(tenant_id="t", kb_id=s.kb_id, page_id=s.page_id, doc_id=s.page_id, title=s.page_id, space=s.page_id if s.kb_id == "tracker" else s.kb_id,
+                   domain_path="d", version="1", chunk_ids=[s.page_id], content_sha256=s.page_id, acl_groups=["public"], order_reliable=True)
+        for s in scores
+    ]
+    picked = [s for s in select_pages(scores, pages=pages) if s.status == SelectionStatus.SELECTED]
+    kinds = [s.kb_id for s in picked]
+    assert len(picked) <= 400, "the budget of 10% holds"
+    assert kinds.count("wiki") >= len(picked) // 2, "at least half goes to the best pages"
+    assert kinds.count("chat") >= 1 and kinds.count("tracker") >= 1, "small sources still get a look"

@@ -102,8 +102,9 @@ def select_pages(
     """
     Deterministically selects scored pages within quota & exploration budgets:
       1. Rejects near-duplicates (`duplicate_of is not None`).
-      2. Guarantees every space up to `min_per_space` top-scoring eligible (`kind != SKIP`) pages
-         (subject only to an explicit `max_pages` ceiling if smaller).
+      2. Guarantees every space up to `min_per_space` top-scoring eligible (`kind != SKIP`) pages.
+         With very many spaces, these minimums use at most a third of the slots, largest spaces first
+         (and never more than an explicit `max_pages`).
       3. Fills remaining main slots by global descending score. Up to a tenth of the main slots go to
          pages of other sources on the same topic as a page chosen so far.
       4. Reserves `exploration` (default 5%) of total slots for a seeded random sample of
@@ -150,6 +151,9 @@ def select_pages(
         if min_per_space > 0
         else 0
     )
+    # Some sources make a space of every project or folder. Their minimums may use a third of the slots
+    # (ten spaces always get theirs); the rest is for the best pages, wherever they are.
+    floor_needed = min(floor_needed, max(math.ceil(desired_from_fraction / 3), 10 * max(0, min_per_space)))
 
     # Compute main & exploration slot targets
     base_total = max(desired_from_fraction, floor_needed)
@@ -188,10 +192,15 @@ def select_pages(
     # 2. Per-space minimum guarantee
     if min_per_space > 0 and main_slots > 0:
         # Round-robin across sorted spaces so even under a tight `max_pages` cap spaces share fairly
-        sorted_spaces = sorted(eligible_by_space.keys())
+        floor_slots = min(main_slots, len(selected_keys) + floor_needed)
         for rank_idx in range(min_per_space):
+            # The largest spaces first, so that when slots run out only tiny ones go without
+            sorted_spaces = sorted(
+                (sp for sp, found in eligible_by_space.items() if rank_idx < len(found)),
+                key=lambda sp: (-len(eligible_by_space[sp]), -eligible_by_space[sp][rank_idx].score, sp),
+            )
             for sp in sorted_spaces:
-                if len(selected_keys) >= main_slots:
+                if len(selected_keys) >= floor_slots:
                     break
                 sp_list = eligible_by_space[sp]
                 if rank_idx < len(sp_list):
@@ -200,7 +209,7 @@ def select_pages(
                     if ckey not in selected_keys:
                         selected_keys.add(ckey)
                         selected_reasons[ckey] = f"space minimum ({sp} #{rank_idx + 1})"
-            if len(selected_keys) >= main_slots:
+            if len(selected_keys) >= floor_slots:
                 break
 
     # 3. Global top-score fill up to `main_slots`, with room for the other side of chosen topics
