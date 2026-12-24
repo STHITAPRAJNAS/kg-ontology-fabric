@@ -65,6 +65,7 @@ MCP_FOR_ROUTE: dict[str, tuple[str, ...]] = {
     "POST /v1/ontology/proposals/{proposal_id}/merge": ("merge_ontology_proposal",),
     "POST /v1/ontology/proposals/{proposal_id}/close": ("close_ontology_proposal",),
     "GET /v1/quality/report": ("audit_kg_quality",),
+    "POST /v1/context/feedback": ("report_context_feedback",),
 }
 
 # route -> an MCP resource with the same content
@@ -112,5 +113,6 @@ REST_ONLY: dict[str, str] = {
     "GET /v1/ontology/export.osi.yaml": "A file for other tools, not for agents",
     "GET /v1/ontology/export.ossie.yaml": "A file for other tools, not for agents",
     "GET /ui": "The web page for people",
+    "GET /v1/context/gaps": "Holds the questions of other people. For administrators",
     **{r: _NAMED for r in ("POST /mcp", "POST /mcp/http", "POST /mcp/context", "GET /v1/mcp/tools", "POST /v1/mcp/call")},
 }

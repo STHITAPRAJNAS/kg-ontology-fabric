@@ -6,12 +6,14 @@ pointers for the agent to use with its own rights.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from .. import concept_flow
+from ..auth import get_current_principal
 from ..graph_analytics import _is_acl_allowed as is_acl_allowed
 from ..concept_retrieval import normalize_concept_surface
 from ..models import (
@@ -20,7 +22,10 @@ from ..models import (
     EvidenceItem,
     GraphRAGQueryRequest,
     OntologyStatus,
+    QueryMissRecord,
 )
+
+from ..query_demand import REPORTED_HELPFUL, REPORTED_UNHELPFUL, caller_hash
 
 if TYPE_CHECKING:
     from ..service import EnterpriseKGOntologyService
@@ -41,6 +46,24 @@ class ContextRequest(BaseModel):
     as_of_iso: str | None = Field(default=None, description="Facts as they were at this time.")
     include_drafts: bool = Field(default=True, description="False leaves out concepts no steward has approved.")
     caller_acl_groups: list[str] | None = None
+
+
+class ContextFeedback(BaseModel):
+    tenant_id: str = "enterprise_default"
+    query: str = Field(min_length=1, max_length=4000, description="The question you asked get_context.")
+    helpful: bool = Field(description="Did the context hold what the question needed?")
+    note: str = Field(default="", max_length=500, description="What was missing or wrong, in one sentence.")
+    chunk_ids: list[str] = Field(default_factory=list, max_length=5, description="`chunk_id` of the sources that held the answer.")
+    caller_acl_groups: list[str] | None = None
+
+
+class ContextGap(BaseModel):
+    question: str
+    times: int
+    callers: int
+    reasons: list[str]
+    notes: list[str]
+    last_asked: str
 
 
 class ContextItem(BaseModel):
@@ -138,6 +161,39 @@ class ContextService:
         pack.ontology = await self._terms(tenant, req.query)
         self._fill(pack, evidence, req.max_tokens)
         return pack
+
+    async def record_feedback(self, fb: ContextFeedback) -> dict[str, Any]:
+        """
+        Changes no ranking and no concept. A question that failed goes on the list for the stewards. A
+        page that three different callers needed is picked earlier in the next concept build.
+        """
+        tenant, acls = self.svc.security.enforce_principal(fb.tenant_id, fb.caller_acl_groups, required_role="reader")
+        principal = get_current_principal()
+        seen = await self.svc.vector_store.fetch_chunks_by_ids(tenant, fb.chunk_ids, caller_acl_groups=acls) if fb.chunk_ids else []
+        scrub = self.svc.pii_redactor.scrub
+        await self.svc.vector_store.record_query_miss(
+            QueryMissRecord(
+                miss_id=uuid.uuid4().hex, tenant_id=tenant, question=scrub(fb.query)[:1000], caller_hash=caller_hash(tenant, principal.subject if principal else "local"),
+                fallback_reason=REPORTED_HELPFUL if fb.helpful else REPORTED_UNHELPFUL, chunk_keys=[f"{c.kb_id}::{c.chunk_id}" for c in seen], acl_groups=acls, note=scrub(fb.note),
+            )
+        )  # fmt: skip
+        return {"recorded": True, "passages_counted": len(seen)}
+
+    async def gaps(self, tenant_id: str, limit: int = 50) -> list[ContextGap]:
+        """Questions that the knowledge here did not answer, most callers first. Holds questions of other people."""
+        tenant, _ = self.svc.security.enforce_principal(tenant_id, required_role="admin")
+        groups: dict[str, list[QueryMissRecord]] = {}
+        for m in await self.svc.vector_store.list_query_misses(tenant, limit=5000):
+            if m.fallback_reason in (concept_flow.INSUFFICIENT_EVIDENCE, REPORTED_UNHELPFUL):
+                groups.setdefault(normalize_concept_surface(m.question), []).append(m)
+        out = [
+            ContextGap(
+                question=ms[0].question, times=len(ms), callers=len({m.caller_hash for m in ms}), reasons=sorted({m.fallback_reason for m in ms}),
+                notes=list(dict.fromkeys(m.note for m in ms if m.note))[:5], last_asked=max(m.created_at for m in ms),
+            )
+            for ms in groups.values()
+        ]
+        return sorted(out, key=lambda g: (-g.callers, -g.times, g.question))[:limit]
 
     def _judge(self, query: str, resp: Any, also_named: Sequence[str] = ()) -> list[EvidenceItem]:
         seeds = concept_flow.named_seed_surfaces(query, resp.seed_entities_matched, ())

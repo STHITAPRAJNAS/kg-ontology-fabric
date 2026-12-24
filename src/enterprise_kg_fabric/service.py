@@ -99,7 +99,7 @@ from .services import (
     ServiceSecurityGuard,
 )
 from .services.source_service import SourceService
-from .services.context_service import ContextPack, ContextRequest, ContextService
+from .services.context_service import ContextFeedback, ContextGap, ContextPack, ContextRequest, ContextService
 from .vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
@@ -1154,6 +1154,12 @@ class EnterpriseKGOntologyService:
 
     async def get_context(self, request: ContextRequest) -> ContextPack:
         return await ContextService(self).get_context(request)
+
+    async def record_context_feedback(self, feedback: ContextFeedback) -> dict[str, Any]:
+        return await ContextService(self).record_feedback(feedback)
+
+    async def list_context_gaps(self, tenant_id: str, limit: int = 50) -> list[ContextGap]:
+        return await ContextService(self).gaps(tenant_id, limit)
 
     async def propose_ontology_files(self, tenant_id: str, files: dict[str, str]) -> dict[str, Any]:
         return await self.governance.propose_ontology_files(tenant_id, files)

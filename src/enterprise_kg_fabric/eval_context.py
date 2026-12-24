@@ -81,3 +81,19 @@ async def score_context(svc: Any, tenant_id: str, questions: list[dict[str, Any]
         "p95_ms": ms_sorted[min(len(ms_sorted) - 1, int(len(ms_sorted) * 0.95))],
         "rows": rows,
     }
+
+
+def compare_runs(before: dict[str, Any], now: dict[str, Any]) -> dict[str, Any]:
+    """Which questions got worse or better. Only questions that are in both runs count."""
+    old = {r["q"]: bool(r["ok"]) for r in before["rows"]}
+    new = {r["q"]: bool(r["ok"]) for r in now["rows"]}
+    both = [q for q in new if q in old]
+    if not both:
+        raise ValueError("the two runs have no question in common")
+    return {
+        "questions": len(both),
+        "before": round(100 * sum(old[q] for q in both) / len(both), 1),
+        "now": round(100 * sum(new[q] for q in both) / len(both), 1),
+        "broken": [q for q in both if old[q] and not new[q]],
+        "fixed": [q for q in both if new[q] and not old[q]],
+    }

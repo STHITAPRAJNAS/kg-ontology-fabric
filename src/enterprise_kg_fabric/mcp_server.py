@@ -79,7 +79,7 @@ class KGFabricMcpServer:
         "execute_readonly_opencypher",
     }
 
-    # What an agent needs while it answers a question. Served at `/mcp/context`: reading only, and
+    # What an agent needs while it answers a question. Served at `/mcp/context`: reading, one tool for feedback, and
     # without tenant and group arguments, which come from the caller's token and are not a model's choice.
     CONTEXT_TOOLS = (
         "get_context",
@@ -90,6 +90,7 @@ class KGFabricMcpServer:
         "get_entity",
         "traverse_entity_subgraph",
         "list_knowledge_bases",
+        "report_context_feedback",
     )
     _IDENTITY_ARGS = ("tenant_id", "caller_acl_groups")
 

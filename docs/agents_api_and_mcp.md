@@ -14,7 +14,7 @@ The reply holds, for this caller's permissions only:
 
 | Field | Meaning |
 |---|---|
-| `answerable`, `reason` | `false`: there is not enough here. Say so instead of guessing |
+| `answerable`, `reason` | `false`: nothing here is about the question. Say so instead of guessing. `true`: these are the closest passages. **Check that they hold the answer.** No limit we tested tells that reliably: on a public test the check refuses 5% of the questions that have an answer and only 25% of those that have none |
 | `items` | Definitions, facts and passages, each with `ref`, sources, `trust` and `status` |
 | `conflicts` | Two teams define this differently, with both quotes |
 | `tables` | Tables that hold the data: name, address, columns. Your agent runs the query |
@@ -25,7 +25,7 @@ The reply holds, for this caller's permissions only:
 
 ## Connect an agent
 
-Agents that answer questions should use **`/mcp/context`**, not `/mcp`. It offers eight tools, all read-only: `get_context`, `search_concepts`, `get_concept`, `list_concepts`, `search_vector_chunks`, `get_entity`, `traverse_entity_subgraph` and `list_knowledge_bases`. The tenant and groups come from the token, so a model cannot choose them. `/mcp` has all tools, for administration.
+Agents that answer questions should use **`/mcp/context`**, not `/mcp`. It offers eight read-only tools: `get_context`, `search_concepts`, `get_concept`, `list_concepts`, `search_vector_chunks`, `get_entity`, `traverse_entity_subgraph` and `list_knowledge_bases`. A ninth, `report_context_feedback`, lets the agent say whether the context was enough. The tenant and groups come from the token, so a model cannot choose them. `/mcp` has all tools, for administration.
 
 Google ADK:
 
@@ -73,6 +73,12 @@ kg-fabric eval-context --tenant acme --questions questions.jsonl --out result.js
 ```json
 {"q": "When is the wire cutoff?", "answer": ["17:00", "5 pm"], "page": "12345"}
 {"q": "What does the CEO earn?", "answer": null}
+```
+
+Keep the result of a good run and compare the next one with it. The command ends with exit code 2 if the share of right results falls, so it can guard a release:
+
+```bash
+kg-fabric eval-context --tenant acme --questions questions.jsonl --baseline good.json --max-drop 2
 ```
 
 It counts how often the answer was in the context, how often the right page was cited, and how often it said "not enough" when that was right. It calls no LLM. Take real questions, with answers that a person looked up.

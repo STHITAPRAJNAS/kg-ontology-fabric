@@ -47,8 +47,8 @@ async def test_the_context_endpoint_offers_few_tools_and_takes_identity_from_the
 
         assert (await c.post("/mcp/context", json=_rpc("tools/list"))).status_code == 401
         tools = (await call("key-disputes", "tools/list"))["result"]["tools"]
-        assert tools[0]["name"] == "get_context" and len(tools) <= 8
-        assert all(t["annotations"]["readOnlyHint"] for t in tools)
+        assert tools[0]["name"] == "get_context" and len(tools) <= 9
+        assert [t["name"] for t in tools if not t["annotations"]["readOnlyHint"]] == ["report_context_feedback"]
         assert not [t["name"] for t in tools if {"tenant_id", "caller_acl_groups"} & set(t["inputSchema"]["properties"])]
         # A model that makes up an identity gets the token's identity
         made_up = {"query": QUESTION, "tenant_id": "enterprise_default", "caller_acl_groups": ["group:disputes"]}

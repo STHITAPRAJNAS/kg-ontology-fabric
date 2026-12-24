@@ -207,6 +207,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--questions", required=True, help='JSON lines: {"q": ..., "answer": ... or null, "page": optional, "groups": optional}')
     p_ev.add_argument("--max-tokens", type=int, default=2000)
     p_ev.add_argument("--out", default="", help="Write every question with its result to this JSON file")
+    p_ev.add_argument("--baseline", default="", help="Result of an earlier run (its --out file). Exit code 2 if this run is worse")
+    p_ev.add_argument("--max-drop", type=float, default=0.0, help="Percentage points the share of right results may fall (default: 0)")
 
     # 8. `kg-fabric check-ontology` and `kg-fabric propose-ontology`
     p_chk = sub.add_parser(
@@ -305,7 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import json
         from pathlib import Path
 
-        from .eval_context import read_questions, score_context
+        from .eval_context import compare_runs, read_questions, score_context
         from .service import EnterpriseKGOntologyService
 
         try:
@@ -330,6 +332,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         for row in report["rows"]:
             if not row["ok"]:
                 print(f"MISSED: {row['q']}")
+        if args.baseline:
+            try:
+                before = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+                diff = compare_runs(before, report)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"ERROR: the baseline cannot be read: {exc}", file=sys.stderr)
+                return 1
+            print(f"Against the baseline: {diff['before']}% right then, {diff['now']}% now, on the same {diff['questions']} questions")
+            for q in diff["broken"]:
+                print(f"WORSE: {q}")
+            for q in diff["fixed"]:
+                print(f"BETTER: {q}")
+            if diff["before"] - diff["now"] > args.max_drop:
+                return 2
         return 0
 
     if args.command == "mcp":

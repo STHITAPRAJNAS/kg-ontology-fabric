@@ -1751,7 +1751,7 @@ def test_milestone_a_embeddings_fact_retraction_no_full_scan_async_jobs_crud_and
 
         # 6. stdio FastMCP server 45-tool parity with HTTP KGFabricMcpServer
         http_tool_names = {t["name"] for t in KGFabricMcpServer.list_tools_metadata()}
-        assert len(http_tool_names) == 47
+        assert len(http_tool_names) == 48
         try:
             fastmcp = create_fastmcp_server(svc)
             stdio_tools = await fastmcp.list_tools()

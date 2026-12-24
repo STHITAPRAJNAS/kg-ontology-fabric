@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 
 from ..api_models import (
     ClusterSearchRequest,
@@ -14,7 +14,7 @@ from ..api_models import (
 )
 from ..auth import AuthEnforcer, AuthPrincipal
 from ..chunk_clusters import ChunkClusterBuildReport
-from ..services.context_service import ContextPack, ContextRequest
+from ..services.context_service import ContextFeedback, ContextGap, ContextPack, ContextRequest
 from ..models import (
     AnswerabilityCheckRequest,
     AnswerabilityCheckResponse,
@@ -57,6 +57,28 @@ def register_query_and_retrieval_routes(
         req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
         req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
         return await svc.get_context(req)
+
+    @app.post("/v1/context/feedback")
+    async def context_feedback(
+        req: ContextFeedback,
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> dict[str, Any]:
+        """An agent says whether the context was enough. It changes no result by itself."""
+        p = unwrap_principal(principal)
+        req.tenant_id = enforcer.enforce_tenant(p, req.tenant_id)
+        req.caller_acl_groups = enforcer.enforce_acl_groups(p, req.caller_acl_groups)
+        return await svc.record_context_feedback(req)
+
+    @app.get("/v1/context/gaps", response_model=list[ContextGap])
+    async def context_gaps(
+        tenant_id: str = "enterprise_default",
+        limit: int = Query(default=50, ge=1, le=500),
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> list[ContextGap]:
+        """Questions the knowledge here did not answer, for administrators."""
+        p = unwrap_principal(principal)
+        enforcer.require_role(p, "admin")
+        return await svc.list_context_gaps(enforcer.enforce_tenant(p, tenant_id), limit)
 
     @app.post("/v1/rag/query", response_model=GraphRAGQueryResponse)
     async def query_rag(

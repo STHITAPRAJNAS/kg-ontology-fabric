@@ -17,6 +17,14 @@ if TYPE_CHECKING:
 MIN_DEMAND_CALLERS = 3
 
 
+REPORTED_HELPFUL = "reported_helpful"
+REPORTED_UNHELPFUL = "reported_not_helpful"
+
+
+def caller_hash(tenant_id: str, caller: str) -> str:
+    return hashlib.sha256(f"{tenant_id}|{caller}".encode()).hexdigest()[:24]
+
+
 def miss_logging_enabled() -> bool:
     return os.getenv("KG_FABRIC_LOG_QUERY_MISSES", "true").strip().lower() not in {"0", "false", "no", "off"}
 
@@ -52,7 +60,7 @@ def build_query_miss(
         miss_id=uuid.uuid4().hex,
         tenant_id=request.tenant_id,
         question=scrub(request.query)[:1000],
-        caller_hash=hashlib.sha256(f"{request.tenant_id}|{caller}".encode()).hexdigest()[:24],
+        caller_hash=caller_hash(request.tenant_id, caller),
         domain=chunks[0].domain_path if chunks else ",".join(request.domain_filter or []),
         route=response.route_taken.value,
         fallback_reason=response.fallback_reason,

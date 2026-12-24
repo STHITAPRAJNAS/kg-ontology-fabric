@@ -952,6 +952,7 @@ class QueryMissRecord(BaseModel):
         default_factory=list, description="`kb_id::chunk_id` of the text that answered, best first"
     )
     acl_groups: list[str] | None = None
+    note: str = Field(default="", description="What an agent said was missing.")
     created_at: str = Field(default_factory=utc_now_iso)
 
 
