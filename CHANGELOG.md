@@ -30,7 +30,7 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - **Concepts of an imported OKF bundle are served by `search_concepts`, `get_concept` and `get_context`**, with the status, reviews and expiry date of the file. They used to reach only the graph and the passages. Import a bundle again to get its concepts. A build never rewrites them.
 - A question that names a deprecated concept gets the one that `superseded_by` names, if the caller may see it. `list_concepts` filters by `kind`.
 - **Fixed:** an OKF file with an unquoted YAML date could not be imported on PostgreSQL.
-- **A folder source** (`kind: folder`) and `register_adapter` for your own sources.
+- **A folder source** (`kind: folder`) and `register_adapter` for your own sources: [`docs/folder_and_custom_sources.md`](docs/folder_and_custom_sources.md).
 - **Keyword search is real BM25** in plain PostgreSQL. It used to rank common and rare words alike. Run `kg-fabric migrate-db` for the two new tables.
 - **An embedding model that fails is an error.** The `gemini`, `openai`, `bedrock` and `sentence_transformers` providers used to store stand-in vectors without a word.
 - `KG_FABRIC_CHUNK_CHARS` (default 650) sets the length of a passage, `KG_FABRIC_WRITE_PARALLEL` (default 4) the connections for large writes.

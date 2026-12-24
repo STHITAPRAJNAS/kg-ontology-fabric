@@ -1,5 +1,7 @@
 # Connect Confluence and SharePoint
 
+For a folder of files, or a source of your own, see [this guide](./folder_and_custom_sources.md).
+
 A source keeps one knowledge base equal to a set of Confluence spaces or SharePoint libraries: new, changed and removed pages, and who may read each page.
 
 > **Tested against simulated servers only.** The requests follow the public API documents of December 2026. Run `check` on a small space first, and compare the readers it prints with what you see in Confluence or SharePoint.
