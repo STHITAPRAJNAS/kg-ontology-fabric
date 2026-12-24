@@ -120,6 +120,15 @@ def _plan_lexemes(words: Sequence[tuple[str, float]], chunks: float, avg_len: fl
     return _LexicalPlan(terms, " | ".join(picked), max(1.0, avg_len))
 
 
+def _max_candidates(chunks: float) -> int:
+    """
+    How many passages the keyword search may score. 12,000 is enough for 188,000 passages. For 1.9 million
+    it lost four to six points of the right documents; 60,000 found them again, and 120,000 no more.
+    """
+    fixed = os.getenv("KG_FABRIC_KEYWORD_CANDIDATES", "").strip()
+    return max(1000, int(fixed)) if fixed else int(min(60_000, max(12_000, chunks * 0.032)))
+
+
 def _rank_weights() -> tuple[float, float]:
     """
     How much the vector and the keyword ranking count when they are merged. Keywords count six times
@@ -5793,7 +5802,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     # ---- BM25 -------------------------------------------------------------------------
 
     _LEX_SAMPLE = 50_000
-    _LEX_CANDIDATES = 12_000
     _LEX_MAX_AGE_SEC = 3600.0
 
     async def refresh_search_stats(self, tenant_id: str) -> None:
@@ -5853,7 +5861,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         rare = float(meta["rare_df"]) if meta is not None else 1.0
         return _plan_lexemes(
             [(r["lexeme"], float(r["df"]) if r["df"] is not None else rare) for r in rows], n,
-            float(meta["avg_len"]) if meta is not None else 100.0, self._LEX_CANDIDATES,
+            float(meta["avg_len"]) if meta is not None else 100.0, _max_candidates(n),
         )
 
     async def _refresh_stats_quietly(self, tenant_id: str) -> None:
