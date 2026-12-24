@@ -1,0 +1,50 @@
+{"q": "In the Optimize gate plan, do the reference outputs have to match word for word?", "answer": ["exact-string goldens are brittle", "not exact text match"], "page": "dsid_f02e3d68e81941f9a6c6c1cb6b38e004"}
+{"q": "What success rate should a customer's integration with our SDK reach?", "answer": ["99.5%"], "page": "dsid_569fdd46894f40b5aa8850b8faa8460d"}
+{"q": "How long does it take to get root access approved?", "answer": ["5 business days"], "page": "dsid_000aabb424694648b5651aa9a2438c81"}
+{"q": "What does a tenant see when we slow them down gently instead of kicking them off?", "answer": ["429 with Retry-After"], "page": "dsid_88aaca8a22414fcda93cede5ca022672"}
+{"q": "How quick do Portfolio AI's traders need their answers?", "answer": ["sub-400ms"], "page": "dsid_dfb60b49f1014961afd136d883434b10"}
+{"q": "What sort of clients does NimbusGrid mainly run GPU clusters for?", "answer": ["financial services and healthcare"], "page": "dsid_4827bb68dcfc43fa983c9ec33c59fd39"}
+{"q": "How many example pairs was Bluefin meant to send us for the trial?", "answer": ["500 sample prompt-response pairs"], "page": "dsid_20444870bf824ac98c1e3881fe613935"}
+{"q": "When does Panorama have the readiness check with their outside auditor?", "answer": ["late June"], "page": "dsid_5ab949adfdaf49a9a2b1432545a1601b"}
+{"q": "How long does the recorder sample traffic when we take in a new model?", "answer": ["10k requests or 6h"], "page": "dsid_95696d1149ba43fb90f7d86fed4ffece"}
+{"q": "Does the change that fuses dequant and requant break anything in our public API?", "answer": ["No public API changes"], "page": "dsid_2fd9d07567e54025be47b49e409cf16c"}
+{"q": "Is tracing for cache compaction on by default, and what share gets sampled?", "answer": ["default 0.01", "default off"], "page": "dsid_d17275aab2be49a393caf303ba79c764"}
+{"q": "How many options does the tenant cost simulator suggest at the end?", "answer": ["up to three candidate presets"], "page": "dsid_90d1d3344512445989176395f94c1c0e"}
+{"q": "What did Horizon's network people want from us before opening their firewall?", "answer": ["Canonical list of outbound destinations"], "page": "dsid_f36fbcc412114080ab4945c44e006976"}
+{"q": "What extraction accuracy does ClearPath want from the invoice trial?", "answer": ["0.88"], "page": "dsid_ceba0e86579c46138065ce0c31fdc6d4"}
+{"q": "How much starting credit did we offer Acme for the pilot?", "answer": ["$15k"], "page": "dsid_0df16ca0b5b54d638525dfd7dce8e5fd"}
+{"q": "By what time must Marissa and Ben be at the onsite?", "answer": ["no later than 10:00"], "page": "dsid_e11a3cc4dbee4bafa01de3a49b658c50"}
+{"q": "If someone's profile timezone disagrees with what they typed, which one wins when labelling?", "answer": ["prioritize explicit text"], "page": "dsid_afb4984996f14b2d8bf8a985f6701b74"}
+{"q": "Where is Fordham Edge based?", "answer": ["HQ London"], "page": "dsid_2999e0ed8dcb4bffa27e34da9264ac18"}
+{"q": "What do I answer when an engineer says running it themselves is cheaper?", "answer": ["reduce engineering ops and ramp risk"], "page": "dsid_f7cd2be5a07346619353ce7dce3811e6"}
+{"q": "Who gives the final ok for a network change at a private customer?", "answer": ["final gate"], "page": "dsid_10732fd186fb43b0a72cc5b58b87cd40"}
+{"q": "How many agents work at the same time at Iron Harbor when it is busiest?", "answer": ["4,500"], "page": "dsid_e0f06b6d723a48429d00a0f32edfa272"}
+{"q": "How many vectors will Whitewater have in the end?", "answer": ["150M"], "page": "dsid_7c0f737b0560484796c1a9b012160af1"}
+{"q": "How long does Lodestar want us to keep the application payloads?", "answer": ["30 days"], "page": "dsid_acc2568f25f54cc79b785ce1044ba9f0"}
+{"q": "What request volume does Pavilion normally see?", "answer": ["120 requests/sec"], "page": "dsid_4218414ffce44dfa92dfadf5587e4f1f"}
+{"q": "How long can finance look at the extract about payment retries?", "answer": ["72 hours"], "page": "dsid_4c61a773c9804a30b893aca1b5d1201b"}
+{"q": "How often was money captured before the customer was told?", "answer": ["0.2%"], "page": "dsid_fabbd51d7c8e4e53b50d81bfc954f792"}
+{"q": "Which laptop does Alex still have to give back?", "answer": ["RW-3319"], "page": "dsid_917922cbf02a409ba3cd74b83d305e1d"}
+{"q": "Why did the ranking go wrong for AtlasSearch after they upgraded the SDK?", "answer": ["Double-normalization", "both client and server normalize"], "page": "dsid_6eb6afaa21df49f384d8a75428ac4544"}
+{"q": "How much delay does swapping a token in the middle of a stream add?", "answer": ["<10ms"], "page": "dsid_a5cc6f504e144920bb5b40467a38ade0"}
+{"q": "How long must we go without a serious incident after growing the canary to a tenth of traffic?", "answer": ["72h"], "page": "dsid_c0940e65675b4d2b87528dd9ad238a41"}
+{"q": "Do the new embedding helpers in the SDKs need any change on the server?", "answer": ["No changes to server-side endpoints"], "page": "dsid_2e60faa099b64d54a9d8e2f7da7bfc46"}
+{"q": "How fast must a bad rollout be reversed automatically?", "answer": ["within 2 minutes"], "page": "dsid_119fa5a0adb04cdea86d9a36bcf0860f"}
+{"q": "Which version did we go back to when 2.14.0 ran out of memory?", "answer": ["v2.13.9"], "page": "dsid_3db6657cfccc4d07a4b899e7b7a01a25"}
+{"q": "Who is fixing the missing audit records for service account rotations?", "answer": ["Nina Gomez"], "page": "dsid_41c582f8dd564b7cb6fa4bdc8e68b869"}
+{"q": "Customer accepted the invite but the console says permission denied. What was wrong?", "answer": ["role_attach", "role mapping didn't attach"], "page": "dsid_4ff5f13ead8b459099705ddc282618dd"}
+{"q": "If someone buys more throughput, does that also lift the regional limit?", "answer": ["regional capacity limits remain enforced"], "page": "dsid_cf802b4ecab84a8bb1eb74aaff799b1d"}
+{"q": "Which left-handed tennis players won the most games?", "tables": ["wta_1.players", "wta_1.matches"]}
+{"q": "How much did we charge each owner for treating their dogs?", "tables": ["dog_kennels.treatments", "dog_kennels.dogs", "dog_kennels.owners"]}
+{"q": "Which venue hosted the most shows in 2014?", "tables": ["concert_singer.stadium", "concert_singer.concert"]}
+{"q": "Which shop has hired the most people?", "tables": ["employee_hire_evaluation.hiring", "employee_hire_evaluation.shop"]}
+{"q": "How much did people spend on tickets at each museum?", "tables": ["museum_visit.visit", "museum_visit.museum"]}
+{"q": "Which music genre brought in the most money?", "tables": ["chinook_sqlite.genre", "chinook_sqlite.track", "chinook_sqlite.invoiceline"]}
+{"q": "What is the wifi password for visitors in the Oslo office?", "answer": null}
+{"q": "How many days off do new parents get in Japan?", "answer": null}
+{"q": "Who won the company football tournament in 2024?", "answer": null}
+{"q": "What does the canteen serve on Fridays?", "answer": null}
+{"q": "What is the CEO's base salary?", "answer": null}
+{"q": "Which bank holds the deposit for the Berlin lease?", "answer": null}
+{"q": "What is the dress code for the annual gala?", "answer": null}
+{"q": "How do I claim the bicycle subsidy?", "answer": null}
