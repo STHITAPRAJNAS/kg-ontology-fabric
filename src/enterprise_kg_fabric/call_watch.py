@@ -17,7 +17,7 @@ NO_ANSWER = "no_answer"
 MAX_FAILED_TRIES = 5
 
 
-class _WatchedLLM:
+class WatchedLLM:
     def __init__(self, llm: Any, watch: CallWatch) -> None:
         self._llm = llm
         self._watch = watch
@@ -37,6 +37,10 @@ class _WatchedLLM:
         if not raw:
             self._watch.unanswered += 1
         return raw
+
+    def last_miss_was_made_good(self) -> None:
+        """A second try in other words brought the answer, so the page is not unfinished."""
+        self._watch.unanswered -= 1
 
 
 class _WatchedBudget:
@@ -61,12 +65,12 @@ class CallWatch:
         self.refused = 0
         self.open_pages: dict[PageKey, str] = {}
         live = llm is not None and callable(getattr(llm, "generate_text_sync", None))
-        self.llm: Any = _WatchedLLM(llm, self) if live else llm
+        self.llm: Any = WatchedLLM(llm, self) if live else llm
         self.budget: Any = _WatchedBudget(budget, self) if budget is not None else None
 
     def llm_for(self, llm: Any) -> Any:
         """The same watch over another model object."""
-        return _WatchedLLM(llm, self)
+        return WatchedLLM(llm, self)
 
     def mark(self) -> tuple[int, int]:
         return self.unanswered, self.refused

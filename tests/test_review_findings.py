@@ -91,3 +91,60 @@ async def test_a_settled_conflict_is_no_longer_shown_as_open_in_the_list() -> No
 
         out = await _list_concepts(mcp.service, ListConceptsArgs(tenant_id=T, caller_acl_groups=["public"]))
         assert sum(c["has_visible_conflict"] for c in out["concepts"]) == shown
+
+
+class _CutsLongReplies(_LLM):
+    """Like a local model at its output limit: no answer, unless the prompt asks for a short one."""
+
+    def __init__(self, short_works: bool) -> None:
+        super().__init__()
+        self.short_works, self.prompts = short_works, []
+
+    def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: object = None) -> str | None:
+        if prompt.startswith("Write structured JSON sections"):
+            self.prompts.append(prompt)
+            if "Write at most" not in prompt or not self.short_works:
+                return None
+        return super().generate_text_sync(prompt, system_prompt, json_format=json_format)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_works", [True, False])
+async def test_a_reply_that_was_cut_off_is_asked_for_again_in_short(short_works: bool) -> None:
+    llm = _CutsLongReplies(short_works)
+    svc = await _svc(llm)
+    report = await svc.build_or_update_knowledge_graph(tenant_id=T)
+    concepts = await svc.vector_store.list_concepts(T)
+    assert len(llm.prompts) % 2 == 0 and len(set(llm.prompts)) == len(llm.prompts) > 0, "never the same prompt twice"
+    if short_works:
+        assert len(concepts) == len(llm.prompts) // 2, "a second try that worked is a finished page"
+        assert all("short_version" in (c.draft_reason or "") for c in concepts), "the steward can see it"
+        before = len(llm.prompts)
+        await svc.build_or_update_knowledge_graph(tenant_id=T)
+        assert len(llm.prompts) == before, "nothing is left to do for the next build"
+    else:
+        assert not concepts, report
+
+
+def test_the_choice_of_different_passages_is_the_same_as_comparing_with_every_pick() -> None:
+    import random
+
+    from enterprise_kg_fabric.adaptive_router import PluggableCrossEncoderReranker
+    from enterprise_kg_fabric.models import RetrievedChunkContext
+
+    rng = random.Random(3)
+    words = [f"w{i}" for i in range(60)]
+    chunks = [
+        RetrievedChunkContext(chunk_id=str(i), kb_id="k", doc_id=str(i), text=" ".join(rng.sample(words, 20)), rrf_score=rng.random() / 30)
+        for i in range(40)
+    ]
+    rr = PluggableCrossEncoderReranker()
+    sets = [rr._tokenize(c.text) for c in chunks]
+    q = rr._tokenize("w1 w2 w3")
+    raw = [c.rrf_score + 0.004 * len(q & s) / len(q) + sum(0.012 for t in q & s if any(ch.isdigit() for ch in t)) for c, s in zip(chunks, sets)]
+    lo, span = min(raw), max(raw) - min(raw)
+    want: list[int] = []
+    while len(want) < 15:
+        left = [i for i in range(40) if i not in want]
+        want.append(max(left, key=lambda i: rr.mmr_lambda * (raw[i] - lo) / span - (1 - rr.mmr_lambda) * max((len(sets[i] & sets[j]) / len(sets[i] | sets[j]) for j in want), default=0.0)))
+    assert [c.chunk_id for c in rr.rerank_chunks("w1 w2 w3", chunks, 15)] == [str(i) for i in want]

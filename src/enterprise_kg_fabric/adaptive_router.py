@@ -582,24 +582,26 @@ class PluggableCrossEncoderReranker:
 
             # Phase 2: Maximal Marginal Relevance (MMR) greedy selection
             lam = self.mmr_lambda
+            # Highest word overlap with anything selected so far. Only the newest pick can raise it.
+            closest = [0.0] * len(chunks)
+
+            def _compare_with(picked: int) -> None:
+                new = token_sets[picked]
+                for i in remaining:
+                    shared = len(token_sets[i] & new)
+                    closest[i] = max(closest[i], shared / max(1, len(token_sets[i]) + len(new) - shared))
+
+            for s_idx in selected:
+                _compare_with(s_idx)
             while len(selected) < limit and remaining:
                 if not selected:
                     best_i = max(remaining, key=lambda i: raw_scores[i])
                 else:
-                    def _mmr_val(idx: int) -> float:
-                        t_i = token_sets[idx]
-                        max_sim = max(
-                            (
-                                len(t_i & token_sets[s_idx]) / max(1, len(t_i | token_sets[s_idx]))
-                                for s_idx in selected
-                            ),
-                            default=0.0,
-                        )
-                        return (lam * norm_scores[idx]) - ((1.0 - lam) * max_sim)
-
-                    best_i = max(remaining, key=_mmr_val)
+                    best_i = max(remaining, key=lambda i: lam * norm_scores[i] - (1.0 - lam) * closest[i])
                 selected.append(best_i)
                 remaining.remove(best_i)
+                if len(selected) < limit:
+                    _compare_with(best_i)
             order = selected
 
         result: list[RetrievedChunkContext] = []

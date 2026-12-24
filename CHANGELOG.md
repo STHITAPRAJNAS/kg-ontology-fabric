@@ -54,6 +54,10 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 
+### Found by the OKF test build (2026-12-24)
+- **Concepts were lost when the LLM's answer was cut off** (120 of 573 pages with a local 8B model). Every later build asked the same question and was cut at the same place. The writer now asks a second time for a short version, and marks such a concept `short_version` for the steward.
+- Choosing different passages took over half of the server's time per question. It now compares each candidate only with the newest pick. The result is the same.
+
 ### Fixed after a second review (2026-12-24)
 - **The ontology showed class names and descriptions from knowledge bases the caller cannot read** (`GET /v1/ontology/tbox`, the Turtle export, the MCP resource, draft files, and `get_context`). Classes found only there are now left out for that caller. Classes from reviewed files stay visible to the tenant.
 - Pages without an own page ID, and tables that are only referenced, are now found through the OKF concepts that point to them.

@@ -29,6 +29,7 @@ import yaml
 
 from . import __version__
 from .acl import combine_acls
+from .call_watch import WatchedLLM
 from .claim_checker import (
     Claim,
     ClaimChecker,
@@ -61,6 +62,8 @@ _PROMPT_CHARS = 9000
 _MIN_SOURCE_CHARS = 3000
 # A numbered runbook longer than this is copied, not rewritten: the LLM reply would be cut off.
 _RUNBOOK_LLM_CHARS = 2500
+# Claims asked for in the second try, when the first reply was cut off or was no JSON.
+_SHORT_REPLY_CLAIMS = 12
 
 _STEP_RE = re.compile(r"^\s*(?:step\s+)?\d+\s*[.):]\s+\S", re.IGNORECASE)
 _STEP_PREFIX_RE = re.compile(r"^\s*(?:step\s+)?\d+\s*[.):]\s+", re.IGNORECASE)
@@ -361,6 +364,8 @@ class ConceptWriter:
         self,
         group: ConceptGroup,
         sources_with_text: Sequence[tuple[ConceptSource, PageRecord, str]],
+        *,
+        short: bool = False,
     ) -> dict[str, Any] | None:
         if self.llm_extractor is None or not getattr(self.llm_extractor, "use_live_llm", False):
             # Deterministic offline extraction of verbatim sentence claims when live LLM is off
@@ -450,7 +455,14 @@ class ConceptWriter:
         prompt = (
             f"Write structured JSON sections for concept '{group.title}' "
             f"(domain '{group.domain_path}', kind '{group.kind.value}').\n"
-            f"{runbook_note}\n"
+            f"{runbook_note}"
+            + (
+                f"Write at most {_SHORT_REPLY_CLAIMS} claims in total: the most important ones, each once, "
+                "with the shortest quote that proves it.\n"
+                if short
+                else ""
+            )
+            + "\n"
             + "\n\n".join(src_blocks)
         )
         supports_json_fmt = "json_format" in inspect.signature(gen).parameters
@@ -514,6 +526,7 @@ class ConceptWriter:
             sources_with_text.append((c_src, p, txt))
             source_lookup[sid] = (c_src, p, txt)
 
+        shortened = False
         payload = self._long_numbered_runbook(group, sources_with_text)
         if payload is None:
             if budget is not None and not budget.reserve(
@@ -521,6 +534,14 @@ class ConceptWriter:
             ):
                 return None
             payload = self._call_llm_writer(group, sources_with_text)
+            if not payload and self._uses_live_llm():
+                # The same prompt would be cut at the same place in every later build
+                if budget is not None and not budget.reserve(LLMStage.CONCEPT_WRITE, group.domain_path):
+                    return None
+                payload = self._call_llm_writer(group, sources_with_text, short=True)
+                shortened = bool(payload)
+                if shortened and isinstance(self.llm_extractor, WatchedLLM):
+                    self.llm_extractor.last_miss_was_made_good()
         if not payload:
             return None
         # Set only by this module, never taken from an LLM reply
@@ -699,6 +720,8 @@ class ConceptWriter:
             unread = sum(max(0, len(txt.strip()) - per_source) for _, _, txt in sources_with_text)
             if unread:
                 draft_reasons.append(f"source_truncated({unread} characters not read)")
+        if shortened:
+            draft_reasons.append(f"short_version(at most {_SHORT_REPLY_CLAIMS} claims)")
         if is_runbook:
             missing, total = missing_runbook_steps(
                 built_sections, {src.source_id: txt for src, _, txt in sources_with_text}
