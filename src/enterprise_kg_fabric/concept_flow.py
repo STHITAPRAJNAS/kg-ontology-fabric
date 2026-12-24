@@ -199,8 +199,8 @@ def source_pages_of(concepts: Sequence[ConceptRecord]) -> list[tuple[str, str]]:
 
 
 def concept_weight() -> float:
-    """What the pages behind matching OKF concepts count in the rank fusion, next to words (1.9) and vectors (0.3). 0 leaves them out."""
-    return min(5.0, max(0.0, float(os.getenv("KG_FABRIC_CONCEPT_WEIGHT", "1"))))
+    """What the pages behind matching OKF concepts count in the rank fusion, next to words (1.9) and vectors (0.3). Off (0) until measured."""
+    return min(5.0, max(0.0, float(os.getenv("KG_FABRIC_CONCEPT_WEIGHT", "0"))))
 
 
 def add_concept_passages(
