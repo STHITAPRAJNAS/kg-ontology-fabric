@@ -68,11 +68,17 @@ async def llamaindex(svc: Any) -> Any:
     if not await conn.fetchval("SELECT to_regclass('data_li')"):
         store.add([TextNode(id_="seed", text="seed", embedding=[1.0] + [0.0] * (dim - 1))])  # makes its table
         await conn.execute("DELETE FROM data_li")
+        # Filling the table first and building its own index afterwards gives the same index, faster
+        index_sql = await conn.fetch("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'data_li' AND indexdef ILIKE '%hnsw%'")
+        for r in index_sql:
+            await conn.execute(f'DROP INDEX "{r["indexname"]}"')
         await conn.execute(
             "INSERT INTO data_li (text, metadata_, node_id, embedding) SELECT text, json_build_object('page_id', metadata->>'page_id'), "
             "chunk_id, canonical_embedding FROM unified_rag_chunks WHERE tenant_id = $1", T, timeout=None,
         )
-        await conn.execute("ANALYZE data_li")
+        for r in index_sql:
+            await conn.execute(r["indexdef"], timeout=None)
+        await conn.execute("ANALYZE data_li", timeout=None)
     await conn.close()
     index = VectorStoreIndex.from_vector_store(store, embed_model=Same())
     both = QueryFusionRetriever(

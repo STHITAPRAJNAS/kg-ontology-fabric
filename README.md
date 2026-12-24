@@ -148,13 +148,13 @@ Every storage, model, warehouse, verification, and serialization boundary is def
 | **Live `qwen3:8b` End-to-End Answer Token `F1`** | `33.11%` | **`56.43%`** | **`+23.32 pp`**, `+21W / 5L`, **sign $p = 0.0025$** |
 | **Warm Steady-State MCP Latency (`p50` / `p95`)** | `1,856 ms` / `2,304 ms` | **`1,802 ms` / `2,264 ms`** | Zero net latency penalty (`--warmup` eliminates cold first-query load) |
 
-> **Read this table with care.** The graph covered only the 591 candidate articles for the test questions, while vector search covered all 2.12M passages. That gives the graph a head start, so the gain may not carry over to a corpus where nobody knows the relevant pages in advance.
+> **Read this table with care.** The graph covered only the 591 candidate articles for the test questions, while vector search covered all 2.12M passages. That gives the graph a head start, so the gain may not carry over to a corpus where nobody knows the relevant pages in advance. The keyword part of the vector column was also weaker than it is now: it did not weigh rare words. **Do not quote this gain.** The newer tests are in [`docs/retrieval_results.md`](./docs/retrieval_results.md).
 
 ### 2. Additional Public & Deterministic Benchmarks
 
 | Benchmark & Dataset | Scope | Measured Result |
 | :--- | :--- | :--- |
-| **Real Warehouse Schemas (`BIRD` + `Spider` + `Chinook`)** | `19` DBs, `113` tables, `761` columns, `108` FKs, **`502` held-out questions** via Databricks UC, Snowflake & SQLite crawlers | Top-5 gold-table recall: **`70.0%`** (schema text) → **`79.2%`** (+ induced ontology) → **`87.8%`** (GraphRAG); multi-table all-found: **`34.0% → 48.1% → 70.5%`** |
+| **Real Warehouse Schemas (`BIRD` + `Spider` + `Chinook`)** | `19` DBs, `113` tables, `761` columns, `108` FKs, **`502` held-out questions** via Databricks UC, Snowflake & SQLite crawlers | Top-5 gold-table recall: **`78.9%`** (schema text) → **`85.7%`** (+ induced ontology) → **`98.1%`** (GraphRAG); all tables of a multi-table question with the join between them: **`3.5% → 38.8% → 91.7%`** ([details](./docs/retrieval_results.md)) |
 | **`DFKI-SLT/conll04` Fact Extraction** | Full public `288`-sentence test split (`406` human-labelled facts) | `claude-haiku-5-5`: **`0.60–0.63` F1**; local `qwen3:8b` (`think: False` + flat schema): **`0.431` F1** (`1.2%` out-of-ontology predicates vs `17.8%` on `qwen2.5:7b`) |
 | **54-Article, 18-Subdomain Live Ollama Corpus** | `2,986` chunks, `24` KBs, `4` OKF bundles, `2` tenants + `__shared__`, `36` paired queries | All-target Recall@5: **`77.8% → 94.4%`** (`+7W / 1L`, McNemar $p = 0.0703$); `135`-file OKF `.zip` round-trip with `0` broken links ([report](./docs/ollama_large_corpus_test_setup_and_results.md)) |
 | **Live Simulated Databricks UC + Bidirectional OKF + GPU Ollama E2E** *(SHA `018b24fd...`)* | `23` BIRD/Chinook Delta tables via OAuth2 M2M Unity Catalog v2.1 + `768d` Reference `pgvector` KB + code/CSV/prose + `qwen3:8b` (`100% GPU`, `136.4 s`) | MCP all-target hit rate: **`75.0% → 100.0%`** (`+3W / 0L`, warm `p50 = 105.7 ms`); **`258` verified facts / `9` quarantined in `kg_held_facts`** (`0%` unverified hallucinations); **`160`-file `.okf.zip` (`45` `databricks://` URIs) round-tripped with `0` unresolved links & `22` `DESCRIBES_ASSET` bridges** |
@@ -182,6 +182,8 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 ## Documentation
 
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
+* **[Retrieval Results](./docs/retrieval_results.md)** — What it finds on a public benchmark, against plain BM25 and LlamaIndex, with what does not work.
+* **[Load a Folder, or Write Your Own Source](./docs/folder_and_custom_sources.md)** — Test data, exports, shares, and your own systems.
 * **[Connect Confluence and SharePoint](./docs/connect_confluence_and_sharepoint.md)** — Pages, edits, removals, and who may read each page.
 * **[For Agents: `get_context`, API and MCP](./docs/agents_api_and_mcp.md)** — One call for cited context, background jobs, and scoring on your own questions.
 * **[Writing the Ontology as OKF Files](./docs/ontology_as_files.md)** — Class and relation files, rules, the CI check, and drafts for new classes.
