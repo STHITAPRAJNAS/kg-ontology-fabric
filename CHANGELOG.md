@@ -54,6 +54,14 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 
+### Fixed after a second review (2026-12-24)
+- **The ontology showed class names and descriptions from knowledge bases the caller cannot read** (`GET /v1/ontology/tbox`, the Turtle export, the MCP resource, draft files, and `get_context`). Classes found only there are now left out for that caller. Classes from reviewed files stay visible to the tenant.
+- Pages without an own page ID, and tables that are only referenced, are now found through the OKF concepts that point to them.
+- A crash during a build no longer leaves a conflict about a concept that was never written.
+- The list of concepts over MCP no longer shows settled conflicts as open.
+- Without the BM25 index, keyword weights now also count the words of the shared tenant.
+- The progress of a build counts its own LLM calls and disappears when the build ends.
+
 ### Building large tenants (2026-12-24)
 - New guide: [`docs/first_build_explained.md`](docs/first_build_explained.md).
 - **Fixed: a build of some knowledge bases (`kb_ids`) emptied the concepts of all others.** Their pages were taken for deleted.

@@ -210,7 +210,12 @@ async def _list_concepts(svc: Any, a: ListConceptsArgs) -> dict[str, Any]:
     recs = await svc.list_concepts(tenant_id=a.tenant_id, domain_prefix=a.domain_prefix, status=a.status, caller_acl_groups=a.caller_acl_groups)
     if a.kind:
         recs = [r for r in recs if r.kind.value.lower() == a.kind.strip().lower()]
-    return {"total": len(recs), "concepts": [concept_card(r, conflict=bool(r.conflict_ids)).model_dump(exclude={"score"}) for r in recs[: a.limit]]}
+    shown = recs[: a.limit]
+    # `conflict_ids` also holds conflicts that a steward has settled
+    open_ids = {
+        c.conflict_id for c in await svc.vector_store.list_concept_conflicts(a.tenant_id, status="open", concept_ids=[r.concept_id for r in shown])
+    } if any(r.conflict_ids for r in shown) else set()
+    return {"total": len(recs), "concepts": [concept_card(r, conflict=bool(open_ids & set(r.conflict_ids))).model_dump(exclude={"score"}) for r in shown]}
 
 
 async def _list_conflicts(svc: Any, a: ListConflictsArgs) -> dict[str, Any]:

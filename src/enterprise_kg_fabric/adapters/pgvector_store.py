@@ -510,8 +510,8 @@ CREATE INDEX IF NOT EXISTS idx_unified_chunks_document
     ON unified_rag_chunks (tenant_id, kb_id, doc_id);
 
 -- The pages that an OKF concept points to
-CREATE INDEX IF NOT EXISTS idx_unified_chunks_page
-    ON unified_rag_chunks (tenant_id, kb_id, (metadata->>'page_id'));
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_page_key
+    ON unified_rag_chunks (tenant_id, kb_id, (COALESCE(metadata->>'page_id', metadata->>'confluence_page_id', metadata->>'file_id', metadata->>'ref_doc_id', metadata->>'document_id', doc_id)));
 
 -- For filters that few passages pass. Rows that only point at another table hold no vector
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_with_vector
@@ -1605,11 +1605,18 @@ class PgVectorStorePort(ABC):
     ) -> list[RetrievedChunkContext]:
         return []
 
+    async def readable_kb_ids(self, tenant_id: str, caller_acl_groups: Sequence[str] | None) -> set[str]:
+        """Knowledge bases, shared ones included, of which the caller may read at least one passage."""
+        return set()
+
     async def best_passage_of_pages(
         self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
         domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
     ) -> list[RetrievedChunkContext]:
-        """For each (kb_id, page_id) the passage nearest to the question, if the caller may read one. In the order given."""
+        """
+        For each (kb_id, page_id) the passage nearest to the question, if the caller may read one. In the order
+        given. Tables that are only referenced hold their vectors elsewhere: their pages give the first passage.
+        """
         return []
 
     async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
@@ -2764,6 +2771,14 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             return len(table)
         return sum(1 for c in table.values() if c.tenant_id == tenant_id)
 
+    async def readable_kb_ids(self, tenant_id: str, caller_acl_groups: Sequence[str] | None) -> set[str]:
+        tids = _read_tenant_ids(tenant_id, True)
+        mine = None if caller_acl_groups is None else {g.lower() for g in caller_acl_groups} | {"public"}
+        return {
+            kb_id for kb_id, table in self._kb_tables.items()
+            if any(c.tenant_id in tids and (mine is None or mine & {g.lower() for g in c.acl_groups or ["public"]}) for c in table.values())
+        }
+
     async def best_passage_of_pages(
         self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
         domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
@@ -2772,10 +2787,10 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         for kb_id, page_id in dict.fromkeys(pages):
             near: list[tuple[float, str]] = []
             for c in self._kb_tables.get(kb_id, {}).values():
-                if str(c.metadata.get("page_id") or c.doc_id) != page_id or not c.canonical_embedding:
+                if str(c.metadata.get("page_id") or c.doc_id) != page_id:
                     continue
                 if await self.fetch_chunks_by_ids(tenant_id, [c.chunk_id], None, domain_filter, caller_acl_groups):
-                    near.append((-sum(a * b for a, b in zip(c.canonical_embedding, query_embedding)), c.chunk_id))
+                    near.append((-sum(a * b for a, b in zip(c.canonical_embedding or [], query_embedding)), c.chunk_id))
             if near:
                 ids.append(min(near)[1])
         return await self.fetch_chunks_by_ids(tenant_id, ids, None, domain_filter, caller_acl_groups)
@@ -4824,6 +4839,22 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             return int(val or 0)
 
+    async def readable_kb_ids(self, tenant_id: str, caller_acl_groups: Sequence[str] | None) -> set[str]:
+        acls = None if caller_acl_groups is None else list(caller_acl_groups)
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT k.kb_id FROM kb_federation_registry k
+                WHERE k.tenant_id = ANY($1::text[]) AND EXISTS (
+                    SELECT 1 FROM unified_rag_chunks c
+                    WHERE c.tenant_id = k.tenant_id AND c.kb_id = k.kb_id
+                      AND ($2::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $2::text[])
+                )
+                """,
+                _read_tenant_ids(tenant_id, True), acls,
+            )
+        return {r["kb_id"] for r in rows}
+
     async def best_passage_of_pages(
         self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
         domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
@@ -4836,11 +4867,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 """
                 SELECT DISTINCT ON (p.place) c.chunk_id
                 FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS p(kb_id, page_id, place)
-                JOIN unified_rag_chunks c ON c.kb_id = p.kb_id AND c.metadata->>'page_id' = p.page_id
+                JOIN unified_rag_chunks c ON c.kb_id = p.kb_id AND COALESCE(c.metadata->>'page_id', c.metadata->>'confluence_page_id', c.metadata->>'file_id', c.metadata->>'ref_doc_id', c.metadata->>'document_id', c.doc_id) = p.page_id
                 WHERE c.tenant_id = ANY($1::text[])
-                  AND c.canonical_embedding IS NOT NULL
                   AND ($5::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $5::text[])
-                ORDER BY p.place, c.canonical_embedding <=> $4::vector, c.chunk_id
+                ORDER BY p.place, c.canonical_embedding <=> $4::vector NULLS LAST,
+                         CASE WHEN c.metadata->>'chunk_index' ~ '^[0-9]{1,9}$' THEN (c.metadata->>'chunk_index')::int END, c.chunk_id
                 """,
                 _read_tenant_ids(tenant_id, True), [k for k, _ in wanted], [p for _, p in wanted],
                 "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]", caller_acl_groups,
@@ -5989,37 +6020,47 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenant_id, total, max(1.0, avg_len), scale,
             )
 
-    async def _lexical_plan(self, tenant_id: str, query_text: str) -> _LexicalPlan:
+    async def _lexical_plan(self, tenant_id: str, query_text: str, include_shared: bool = False) -> _LexicalPlan:
         """The words of the question with their weights, and which of them to look up."""
+        tids = _read_tenant_ids(tenant_id, include_shared)
         for last_try in (False, True):
-            async with self._scoped_conn(tenant_id) as conn:
+            # Only numbers of these tenants are read. A tenant's own scope would hide those of the shared one.
+            async with self._scoped_conn("*") as conn:
+                known = {
+                    r["tenant_id"]
+                    for r in await conn.fetch("SELECT tenant_id FROM kg_search_stats WHERE tenant_id = ANY($1::text[])", tids)
+                }
                 meta = await conn.fetchrow(
-                    "SELECT chunks, avg_len, rare_df, extract(epoch FROM NOW() - updated_at)::float8 AS age "
-                    "FROM kg_search_stats WHERE tenant_id = $1", tenant_id,
+                    "SELECT sum(chunks)::float8 AS chunks, max(rare_df) AS rare_df, "
+                    "(sum(chunks * avg_len) / greatest(sum(chunks), 1))::float8 AS avg_len, "
+                    "extract(epoch FROM NOW() - min(updated_at))::float8 AS age "
+                    "FROM kg_search_stats WHERE tenant_id = ANY($1::text[]) HAVING count(*) > 0", tids,
                 )
                 rows = await conn.fetch(
-                    "SELECT t.lexeme, s.df FROM unnest(to_tsvector('english', $2)) AS t "
-                    "LEFT JOIN kg_lexeme_stats s ON s.tenant_id = $1 AND s.lexeme = t.lexeme",
-                    tenant_id, query_text[:4000],
+                    "SELECT t.lexeme, sum(s.df)::float8 AS df FROM unnest(to_tsvector('english', $2)) AS t "
+                    "LEFT JOIN kg_lexeme_stats s ON s.tenant_id = ANY($1::text[]) AND s.lexeme = t.lexeme GROUP BY t.lexeme",
+                    tids, query_text[:4000],
                 )
-            if meta is not None or last_try:
+            if last_try or not (missing := set(tids) - known):
                 break
-            await self.refresh_search_stats(tenant_id)
+            for tid in sorted(missing):
+                await self.refresh_search_stats(tid)
         if meta is not None and meta["age"] > self._LEX_MAX_AGE_SEC and tenant_id not in self._lex_refreshing:
             self._lex_refreshing.add(tenant_id)
-            task = asyncio.create_task(self._refresh_stats_quietly(tenant_id))
+            task = asyncio.create_task(self._refresh_stats_quietly(tenant_id, tids))
             self._lex_tasks.add(task)
             task.add_done_callback(self._lex_tasks.discard)
         n = max(1.0, float(meta["chunks"]) if meta is not None else 1.0)
         rare = float(meta["rare_df"]) if meta is not None else 1.0
         return _plan_lexemes(
             [(r["lexeme"], float(r["df"]) if r["df"] is not None else rare) for r in rows], n,
-            float(meta["avg_len"]) if meta is not None else 100.0, _max_candidates(n),
+            max(1.0, float(meta["avg_len"])) if meta is not None else 100.0, _max_candidates(n),
         )
 
-    async def _refresh_stats_quietly(self, tenant_id: str) -> None:
+    async def _refresh_stats_quietly(self, tenant_id: str, read_too: Sequence[str]) -> None:
         try:
-            await self.refresh_search_stats(tenant_id)
+            for tid in read_too:
+                await self.refresh_search_stats(tid)
         except Exception as exc:  # the old numbers are good enough until the next try
             logger.warning("Word statistics of tenant %s could not be refreshed: %s", tenant_id, exc)
         finally:
@@ -6047,7 +6088,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         if indexed:
             words, scoring = " ".join(query_text.replace("\x00", " ").split())[:4000], ()
         else:
-            lex = await self._lexical_plan(tenant_id, query_text)
+            lex = await self._lexical_plan(tenant_id, query_text, include_shared)
             words, scoring = lex.candidates, ([q for q, _ in lex.terms], [idf for _, idf in lex.terms], lex.avg_len)
         sql = """
                 WITH @extra@dense AS (

@@ -90,7 +90,7 @@ def register_governance_routes(
     ) -> dict[str, Any]:
         p = unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
-        tbox = await svc.load_or_get_tbox(tenant)
+        tbox = await svc.visible_tbox(tenant, enforcer.enforce_acl_groups(p, None))
         return tbox.model_dump()
 
     @app.get("/v1/ontology/export.ttl", response_class=PlainTextResponse)
@@ -100,8 +100,9 @@ def register_governance_routes(
     ) -> str:
         p = unwrap_principal(principal)
         tenant = enforcer.enforce_tenant(p, tenant_id)
-        await svc.load_or_get_tbox(tenant)
-        return svc.export_ontology_turtle(tenant)
+        from ..ontology_inducer import OWLSHACLCompiler
+
+        return OWLSHACLCompiler.export_turtle(await svc.visible_tbox(tenant, enforcer.enforce_acl_groups(p, None)))
 
     @app.get("/v1/graph/export")
     async def export_knowledge_graph_format(

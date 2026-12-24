@@ -149,7 +149,7 @@ class ContextService:
         )
         # Three independent lookups, so nobody waits for one before the next starts
         resp, matching, terms = await asyncio.gather(
-            self.svc.query_graph_rag(base, llm=False), self._matching_tables(tenant, acls, req), self._terms(tenant, req.query)
+            self.svc.query_graph_rag(base, llm=False), self._matching_tables(tenant, acls, req), self._terms(tenant, acls, req.query)
         )
         evidence = list(resp.evidence)
         answerable, reason = resp.answerable, resp.fallback_reason
@@ -360,9 +360,9 @@ class ContextService:
             columns=columns[:60], joins=joins[:12], why=why,
         )
 
-    async def _terms(self, tenant: str, query: str) -> list[OntologyTerm]:
+    async def _terms(self, tenant: str, acls: list[str] | None, query: str) -> list[OntologyTerm]:
         """Approved classes that the question names, with their rules."""
-        tbox = await self.svc.load_or_get_tbox(tenant)
+        tbox = await self.svc.visible_tbox(tenant, acls)
         out = []
         for name, c in sorted(tbox.classes.items()):
             if c.status != OntologyStatus.APPROVED or not c.description or not _names_in(query, [name, *c.synonyms]):

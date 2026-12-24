@@ -513,8 +513,6 @@ class ConceptService:
                 changed_page_keys=changed_page_keys,
                 watch=watch,
             )
-            if conflicts:  # before the concepts, so that no side of a disagreement ever stands alone
-                _save(self._save_conflicts(tenant_id, conflicts))
             pages_by_key = {f"{p.kb_id}::{p.page_id}": p for p in page_list}
             pages_by_bare = {p.page_id: p for p in page_list}
             for g in groups:
@@ -525,12 +523,34 @@ class ConceptService:
 
             written: list[ConceptRecord] = []
             saved = skipped_unchanged = 0
+            standing = {c.concept_id for c in existing_list if c.status != "deprecated"}
+
+            def flush() -> None:
+                """
+                Concepts, and each conflict once all of its sides are stored. Until then no reader can see
+                two sides, and a crash leaves no conflict about a concept that does not exist.
+                """
+                nonlocal saved
+                if len(written) > saved:
+                    _save(self.vector_store.save_concepts(written[saved:]))
+                    standing.update(c.concept_id for c in written[saved:])
+                    saved = len(written)
+                ready = [c for c in conflicts if set(c.concept_ids) <= standing - unwritten and c.conflict_id not in told]
+                if ready:
+                    _save(self._save_conflicts(tenant_id, ready))
+                    told.update(c.conflict_id for c in ready)
+
+            told: set[str] = set()
+            # Concepts whose text this build still has to renew: a new quote may not be in their old text
+            unwritten = {
+                g.concept_id for g in groups
+                if changed_page_keys is None or any(k in changed_page_keys for t in g.page_ids if (p := pages_by_key.get(t) or pages_by_bare.get(t)) for k in [(p.kb_id, p.page_id)])
+            }
 
             for n, grp in enumerate(groups, start=1):
                 self.progress[tenant_id] = f"writing concepts, {n} of {len(groups)}"
                 if len(written) - saved >= self.save_every:
-                    _save(self.vector_store.save_concepts(written[saved:]))
-                    saved = len(written)
+                    flush()
                 dec = self.promotion_policy.decide_okf(grp, grp.domain_path)
                 if not dec.allow:
                     continue
@@ -559,6 +579,7 @@ class ConceptService:
                     )
                     if cur_sig == prior_sig:
                         skipped_unchanged += 1
+                        unwritten.discard(grp.concept_id)
                         merged_cids = sorted(set(prior.conflict_ids) | set(grp.conflicts))
                         if merged_cids != sorted(prior.conflict_ids):
                             updated_prior = prior.model_copy(
@@ -604,7 +625,9 @@ class ConceptService:
                         new_rec.status = "draft"
 
                 written.append(new_rec)
+                unwritten.discard(new_rec.concept_id)
 
+            flush()
             return written, conflicts, skipped_unchanged
 
         written_concepts, detected_conflicts, skipped_cnt = await run_blocking(_match_and_write)

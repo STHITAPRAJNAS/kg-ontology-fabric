@@ -2051,10 +2051,37 @@ class OntologyGovernanceService:
             chunks_created=len(created_chunks),
         )
 
+    async def visible_tbox(self, tenant_id: str, caller_acl_groups: list[str] | None = None) -> EnterpriseCompiledTBox:
+        """
+        The ontology as this caller may see it. A class or relation that builds found only in knowledge
+        bases the caller cannot read is left out: its name and description come from their text. What a
+        reviewed file or a domain pack defines is for the whole tenant.
+        """
+        safe_tenant, acls = self.security.enforce_principal(tenant_id, caller_acl_groups)
+        tbox = await self.load_or_get_tbox(safe_tenant)
+        if acls is None:
+            return tbox
+        named = {kb for d in (*tbox.classes.values(), *tbox.relations.values()) for kb in d.source_kb_ids}
+        if not named:
+            return tbox
+        known = {kb.kb_id for kb in await self.vector_store.list_registered_kbs(tenant_id=safe_tenant, include_shared=True)}
+        readable = await self.vector_store.readable_kb_ids(safe_tenant, acls)
+        hidden = (named & known) - readable
+        if not hidden:
+            return tbox
+        out = tbox.model_copy(deep=True)
+        for defs in (out.classes, out.relations):
+            for name, d in list(defs.items()):
+                if d.source_kb_ids and set(d.source_kb_ids) <= hidden and not d.defined_in:
+                    del defs[name]
+                else:
+                    d.source_kb_ids = [kb for kb in d.source_kb_ids if kb not in hidden]
+        return out
+
     async def propose_ontology_files(self, tenant_id: str, files: dict[str, str]) -> dict[str, Any]:
         """Draft files for classes and relations that builds found and `files` do not define. Changes nothing."""
         safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role="writer")
-        tbox = await self.load_or_get_tbox(safe_tenant)
+        tbox = await self.visible_tbox(safe_tenant)
         new, notes = propose_ontology_files(tbox, files)
         return {"files": new, "notes": notes}
 

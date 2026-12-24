@@ -1208,7 +1208,7 @@ class KGFabricMcpServer:
         m_tbox = re.match(r"^kg://ontology/([^/]+)/tbox$", uri)
         if m_tbox:
             tenant_id = self._enforcer.enforce_tenant(get_current_principal(), m_tbox.group(1))
-            tbox = await self.service.load_or_get_tbox(tenant_id)
+            tbox = await self.service.visible_tbox(tenant_id)
             return {
                 "uri": uri,
                 "mimeType": "application/json",

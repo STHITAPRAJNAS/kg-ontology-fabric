@@ -935,6 +935,9 @@ class EnterpriseKGOntologyService:
             tenant_id=tenant_id, min_confidence=min_confidence
         )
 
+    async def visible_tbox(self, tenant_id: str, caller_acl_groups: list[str] | None = None) -> EnterpriseCompiledTBox:
+        return await self.governance.visible_tbox(tenant_id, caller_acl_groups)
+
     def export_ontology_turtle(self, tenant_id: str = "enterprise_default") -> str:
         return self.governance.export_ontology_turtle(tenant_id=tenant_id)
 

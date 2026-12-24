@@ -235,6 +235,7 @@ class GraphIngestionAndBuildService:
         self._cumulative_sibling_collisions_prevented: dict[str, int] = {}
         self.pii_redaction_audit_counts: dict[str, int] = {}
         self._sync_jobs: dict[str, SyncJobRecord] = {}
+        self._running_budget: dict[str, Any] = {}  # tenant -> the LLM budget of its running build
         self.active_job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._dlq_records: list[DLQFailedChunkRecord] = []
         self._sync_worker_task: asyncio.Task[Any] | None = None
@@ -265,8 +266,9 @@ class GraphIngestionAndBuildService:
     def progress_of(self, tenant_id: str) -> str:
         """For the job list: the stage of a running build, and how many LLM calls this process has made."""
         stage = self._concepts_service.progress.get(tenant_id, "") if self._concepts_service is not None else ""
-        calls = getattr(self.kg_extractor, "llm_usage", {}).get("calls", 0)
-        return f"{stage} ({calls} LLM calls by this worker)" if stage and calls else stage
+        budget = self._running_budget.get(tenant_id)
+        calls = budget.snapshot()["total_used"] if budget is not None else 0
+        return f"{stage}, {calls} LLM calls so far" if stage and calls else stage
 
     def bind_build_dispatch(self, fn: Callable[..., Any]) -> None:
         self._build_dispatch_fn = fn
@@ -1563,6 +1565,9 @@ class GraphIngestionAndBuildService:
             return await self._build_graph(**args)
         finally:
             _BUILDING.reset(token)
+            self._running_budget.pop(tenant, None)
+            if self._concepts_service is not None:
+                self._concepts_service.progress.pop(tenant, None)
             await self.vector_store.release_advisory_lock(key)
 
     async def _build_graph(
@@ -1667,6 +1672,7 @@ class GraphIngestionAndBuildService:
             else:
                 active_budget = LLMBudget(max_calls=10**9)
 
+            self._running_budget[safe_tenant] = active_budget
             total_chunks_inspected = 0
             delta_chunks_to_extract: list[VectorChunkRecord] = []
             modified_chunk_ids: list[str] = []

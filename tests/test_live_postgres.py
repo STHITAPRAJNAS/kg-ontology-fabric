@@ -534,3 +534,43 @@ async def test_keywords_are_ranked_by_the_bm25_index_where_the_server_has_it() -
         assert not await st.hybrid_search_chunks("b", "zebra", [0.0] * 64, top_k=5)
         async with st._scoped_conn("a") as conn:
             assert await conn.fetchval("SELECT count(*) FROM kg_lexeme_stats") == 0  # our own statistics are not needed
+
+
+@pytest.mark.asyncio
+async def test_pages_without_an_own_page_id_or_vector_are_found_too() -> None:
+    """Uploaded documents are pages under their doc_id, and rows that only point at another table hold no vector."""
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    async with _Db() as db:
+        st = await db.app_store()
+        s = EnterpriseKGOntologyService(vector_store=st, canonical_embedding_dim=64)
+        await s.ingest_raw_documents(
+            [RawDocumentInput(doc_id=d, kb_id="k", tenant_id="a", title=d, content=f"{d} is released after 45 days", acl_groups=[g]) for d, g in (("policy", "public"), ("secret", "hr"))]
+        )
+        pages = [("k", "secret"), ("k", "policy")]
+        assert [c.doc_id for c in await st.best_passage_of_pages("a", pages, [0.1] * 64, caller_acl_groups=["staff"])] == ["policy"]
+        async with st._scoped_conn("a") as conn:
+            await conn.execute("UPDATE unified_rag_chunks SET canonical_embedding = NULL, metadata = metadata || '{\"ref_doc_id\": \"r1\"}' WHERE doc_id = 'policy'")
+        assert [c.doc_id for c in await st.best_passage_of_pages("a", [("k", "r1")], [0.1] * 64)] == ["policy"]
+        assert await st.readable_kb_ids("a", ["staff"]) == {"k"} and await st.readable_kb_ids("b", ["staff"]) == set()
+
+
+@pytest.mark.asyncio
+async def test_keyword_weights_know_the_words_of_the_shared_tenant() -> None:
+    from enterprise_kg_fabric.models import VectorChunkRecord
+
+    async with _Db() as db:
+        st = await db.app_store()
+        rows = [
+            VectorChunkRecord(chunk_id=f"s{i}", kb_id="glossary", tenant_id="__shared__", domain_tag="d", doc_id=f"s{i}", text="refund rules" + (" chargeback" if i == 0 else ""), canonical_embedding=[0.1] * 64, native_embedding=[0.1] * 64, content_sha256=str(i), metadata={"acl_groups": ["public"]})
+            for i in range(50)
+        ]
+        await st.upsert_kb_chunks("glossary", rows)
+        plan = await st._lexical_plan("a", "refund chargeback", include_shared=True)
+        weight = {w.strip("'"): idf for w, idf in plan.terms}
+        assert weight["chargeback"] > 2 * weight["refund"], weight
+        async with st._scoped_conn("*") as conn:
+            first = await conn.fetchval("SELECT max(updated_at) FROM kg_search_stats")
+        await st._lexical_plan("a", "refund", include_shared=True)
+        async with st._scoped_conn("*") as conn:
+            assert await conn.fetchval("SELECT max(updated_at) FROM kg_search_stats") == first, "not counted again for every question"
