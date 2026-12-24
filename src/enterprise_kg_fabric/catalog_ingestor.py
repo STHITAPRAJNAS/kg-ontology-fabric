@@ -17,7 +17,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,15 @@ from .models import (
     RawDocumentInput,
     UpperOntologyCategory,
 )
+
+
+def in_plain_words(names: Iterable[str]) -> str:
+    """`GenreId`, `customer_id` -> `genre id, customer id`. Keyword search sees the originals as one word each."""
+    out = []
+    for name in names:
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
+        out.append(" ".join(re.findall(r"[^\W_]+", spaced)).lower())
+    return ", ".join(dict.fromkeys(w for w in out if w))
 
 
 class CatalogColumnSpec(BaseModel):
@@ -638,11 +647,12 @@ class DataPlatformCatalogIngestor:
                     f"Description: {tbl.comment or 'Enterprise structured table'}.\n"
                     f"Owner: {tbl.owner or 'unassigned'} | Compliance: {', '.join(tbl.compliance_tags) or 'none'} | "
                     f"Source Services: {', '.join(tbl.source_services) or 'none'} | "
-                    f"Metrics: {', '.join(tbl.metrics) or 'none'} | Business Terms: {', '.join(tbl.business_terms) or 'none'}."
+                    f"Metrics: {', '.join(tbl.metrics) or 'none'} | Business Terms: {', '.join(tbl.business_terms) or 'none'}.\n"
+                    f"In words: {in_plain_words([fqn])}"
                 )
             ]
             if col_lines:
-                sections.append("# Columns & Types\n" + "\n".join(col_lines))
+                sections.append("# Columns & Types\n" + "\n".join(col_lines) + f"\nIn words: {in_plain_words(c.name for c in tbl.columns)}")
             if fk_lines or lineage_lines:
                 sections.append("# Joins & Data Lineage\n" + "\n".join(fk_lines + lineage_lines))
 
