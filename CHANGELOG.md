@@ -50,7 +50,7 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 
 ### Search: a ready-made BM25 index, and OKF, graph, vectors and keywords in one ranking (2026-12-24)
 - Keyword search uses the BM25 index of [`pg_textsearch`](https://github.com/timescale/pg_textsearch) where PostgreSQL has it (17 or later, PostgreSQL License). `migrate-db` creates the index. Without the extension the service works out the ranking as before and says so once in the log. `docker-compose.bm25.yml` and `deploy/postgres/Dockerfile` set it up.
-- The pages that matching OKF concepts were written from can take part in the rank fusion, next to vectors, keywords and graph passages. Off by default until its effect is measured; set `KG_FABRIC_CONCEPT_WEIGHT=1` to try it. A pointer gives no access: passages the caller may not read stay out.
+- The pages that matching OKF concepts were written from can take part in the rank fusion, next to vectors, keywords and graph passages. Off by default: with 470 questions there was no clear gain at 0.3 and harm at 2. Set `KG_FABRIC_CONCEPT_WEIGHT=0.3` to try it. A pointer gives no access: passages the caller may not read stay out.
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 

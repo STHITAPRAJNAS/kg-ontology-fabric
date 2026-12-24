@@ -148,7 +148,7 @@ Only new and changed pages go to the LLM. If nothing changed, it is not called a
 1. **OKF** knows "Settlement engine" and points to its source page, the failover runbook.
 2. **The graph** adds that it depends on `ledger-db`.
 3. **Search** finds passages by meaning and by words.
-4. The hits go into **one ranking**, limited to what this user may read. Pointers of OKF concepts can join it with `KG_FABRIC_CONCEPT_WEIGHT=1`. That is off until we have measured whether it helps.
+4. The hits go into **one ranking**, limited to what this user may read. Pointers of OKF concepts can join it with `KG_FABRIC_CONCEPT_WEIGHT=0.3`. That is off, because [our test](retrieval_results.md#pointers-of-okf-concepts-in-the-ranking) found no clear gain, and harm at 2.
 5. The agent gets the definition, the fact and the steps of the runbook, each with its source, and writes the answer.
 
 ## Many and large knowledge bases

@@ -104,9 +104,27 @@ With all 470 and 1,008 questions the last row is 89.7% and 92.5%.
 
 Tables were lost because a catalog page holds only names and never comes first among thousands of documents. They now have a search of their own, and the pack shows their columns and joins.
 
+## Pointers of OKF concepts in the ranking
+
+Measured over MCP (`get_context`) with 5,722 documents and 470 questions. A local 8B model (`qwen3:8b`) wrote 367 concepts. `KG_FABRIC_CONCEPT_WEIGHT` lets the pages behind matching concepts join the rank fusion. It was chosen on one half of the questions and checked on the other half.
+
+| Weight | Half for choosing: right documents in the first five | Questions better / worse | Checked half | Questions better / worse |
+|---|---|---|---|---|
+| 0 (off) | 87.2% | | 86.3% | |
+| **0.3** | **87.8%** | 2 / 4 | **86.8%** | 3 / 2 |
+| 1 | 87.1% | 4 / 6 | | |
+| 2 | 82.8% | 6 / 20 | | |
+
+**No clear gain, so it stays off.** At 0.3 five questions got better and six got worse. At 2 it does harm: a concept that is only near the topic pushes the right page out.
+
+- **There was little to gain.** A concept pointed to a right page in 89 of the 470 questions, and only 30 of those were not already complete. In these 89 questions, 0.3 brought about four points on each half.
+- **Expect less in a real company.** This set favours concepts: 214 of its 260 Confluence pages answer one of the questions, and policy-like pages are the ones the LLM reads first. Earlier questions had no influence on the choice of pages.
+- **120 of the 573 pages gave no concept**, because the model's answer was cut off. That is fixed, but not yet measured again.
+- Concepts still explain terms and carry owners, sources and conflicts. This table is only about finding documents.
+
 ## Not measured
 
-- **Whether the graph and the concepts help on documents.** That needs an LLM to read them, and it has not been run on this data. A [published study](https://arxiv.org/abs/2607.26497) on the same benchmark found graph methods below BM25 at every size where it could compare them. Read a claim of a gain with that in mind.
+- **Whether the graph helps on documents.** That needs an LLM to extract the facts, and the run on this data is not finished. A [published study](https://arxiv.org/abs/2607.26497) on the same benchmark found graph methods below BM25 at every size where it could compare them. Read a claim of a gain with that in mind.
 - Real Confluence or SharePoint sites, questions from real users, and answers written by a model.
 
 ## Run it yourself
