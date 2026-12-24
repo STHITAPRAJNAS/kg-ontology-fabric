@@ -48,6 +48,12 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - **`kg-fabric eval-context`** scores the context on your own questions.
 - `KG_FABRIC_JWT_PRINCIPAL_CLAIMS` turns verified JWT claims into `group:` and `user:` tokens.
 
+### Search: a ready-made BM25 index, and OKF, graph, vectors and keywords in one ranking (2026-12-24)
+- Keyword search uses the BM25 index of [`pg_textsearch`](https://github.com/timescale/pg_textsearch) where PostgreSQL has it (17 or later, PostgreSQL License). `migrate-db` creates the index. Without the extension the service works out the ranking as before and says so once in the log. `docker-compose.bm25.yml` and `deploy/postgres/Dockerfile` set it up.
+- The pages that matching OKF concepts were written from now take part in the rank fusion, next to vectors, keywords and graph passages (`KG_FABRIC_CONCEPT_WEIGHT`). A pointer gives no access: passages the caller may not read stay out.
+- `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
+- Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
+
 ### Fixed (2026-12-23)
 - **Filters could empty the vector search.** PostgreSQL's vector index returned its 40 nearest passages first and applied tenant, permissions, domain and knowledge base after that. A user who may read only a small part of a large tenant could get nothing from it. The search now reads on until enough passages pass (pgvector 0.8 and later), and reads the permitted part in full when it is small.
 - `get_context` reads the best documents in full. The search finds the right document more often than the right part of it.

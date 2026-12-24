@@ -1,0 +1,11 @@
+# PostgreSQL 17 with pgvector and a ready-made BM25 index (pg_textsearch). Recommended for new installs:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.bm25.yml up -d --build
+#
+# Data files of PostgreSQL 16 do not open in 17. To move an existing database, use pg_dump and pg_restore,
+# then run `kg-fabric migrate-db`, which creates the index.
+services:
+  kg-fabric-postgres:
+    build:
+      context: ./deploy/postgres
+    image: kg-fabric-postgres-bm25:pg17
