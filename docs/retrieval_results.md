@@ -12,16 +12,37 @@ Right documents in the first 5 passages, passages of 2,000 characters:
 
 | | 5,722 documents | 50,722 documents |
 |---|---|---|
-| **This service, search** | **86.3%** | **75.9%** |
-| This service, `get_context` | 86.4% | 75.9% |
+| **This service, search** | **86.3%** ¹ | **76.7%** |
+| This service, `get_context` | 86.4% ¹ | 76.7% |
 | Plain BM25 (`bm25s`) | 84.5% | 75.3% |
 | LlamaIndex 0.14 on PostgreSQL, vector and text search merged | 79.0% | 67.8% |
 
+¹ Before the filter fix below, which brought 0.8 points on the larger set.
+
 - Each set holds all the right documents, and others picked at random. The larger set contains the smaller one.
-- **At 50,000 documents this service is level with plain BM25, not better.** It does better on 43 questions and worse on 27. BM25 also finds more within the first ten documents (83.4% and 82.0%). What this service adds is permissions, citations, definitions and tables, not a better ranking of text.
+- **At 50,000 documents this service is about level with plain BM25** (76.7% and 75.3%). BM25 finds more within the first ten documents (83.4% and 82.5%). What this service adds is permissions, citations, definitions and tables, not a better ranking of text.
 - At the start of the day search found 79.5% on the smaller set (passages of 650 characters), and `get_context` found 11%. Its check for "enough evidence" had been set on generated questions that reuse the page's words, and refused 87% of the questions here.
-- With 6,000 tokens, `get_context` holds 93% of the right documents of the smaller set.
-- Half of the searches took less than 0.35 and 0.45 seconds, and of the `get_context` calls 0.65 and 0.67, while the workstation was loading another data set. BM25 in memory takes 2 milliseconds.
+- With 6,000 tokens, `get_context` holds 90% of the right documents of the smaller set. It was 93% before it read the best documents in full (below).
+- Half of the searches took less than 0.35 and 0.49 seconds, and of the `get_context` calls 0.65 and 1.0, while the workstation was loading another data set. BM25 in memory takes 2 milliseconds.
+
+### Fifty questions written by reading
+
+The benchmark's questions were used for tuning, so 50 new ones were written: 36 by reading 36 random documents that its own questions do not use, 6 about tables, 8 without an answer. Claude wrote them and stored them in git before searching for any of them ([the questions](../examples/enterprise_bench/questions_by_reading.jsonl)). Here the words of the answer have to be in the pack, not only the right document.
+
+| 36 questions about documents, among 50,722 | Right document in the first 5 passages | Answer in a pack of 2,000 tokens | Answer in a pack of 6,000 tokens |
+|---|---|---|---|
+| At first | 22 | 14 | 18 |
+| **Now** | 22 | **16** | **24** |
+| Plain BM25 | 21 | | |
+| LlamaIndex | 13 | | |
+
+They showed three mistakes, all corrected:
+
+- **The right document, but the wrong part of it.** `get_context` now reads the best one or two documents in full. How many was chosen on the benchmark's own questions: there a pack of 6,000 tokens held 28% of the facts of the answers before and 61% after. The price is about three points fewer right documents in a full pack.
+- **Filters could empty the vector search.** The index returned the 40 nearest passages of everybody, and permissions, domain and knowledge base applied after that. In a test, a user who may read 30 of 3,000 passages got none.
+- **Table names were one word for the search**, so "genre" did not find `lake.Chinook.Genre`.
+
+As the 50 questions pointed to these mistakes, the "now" row is no longer an independent test. And **none of the 8 questions without an answer was refused.**
 
 ### What made the difference
 
@@ -54,10 +75,12 @@ Finding the candidates took two attempts. Looking up only the rarest words was f
 
 | First 5 results | Right tables | All tables of a question that needs several, with the join |
 |---|---|---|
-| Search over table descriptions | 78.5% | 3.2% |
-| And the generated ontology | 85.4% | 39.4% |
-| **And the graph** | **98.0%** | **91.3%** |
-| And joins learned from past queries | 97.4% | 92.0% |
+| Search over table descriptions | 83.2% | 2.9% |
+| And the generated ontology | 84.8% | 31.4% |
+| **And the graph** | **98.1%** | **91.0%** |
+| And joins learned from past queries | 97.7% | 91.7% |
+
+Before names were written out in plain words, the four rows were 78.5%, 85.4%, 98.0% and 97.4%.
 
 Here the graph earns its place: it knows which tables join. Learning from past queries added nothing, because these databases declare their keys.
 
@@ -69,16 +92,17 @@ Here the graph earns its place: it knows which tables join. Learning from past q
 |---|---|---|
 | Documents only | 92.8% | |
 | With tables, before | 93.0% | 59.5% |
-| **With tables, now** | **94.0%** ¹ | **85.3%** ¹ |
+| With a search of their own for tables | 94.0% ¹ | 85.3% ¹ |
+| **And the corrections above** | **89.8%** ¹ | **92.6%** ¹ |
 
-¹ Every fourth question: 118 about documents, 252 about tables. On the same questions, tables were at 59.2% before. Measured with keyword weight 3.
+¹ Every fourth question: 118 about documents, 252 about tables. On the same questions, tables were at 59.2% before. The third row was measured with keyword weight 3.
 
 Tables were lost because a catalog page holds only names and never comes first among thousands of documents. They now have a search of their own, and the pack shows their columns and joins.
 
 ## Not measured
 
 - **Whether the graph and the concepts help on documents.** That needs an LLM to read them, and it has not been run on this data. A [published study](https://arxiv.org/abs/2607.26497) on the same benchmark found graph methods below BM25 at every size where it could compare them. Read a claim of a gain with that in mind.
-- Real Confluence or SharePoint sites, real users' questions, and answers written by a model.
+- Real Confluence or SharePoint sites, questions from real users, and answers written by a model.
 
 ## Run it yourself
 
