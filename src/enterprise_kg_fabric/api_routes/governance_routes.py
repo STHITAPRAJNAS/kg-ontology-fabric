@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+import yaml
+
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
@@ -138,6 +140,20 @@ def register_governance_routes(
         acls = enforcer.enforce_acl_groups(p, None)
         yaml_str = await svc.export_ontology_osi_yaml(tenant_id=tenant, caller_acl_groups=acls)
         return PlainTextResponse(content=yaml_str, media_type="application/x-yaml")
+
+    @app.get("/v1/ontology/export.ossie.yaml", response_class=PlainTextResponse)
+    async def export_ossie_yaml(
+        tenant_id: str = "enterprise_default",
+        principal: AuthPrincipal | None = Depends(get_principal),
+    ) -> PlainTextResponse:
+        """Tables, joins and metrics as an Apache Ossie semantic model."""
+        p = unwrap_principal(principal)
+        tenant = enforcer.enforce_tenant(p, tenant_id)
+        try:
+            doc = await svc.export_ossie_model(tenant, enforcer.enforce_acl_groups(p, None))
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return PlainTextResponse(content=yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), media_type="application/x-yaml")
 
     @app.get("/v1/ontology/export.okf.json", response_model=OKFBundleExportResponse)
     async def export_okf_json(

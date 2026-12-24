@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
+import yaml
+
 from ..adapters.graph_stores import InMemoryOpenCypherGraphEmulator, PropertyGraphStorePort
 from ..adapters.pgvector_store import InMemoryPgVectorStoreEmulator, PgVectorStorePort
 from ..auth import get_current_principal
@@ -72,6 +74,7 @@ from ..ontology_governance import (
     snapshot_base_tbox,
 )
 from ..ontology_inducer import AutomatedOntologyInducer, OWLSHACLCompiler
+from ..ossie import exchange_to_ossie
 from ..schema_ontology_inducer import (
     RelationalSchemaOntologyInducer,
     SchemaOntologyInductionRequest,
@@ -1839,6 +1842,11 @@ class OntologyGovernanceService:
             active_edges=active_edges,
             caller_acl_groups=safe_acls,
         )
+
+    async def export_ossie_model(self, tenant_id: str = "enterprise_default", caller_acl_groups: list[str] | None = None) -> dict[str, Any]:
+        """The caller's tables, joins and metrics as an Apache Ossie semantic model."""
+        doc = yaml.safe_load(await self.export_ontology_osi_yaml(tenant_id, caller_acl_groups))
+        return exchange_to_ossie(doc, name=re.sub(r"\W+", "_", doc["tenant_id"]))
 
     @staticmethod
     def list_builtin_okf_bundles() -> list[dict[str, Any]]:

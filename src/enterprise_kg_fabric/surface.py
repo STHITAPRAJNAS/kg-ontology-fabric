@@ -110,6 +110,7 @@ REST_ONLY: dict[str, str] = {
     "POST /v1/okf/validate": "The same check runs on import",
     "GET /v1/graph/export": "A whole graph is too large for an agent's context. Use get_context or export_okf_bundle",
     "GET /v1/ontology/export.osi.yaml": "A file for other tools, not for agents",
+    "GET /v1/ontology/export.ossie.yaml": "A file for other tools, not for agents",
     "GET /ui": "The web page for people",
     **{r: _NAMED for r in ("POST /mcp", "POST /mcp/http", "POST /mcp/context", "GET /v1/mcp/tools", "POST /v1/mcp/call")},
 }

@@ -20,6 +20,7 @@ from .catalog_ingestor import (
     CatalogForeignKeySpec,
     CatalogTableSpec,
 )
+from .ossie import is_ossie, ossie_to_exchange
 from .models import (
     EnterpriseCompiledTBox,
     KGEntityNode,
@@ -1472,7 +1473,8 @@ def detect_contract_format(raw: dict[str, Any], requested: Literal["auto", "odcs
     if requested in ("odcs", "osi"):
         return requested
     if (
-        raw.get("format") == "osi_semantic_interchange"
+        is_ossie(raw)
+        or raw.get("format") == "osi_semantic_interchange"
         or "semantic_models" in raw
         or ("tables" in raw and ("metrics" in raw or "relationships" in raw or "terms" in raw))
     ):
@@ -1861,7 +1863,10 @@ def parse_osi_semantic_model(
     Parses an Open Semantic Interchange (`osi_semantic_interchange` v1.0, compatible with
     `adk-auto-ontology-nl2sql`'s `osi_yaml_adapter.py`, as well as `semantic_models` YAML)
     into `CatalogTableSpec`s, certified `BusinessTerm`/`MetricDefinition` TBox & graph triples.
+    Apache Ossie models are read as well.
     """
+    if is_ossie(raw):
+        raw = ossie_to_exchange(raw)
     acls = list(default_acl_groups or ["public"])
     model_id = str(raw.get("model_id") or raw.get("name") or f"osi_{tenant_id}").strip()
     title = str(raw.get("title") or raw.get("description") or f"OSI Semantic Model ({model_id})").strip()
@@ -1989,7 +1994,10 @@ def parse_osi_semantic_model(
                     "object": m_name,
                     "object_class": "MetricDefinition",
                     "confidence": 1.0,
-                    "qualifiers": {"sql_expr": sql_expr, "grain": str(met.get("default_grain") or "")},
+                    "qualifiers": {
+                        "sql_expr": sql_expr, "grain": str(met.get("default_grain") or ""),
+                        "description": str(met.get("description") or ""), "synonyms": [str(x) for x in met.get("synonyms") or []],
+                    },
                 }
             )
 
@@ -2044,6 +2052,13 @@ def parse_osi_semantic_model(
             f"Tables: {', '.join(t.fqn for t in tables) or 'none'}\n"
             f"Business Terms: {', '.join(sorted(semantic_classes.keys())) or 'none'}\n"
             f"Metrics: {', '.join(str(m.get('display_name') or m.get('metric_id')) for m in raw_metrics if isinstance(m, dict)) or 'none'}\n"
+            + "".join(
+                f"\n- **{m.get('display_name') or m.get('metric_id')}**: {m.get('description') or 'No description'}"
+                + (f" Formula: `{m['sql_expr']}`" if m.get("sql_expr") else "")
+                + (f" Also called: {', '.join(m['synonyms'])}." if m.get("synonyms") else "")
+                for m in raw_metrics
+                if isinstance(m, dict)
+            )
         ),
         metadata={
             "contract_id": model_id,
@@ -2139,8 +2154,8 @@ def export_osi_semantic_model_yaml(
                 {
                     "metric_id": f"met_{re.sub(r'[^a-z0-9_]+', '_', m_name.lower())}",
                     "display_name": m_name,
-                    "synonyms": list(t_ent.aliases),
-                    "description": _clean_osi_summary(t_ent.summary) or f"Metric measured on {s_ent.canonical_name}",
+                    "synonyms": [x for x in edge.qualifiers.get("synonyms") or t_ent.aliases if x != m_name],
+                    "description": str(edge.qualifiers.get("description") or "") or _clean_osi_summary(t_ent.summary) or f"Metric measured on {s_ent.canonical_name}",
                     "sql_expr": str(edge.qualifiers.get("sql_expr") or edge.qualifiers.get("measure_column") or ""),
                     "source_assets": [],
                     "required_filters": [],
@@ -2162,7 +2177,7 @@ def export_osi_semantic_model_yaml(
                     "cardinality": "N:1",
                     "semantic_predicate": str(edge.qualifiers.get("semantic_predicate") or "JOINS_WITH"),
                     "confidence": float(edge.confidence),
-                    "provenance": "KG_ONTOLOGY_FABRIC",
+                    "provenance": "INFERRED_FROM_COLUMN_NAMES" if edge.qualifiers.get("inferred") else "KG_ONTOLOGY_FABRIC",
                     "cert_status": "CERTIFIED" if edge.governance_bucket == OntologyStatus.APPROVED else "CANDIDATE",
                 }
             )

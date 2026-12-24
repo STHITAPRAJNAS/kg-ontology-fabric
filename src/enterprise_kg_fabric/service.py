@@ -1035,6 +1035,11 @@ class EnterpriseKGOntologyService:
             tenant_id=tenant_id, caller_acl_groups=caller_acl_groups
         )
 
+    async def export_ossie_model(
+        self, tenant_id: str = "enterprise_default", caller_acl_groups: list[str] | None = None
+    ) -> dict[str, Any]:
+        return await self.governance.export_ossie_model(tenant_id, caller_acl_groups)
+
     @staticmethod
     def list_builtin_okf_bundles() -> list[dict[str, Any]]:
         return OntologyGovernanceService.list_builtin_okf_bundles()

@@ -34,6 +34,10 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - **Keyword search is real BM25** in plain PostgreSQL. It used to rank common and rare words alike. Run `kg-fabric migrate-db` for the two new tables.
 - **An embedding model that fails is an error.** The `gemini`, `openai`, `bedrock` and `sentence_transformers` providers used to store stand-in vectors without a word.
 - `KG_FABRIC_CHUNK_CHARS` (default 650) sets the length of a passage, `KG_FABRIC_WRITE_PARALLEL` (default 4) the connections for large writes.
+- **`get_context` returned 11% of the right documents on a realistic test and now returns 83%** (EnterpriseRAG-Bench, 5,722 documents, 470 questions). Its limit for "enough evidence" came from generated questions that reuse the page's wording. `answerable: true` now means "these passages are about the question". The agent has to check that they hold the answer.
+- Search counts keywords three times as much as vectors (`KG_FABRIC_KEYWORD_WEIGHT`) and spreads its results over documents: 86% instead of 80% of the right documents in the first five passages.
+- **Apache Ossie semantic models** (0.3.0.dev0, a draft) are read by `POST /v1/contracts/ingest` and written by `GET /v1/ontology/export.ossie.yaml`.
+- Headings without text are no passages of their own, and overlaps start with a whole word. Applies to newly loaded documents.
 - **18 more MCP tools**, 47 in total. A test keeps REST and MCP equal.
 - **A job queue in PostgreSQL** for builds, clusters and syncs, with `kg-fabric worker`, takeover of lost jobs, retries and priorities.
 - **`/ui` shows what waits for a decision:** draft concepts, disagreements, held facts, draft ontology files, and sources.
