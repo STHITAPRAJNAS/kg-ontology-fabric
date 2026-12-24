@@ -81,27 +81,42 @@ class _LexicalPlan:
     avg_len: float
 
 
+_PAIRED_WORDS = 8
+_TOGETHER = 5.0  # words of one question meet in a passage more often than chance; a cautious guess
+
+
 def _plan_lexemes(words: Sequence[tuple[str, float]], chunks: float, avg_len: float, max_candidates: int) -> _LexicalPlan:
     """
     BM25 weights, and a cheap way to find candidates. Scoring every chunk that holds a common word would
-    read most of a large table, so the rarest words are looked up while their chunks stay under
-    `max_candidates`. If even the rarest word is common, chunks that hold two of the rarest are read.
+    read most of a large table. So rare words are looked up alone, and the next ones in pairs, until
+    about `max_candidates` chunks are expected. On 188,000 passages this finds as much as scoring all of
+    them, at a sixth of the time; single words alone missed four points of the right documents.
     """
     def lit(word: str) -> str:
         return "'" + word.replace("\\", "\\\\").replace("'", "''") + "'"
 
     ranked = sorted(((w, min(max(df, 1.0), chunks)) for w, df in words), key=lambda x: (x[1], x[0]))[:64]
     terms = [(lit(w), math.log(1.0 + (chunks - df + 0.5) / (df + 0.5))) for w, df in ranked]
+    if sum(df for _, df in ranked) <= max_candidates:
+        return _LexicalPlan(terms, " | ".join(q for q, _ in terms), max(1.0, avg_len))
     picked: list[str] = []
     total = 0.0
     for w, df in ranked:
-        if picked and total + df > max_candidates:
+        if total + df > max_candidates / 2:
             break
         picked.append(lit(w))
         total += df
-    if total > max_candidates and len(ranked) > 1:
-        rarest = [lit(w) for w, _ in ranked[:4]]
-        picked = [f"({a} & {b})" for i, a in enumerate(rarest) for b in rarest[i + 1 :]]
+    rest = ranked[len(picked) :][:_PAIRED_WORDS]
+    pairs = sorted(
+        (min(d1, d2, d1 * d2 / chunks * _TOGETHER), f"({lit(a)} & {lit(b)})") for i, (a, d1) in enumerate(rest) for b, d2 in rest[i + 1 :]
+    )
+    for expected, pair in pairs:
+        if picked and total + expected > max_candidates:
+            break
+        picked.append(pair)
+        total += expected
+    if not picked and ranked:  # a single common word
+        picked = [lit(ranked[0][0])]
     return _LexicalPlan(terms, " | ".join(picked), max(1.0, avg_len))
 
 
@@ -5717,8 +5732,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     # ---- BM25 -------------------------------------------------------------------------
 
     _LEX_SAMPLE = 50_000
-    # On 5,700 benchmark documents, 2,000 found 2.5 points fewer of the right ones and 10,000 no more
-    _LEX_CANDIDATES = 5_000
+    _LEX_CANDIDATES = 12_000
     _LEX_MAX_AGE_SEC = 3600.0
 
     async def refresh_search_stats(self, tenant_id: str) -> None:
