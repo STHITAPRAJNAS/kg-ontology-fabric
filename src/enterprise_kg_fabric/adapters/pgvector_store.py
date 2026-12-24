@@ -122,11 +122,11 @@ def _plan_lexemes(words: Sequence[tuple[str, float]], chunks: float, avg_len: fl
 
 def _rank_weights() -> tuple[float, float]:
     """
-    How much the vector and the keyword ranking count when they are merged. Keywords count three times
+    How much the vector and the keyword ranking count when they are merged. Keywords count six times
     as much: on EnterpriseRAG-Bench with a small embedding model, equal weights found fewer of the
     right documents than keywords alone. Try a lower KG_FABRIC_KEYWORD_WEIGHT with a strong model.
     """
-    w = min(20.0, max(0.05, float(os.getenv("KG_FABRIC_KEYWORD_WEIGHT", "3"))))
+    w = min(20.0, max(0.05, float(os.getenv("KG_FABRIC_KEYWORD_WEIGHT", "6"))))
     return 2.2 / (1.0 + w), 2.2 * w / (1.0 + w)
 
 

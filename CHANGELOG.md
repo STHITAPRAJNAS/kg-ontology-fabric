@@ -35,7 +35,9 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - **An embedding model that fails is an error.** The `gemini`, `openai`, `bedrock` and `sentence_transformers` providers used to store stand-in vectors without a word.
 - `KG_FABRIC_CHUNK_CHARS` (default 650) sets the length of a passage, `KG_FABRIC_WRITE_PARALLEL` (default 4) the connections for large writes.
 - **`get_context` returned 11% of the right documents on a realistic test and now returns 83%** (EnterpriseRAG-Bench, 5,722 documents, 470 questions). Its limit for "enough evidence" came from generated questions that reuse the page's wording. `answerable: true` now means "these passages are about the question". The agent has to check that they hold the answer.
-- Search counts keywords three times as much as vectors (`KG_FABRIC_KEYWORD_WEIGHT`) and spreads its results over documents: 86% instead of 80% of the right documents in the first five passages.
+- Search counts keywords six times as much as vectors (`KG_FABRIC_KEYWORD_WEIGHT`) and spreads its results over documents. Results: [`docs/retrieval_results.md`](docs/retrieval_results.md).
+- **`get_context` finds tables among documents**, with columns and join keys: 85% instead of 59% of the right tables in a tenant with 28 knowledge bases.
+- **Fixed:** one document with a NUL character stopped the sync of a whole source. A document that cannot be stored is now reported, and the others are loaded.
 - **Apache Ossie semantic models** (0.3.0.dev0, a draft) are read by `POST /v1/contracts/ingest` and written by `GET /v1/ontology/export.ossie.yaml`.
 - Headings without text are no passages of their own, and overlaps start with a whole word. Applies to newly loaded documents.
 - **Agents can say whether the context was enough** (`POST /v1/context/feedback`, MCP `report_context_feedback`). Administrators see unanswered questions in `GET /v1/context/gaps`. Feedback changes no result by itself; a page that three different callers needed is picked earlier in the next concept build.
