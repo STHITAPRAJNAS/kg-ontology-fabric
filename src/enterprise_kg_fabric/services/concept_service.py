@@ -139,6 +139,7 @@ class ConceptService:
         self,
         tenant_id: str,
         current_pages: Mapping[tuple[str, str], PageRecord] | None = None,
+        built_kbs: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """
         Zero-LLM-call reconciliation of permissions and deleted sources (Task 16):
@@ -150,6 +151,9 @@ class ConceptService:
              `status="deprecated"`.
           3. Never widens access to a kept concept unless it was built from exactly the text that is
              live now. Otherwise it keeps the stricter permissions and is queued for a rewrite.
+
+        `built_kbs`: `current_pages` covers only these knowledge bases. Sources in others are not missing,
+        they were just not read, and stay as they are.
         """
         if current_pages is None:
             regs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
@@ -188,6 +192,9 @@ class ConceptService:
             sources_unchanged = True
 
             for src in concept.sources:
+                if built_kbs is not None and src.kb_id not in built_kbs:
+                    surviving_sources.append(src.model_copy(deep=True))
+                    continue
                 live_p = pages_map.get((src.kb_id, src.page_id))
                 if live_p is None:
                     deleted_sids.add(src.source_id)
@@ -392,6 +399,7 @@ class ConceptService:
         all_tenant_pages: Mapping[tuple[str, str], PageRecord] | None = None,
         known_kinds: Mapping[tuple[str, str], ResolvedKind] | None = None,
         unfinished_pages: Collection[tuple[str, str]] = (),
+        built_kbs: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """
         Matches selected pages into `ConceptGroup`s, filters via `PromotionPolicy.decide_okf`,
@@ -405,7 +413,7 @@ class ConceptService:
         budget ran out. The caller passes them back as `unfinished_pages` in the next build.
         """
         # 1. Always apply ACL changes and source deletions FIRST with 0 LLM calls!
-        await self.reconcile_concept_sources_and_acls(tenant_id, current_pages=all_tenant_pages)
+        await self.reconcile_concept_sources_and_acls(tenant_id, current_pages=all_tenant_pages, built_kbs=built_kbs)
 
         page_list = list(pages)
         if not page_list:
@@ -540,6 +548,10 @@ class ConceptService:
                     for p in grp_pages
                 )
                 prior = existing_by_id.get(grp.concept_id)
+                if prior is not None and built_kbs is not None and any(s.kb_id not in built_kbs for s in prior.sources):
+                    # Written from pages that this build did not read. Writing it again would lose their claims.
+                    skipped_unchanged += 1
+                    continue
                 if prior is not None and not _needs_rebuild(prior):
                     prior_sig = sorted(
                         (s.kb_id, s.page_id, s.version, s.content_sha256, tuple(s.acl_groups))

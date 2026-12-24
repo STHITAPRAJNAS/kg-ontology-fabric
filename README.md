@@ -182,6 +182,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 ## Documentation
 
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
+* **[The First Build, Step by Step](./docs/first_build_explained.md)** — What happens after the first load, with one example followed from page to answer, and how to plan it for large knowledge bases.
 * **[Retrieval Results](./docs/retrieval_results.md)** — What it finds on a public benchmark, against plain BM25 and LlamaIndex, with what does not work.
 * **[Load a Folder, or Write Your Own Source](./docs/folder_and_custom_sources.md)** — Test data, exports, shares, and your own systems.
 * **[Connect Confluence and SharePoint](./docs/connect_confluence_and_sharepoint.md)** — Pages, edits, removals, and who may read each page.

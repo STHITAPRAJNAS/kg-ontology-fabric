@@ -228,3 +228,24 @@ async def test_nightly_builds_with_a_budget_work_through_the_list() -> None:
         grown.append(sum(s.status.value in ("SELECTED", "EXPLORATION") for s in sel))
     assert grown[0] == 10 and grown[1] == 20, grown
     assert grown[-1] == grown[-2] == 30, f"it stops at 10% of the pages: {grown}"
+
+
+@pytest.mark.asyncio
+async def test_building_one_knowledge_base_leaves_the_concepts_and_facts_of_others() -> None:
+    """Large tenants are built one domain at a time."""
+    svc = await _svc(_LLM(), TITLES[:2])
+    await svc.build_or_update_knowledge_graph(tenant_id=T, kb_ids=["kb"])
+    before = {c.concept_id: (c.title, c.status, len(c.sources), len(c.sections)) for c in await svc.vector_store.list_concepts(T)}
+    assert sorted(b[0] for b in before.values()) == sorted(TITLES[:2])
+    await svc.register_vector_kb(
+        VectorKBRegistration(kb_id="kb2", tenant_id=T, domain_tag="retail/gifts", source_type=KBSourceType.MANAGED_RAW_DOC_KB, table_name="y", embedding_dim=64)
+    )
+    t = TITLES[2]
+    await svc.ingest_raw_documents(
+        [RawDocumentInput(doc_id="g", kb_id="kb2", tenant_id=T, domain_tag="retail/gifts", title=t, content=f"# {t}\n\nThe {t.lower()} is defined as a rule for shops. {_FILL}", acl_groups=["public"], metadata={"labels": ["policy"]})]
+    )
+    edges = len(await svc.graph_store.get_all_edges(T, active_only=True))
+    await svc.build_or_update_knowledge_graph(tenant_id=T, kb_ids=["kb2"])
+    after = {c.concept_id: (c.title, c.status, len(c.sources), len(c.sections)) for c in await svc.vector_store.list_concepts(T)}
+    assert {k: after.get(k) for k in before} == before
+    assert len(await svc.graph_store.get_all_edges(T, active_only=True)) >= edges

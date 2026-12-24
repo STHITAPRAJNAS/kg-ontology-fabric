@@ -54,6 +54,13 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 
+### Building large tenants (2026-12-24)
+- New guide: [`docs/first_build_explained.md`](docs/first_build_explained.md).
+- **Fixed: a build of some knowledge bases (`kb_ids`) emptied the concepts of all others.** Their pages were taken for deleted.
+- **Fixed: with an LLM budget, every build picked the same pages**, so the rest was never read. Each build now goes on with the next best pages, up to `KG_FABRIC_LLM_PAGE_SHARE` (10% by default).
+- **Fixed: a source with hundreds of tiny spaces used up all places**, and no page was picked for its score. The minimum per space now gets at most a third of the places.
+- A running build says what it does (`progress` in the job), and concepts are saved while others are still written.
+
 ### Fixed (2026-12-23)
 - **Filters could empty the vector search.** PostgreSQL's vector index returned its 40 nearest passages first and applied tenant, permissions, domain and knowledge base after that. A user who may read only a small part of a large tenant could get nothing from it. The search now reads on until enough passages pass (pgvector 0.8 and later), and reads the permitted part in full when it is small.
 - `get_context` reads the best documents in full. The search finds the right document more often than the right part of it.

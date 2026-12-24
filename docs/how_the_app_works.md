@@ -166,6 +166,8 @@ When a user or agent calls `POST /v1/rag/query` (or MCP `query_hybrid_graph_rag`
 
 A large wiki is mostly notes, news and old plans. Reading every chunk with an LLM is slow, and it fills the graph with noise. So the app chooses first.
 
+New here? [The First Build, Step by Step](./first_build_explained.md) shows the same with examples.
+
 ### Ontology, graph, concepts and OKF are four different things
 
 | Layer | Holds | Does not hold |

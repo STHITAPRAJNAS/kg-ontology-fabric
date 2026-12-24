@@ -1780,7 +1780,7 @@ class GraphIngestionAndBuildService:
                 # Apply permission changes & deleted sources to concepts BEFORE any LLM call!
                 if self._concepts_service is not None:
                     await self._concepts_service.reconcile_concept_sources_and_acls(
-                        safe_tenant, current_pages=pages_by_key
+                        safe_tenant, current_pages=pages_by_key, built_kbs=target_kb_filter
                     )
 
                 # Answers about unclear pages stay valid until the page text changes
@@ -1874,6 +1874,7 @@ class GraphIngestionAndBuildService:
                         active_budget,
                         prior_page_signatures=prior_selected_sigs,
                         all_tenant_pages=pages_by_key,
+                        built_kbs=target_kb_filter,
                         known_kinds=known_kinds,
                         unfinished_pages=[k for k, n in open_tries.items() if n < MAX_FAILED_TRIES],
                     )
