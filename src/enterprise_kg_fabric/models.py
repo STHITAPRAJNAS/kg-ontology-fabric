@@ -268,6 +268,16 @@ class VectorKBRegistration(BaseModel):
             self.shared_across_tenants = True
 
 
+def _without_nul(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {_without_nul(k): _without_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_without_nul(v) for v in value]
+    return value
+
+
 class RawDocumentInput(BaseModel):
     """Raw unstructured or semi-structured document ingested via LlamaIndex node parsing."""
 
@@ -285,6 +295,8 @@ class RawDocumentInput(BaseModel):
     okf_concept: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None, description="Set by an OKF import.")
 
     def model_post_init(self, __context: Any) -> None:
+        # PostgreSQL stores no NUL characters, and one of them would fail the whole batch
+        self.title, self.content, self.metadata = _without_nul(self.title), _without_nul(self.content), _without_nul(self.metadata)
         self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
         if self.shared_across_tenants:
             self.tenant_id = SHARED_TENANT_ID

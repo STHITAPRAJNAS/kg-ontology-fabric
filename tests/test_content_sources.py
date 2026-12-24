@@ -687,3 +687,27 @@ def test_passages_have_whole_words_no_bare_headings_and_the_set_length(monkeypat
     assert small[0].section_path == "Guide > Rules > Limits"
     second = bodies[1].split()[0]
     assert second.startswith("alphabet") and second in words.split()
+
+
+async def test_a_bad_character_or_a_refused_document_does_not_stop_the_others(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "a.md").write_text("Alpha rules \x00 apply.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("Beta rules apply.", encoding="utf-8")
+    (tmp_path / "c.md").write_text("Gamma rules apply.", encoding="utf-8")
+    monkeypatch.setenv("KG_FABRIC_CONN_DOCS", str(tmp_path))
+    svc = EnterpriseKGOntologyService(canonical_embedding_dim=64)
+    await svc.sources.register(ContentSourceConfig(source_id="f", tenant_id="t", kind="folder", kb_id="kb", base_url_env="KG_FABRIC_CONN_DOCS", default_readers=["public"]))
+    real = svc.ingestion.ingest_raw_documents
+
+    async def picky(docs, *a, **k):
+        if any("Beta" in d.content for d in docs):
+            raise ValueError("cannot store this")
+        return await real(docs, *a, **k)
+
+    monkeypatch.setattr(svc.ingestion, "ingest_raw_documents", picky)
+    r = await svc.sources.sync("t", "f")
+    assert (r["added"], r["failed_count"], r["status"]) == (2, 1, "partial")
+    monkeypatch.setattr(svc.ingestion, "ingest_raw_documents", real)
+    r = await svc.sources.sync("t", "f")
+    assert r["failed_count"] == 0 and r["updated"] == 1, "the refused one is read again"
+    texts = [c.text for c in svc.vector_store._kb_tables["kb"].values()]
+    assert len(texts) == 3 and not any("\x00" in t for t in texts)

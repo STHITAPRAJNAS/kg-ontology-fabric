@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from .. import concept_flow
 from ..auth import get_current_principal
 from ..graph_analytics import _is_acl_allowed as is_acl_allowed
-from ..concept_retrieval import normalize_concept_surface
+from ..concept_retrieval import normalize_concept_surface, query_content_tokens
 from ..models import (
     ConceptConflict,
     EvidenceCitation,
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 CHARS_PER_TOKEN = 4
 CATALOG_DOMAIN = "data_catalog"
 MAX_MATCHING_TABLES = 5
+TABLE_SHARE = 0.3  # of the pack, so that tables do not push out the text
 ONLY_TABLES = "only_tables"  # no text is about it, but a table fits
 _TABLE_PAGE = re.compile(r"\bTable (\S+)$")
 
@@ -118,6 +119,12 @@ class ContextPack(BaseModel):
     text: str = Field(default="", description="The same pack as Markdown, ready for a prompt.")
 
 
+def _words(name: str) -> list[str]:
+    """`lake.student_club.zipCode` -> lake, student, club, zip, code. A plural counts as the singular."""
+    parts = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())
+    return [w for p in parts for w in ({p, p.rstrip("s")} if len(p) > 3 else {p}) if len(w) >= 3]
+
+
 def _names_in(query: str, names: Iterable[str]) -> bool:
     padded = f" {normalize_concept_surface(query)} "
     for n in names:
@@ -164,7 +171,12 @@ class ContextService:
         if answerable:
             shown = {e.concept_id for e in evidence if e.concept_id}
             pack.tables = await self._tables(tenant, acls, req, [c for c in resp.concepts if c.concept_id in shown], evidence)
-        pack.tables += await self._matching_tables(tenant, acls, req, {t.name for t in pack.tables})
+        room = req.max_tokens * CHARS_PER_TOKEN * TABLE_SHARE
+        for t in await self._matching_tables(tenant, acls, req, {t.name for t in pack.tables}):
+            room -= len(render_table(t))
+            if room < 0 and pack.tables:
+                break
+            pack.tables.append(t)
         if pack.tables and not pack.answerable:
             pack.answerable, pack.reason = True, ONLY_TABLES
         pack.ontology = await self._terms(tenant, req.query)
@@ -260,10 +272,14 @@ class ContextService:
             tenant_id=tenant, query_text=req.query, query_embedding=vec, top_k=15, kb_filter=req.kb_filter,
             domain_filter=[CATALOG_DOMAIN], caller_acl_groups=acls,
         )
-        if not concept_flow.chunk_evidence(req.query, hits, self.svc.rag_engine.reranker):
+        names = list(dict.fromkeys(m.group(1) for h in hits for m in [_TABLE_PAGE.search(h.metadata.get("title") or "")] if m))
+        # A catalog page holds hardly any words of a question, even when the table is right. What counts is
+        # whether the question names a table or schema.
+        asked = {w[:5] for t in query_content_tokens(req.query) for w in _words(t)}
+        if not any(asked & {w[:5] for w in _words(n)} for n in names[:MAX_MATCHING_TABLES]):
             return []
         out: list[TablePointer] = []
-        for name in dict.fromkeys(m.group(1) for h in hits for m in [_TABLE_PAGE.search(h.metadata.get("title") or "")] if m):
+        for name in names:
             if len(out) == MAX_MATCHING_TABLES:
                 break
             if name in known:
@@ -362,6 +378,13 @@ class ContextService:
 _HEADS = (("definition", "Definitions and rules"), ("fact", "Facts"), ("theme", "Themes"), ("passage", "Passages"))
 
 
+def render_table(tb: TablePointer) -> str:
+    lines = [f"- `{tb.name}` {tb.resource}".rstrip() + (f": {tb.description}" if tb.description else "")]
+    if tb.columns:
+        lines.append(f"  - Columns: {', '.join(tb.columns)}")
+    return "\n".join([*lines, *(f"  - Join: {j}" for j in tb.joins)])
+
+
 def render_pack(pack: ContextPack) -> str:
     lines = [f"# Context for: {' '.join(pack.query.split())}", ""]
     if not pack.answerable:
@@ -390,10 +413,7 @@ def render_pack(pack: ContextPack) -> str:
     if pack.tables:
         lines.append("## Tables (pointers only, nothing was queried)")
         for tb in pack.tables:
-            lines.append(f"- `{tb.name}` {tb.resource}".rstrip() + (f": {tb.description}" if tb.description else ""))
-            if tb.columns:
-                lines.append(f"  - Columns: {', '.join(tb.columns)}")
-            lines += [f"  - Join: {j}" for j in tb.joins]
+            lines.append(render_table(tb))
         lines.append("")
     sources = [(i.ref, s) for i in pack.items for s in i.sources[:1]]
     if sources:

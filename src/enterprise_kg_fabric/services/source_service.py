@@ -243,15 +243,27 @@ class SourceService:
             await self._retire(tenant, cfg.kb_id, retire)
             if docs:
                 by_doc: dict[str, list[str]] = {}
-                for c in await self.ing.ingest_raw_documents(docs):
+                chunks, refused = await self._ingest(docs)
+                for c in chunks:
                     by_doc.setdefault(c.doc_id, []).append(c.chunk_id)
                 left: list[str] = []
+                still_old: list[dict[str, Any]] = []
                 for item in part:
+                    if (why := refused.get(f"{cfg.source_id}-{item.item_id}")) is not None:
+                        old = known.get(item.item_id)
+                        item.error = why  # read again at the next sync
+                        count["added" if old is None else "updated"] -= 1
+                        failed.append({"title": item.title or item.item_id, "error": why})
+                        if item.chunk_ids:  # the old text stays, under the readers of today
+                            still_old.append({"kb_id": cfg.kb_id, "chunk_ids": item.chunk_ids, "acl_groups": item.acl_groups})
+                        continue
                     new = by_doc.get(f"{cfg.source_id}-{item.item_id}")
                     if new is not None:
                         left += set(item.chunk_ids) - set(new)
                         item.chunk_ids = new
                 await self._retire(tenant, cfg.kb_id, left)
+                if still_old:
+                    await self.ing._apply_acl_grants(tenant, still_old)
             # After every batch, so that a sync that is stopped goes on where it was
             await self.store.save_source_items(part)
 
@@ -275,6 +287,21 @@ class SourceService:
             "readable_by_nobody": len(nobody), "readable_by_nobody_examples": nobody[:5], "warnings": warnings[:20],
             **({"would_read": len(todo) - recheck, "would_remove": len(gone), "examples": examples} if dry_run else {}),
         }
+
+    async def _ingest(self, docs: list[RawDocumentInput]) -> tuple[list[Any], dict[str, str]]:
+        """Stores the documents. If the content of one is refused, only that one is left out."""
+        try:
+            return await self.ing.ingest_raw_documents(docs), {}
+        except Exception as exc:
+            # Class 22 of PostgreSQL is "data exception". Everything else is not the fault of a document
+            if not isinstance(exc, ValueError) and not str(getattr(exc, "sqlstate", "") or "").startswith("22"):
+                raise
+            if len(docs) == 1:
+                return [], {docs[0].doc_id: f"{type(exc).__name__}: {exc}"[:300]}
+        half = len(docs) // 2
+        a, bad_a = await self._ingest(docs[:half])
+        b, bad_b = await self._ingest(docs[half:])
+        return [*a, *b], {**bad_a, **bad_b}
 
     async def _read(self, source: Any, old: SourceItem | None, item: SourceItem) -> tuple[Any, list[str], str | None]:
         """Text first, permissions second: a page that was locked and then changed is seen as locked."""
