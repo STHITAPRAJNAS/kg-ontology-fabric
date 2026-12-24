@@ -460,3 +460,56 @@ async def test_concepts_of_an_okf_bundle_on_postgres() -> None:
         assert (card.title, card.trust) == ("Net Settled Sales", "human-reviewed")
         await s.delete_document("t", "b", next(c for c in await s.list_concepts("t") if c.title == "Net Settled Sales").sources[0].page_id)
         assert not await s.search_concepts("t", "Net Settled Sales")
+
+
+@pytest.mark.asyncio
+async def test_a_filter_that_few_passages_pass_does_not_empty_the_vector_search() -> None:
+    """The vector index gives the nearest passages first and filters after. 3,000 others must not hide mine."""
+    import random
+
+    from enterprise_kg_fabric.models import VectorChunkRecord
+
+    rng = random.Random(5)
+    q = [1.0] + [0.0] * 63
+
+    def row(i: int, near: float, acl: str, dom: str, tenant: str = "t") -> VectorChunkRecord:
+        v = [near] + [rng.gauss(0, 0.05) for _ in range(63)]
+        return VectorChunkRecord(
+            chunk_id=f"{tenant}::k::{dom}{acl}{i}", kb_id="k", tenant_id=tenant, domain_tag=dom, doc_id=f"{dom}{acl}{i}", text=f"passage {i}",
+            native_embedding=v, canonical_embedding=v, content_sha256=str(i), acl_groups=[acl], metadata={"acl_groups": [acl]},
+        )
+
+    async with _Db() as db:
+        store = await db.app_store()
+        await store.upsert_kb_chunks("k", [row(i, 1.0, "staff", "docs") for i in range(3000)])
+        await store.upsert_kb_chunks("k", [row(i, 0.2, "hr", "docs") for i in range(30)])
+        await store.upsert_kb_chunks("k", [row(i, 0.2, "staff", "data_catalog") for i in range(30)])
+        await store.upsert_kb_chunks("k", [row(i, 0.2, "staff", "docs", "small") for i in range(30)])
+        adm = await db.admin()
+        await adm.execute("ANALYZE unified_rag_chunks")
+        await adm.execute(f'ALTER DATABASE "{db.name}" SET enable_sort = off')  # the plan that a large table gets
+        await adm.close()
+        await store.close()
+        store = await db.app_store()
+        for tenant, kw in (("t", {"caller_acl_groups": ["hr"]}), ("t", {"domain_filter": ["data_catalog"]}), ("small", {})):
+            hits = await store.hybrid_search_chunks(tenant_id=tenant, query_text="zebra", query_embedding=q, top_k=10, include_shared=False, **kw)
+            assert len(hits) == 10, (tenant, kw, len(hits))
+
+
+@pytest.mark.asyncio
+async def test_the_passages_of_a_document_come_back_in_reading_order() -> None:
+    from enterprise_kg_fabric.models import VectorChunkRecord
+
+    def row(tenant: str, doc: str, i: int) -> VectorChunkRecord:
+        return VectorChunkRecord(
+            chunk_id=f"{tenant}::k::{doc}::{i}", kb_id="k", tenant_id=tenant, domain_tag="d", doc_id=doc, text=f"{doc} {i}",
+            native_embedding=[0.1] * 64, canonical_embedding=[0.1] * 64, content_sha256=f"{doc}{i}", metadata={"chunk_index": i, "acl_groups": ["public"]},
+        )
+
+    async with _Db() as db:
+        store = await db.app_store()
+        await store.upsert_kb_chunks("k", [row("t", d, i) for d in ("a", "b") for i in range(12)])
+        await store.upsert_kb_chunks("k", [row("other", "a", i) for i in range(3)])
+        assert await store.fetch_document_chunk_ids("t", "t::k::a::4") == [f"t::k::a::{i}" for i in range(12)]
+        assert await store.fetch_document_chunk_ids("t", "t::k::a::9", limit=4) == [f"t::k::a::{i}" for i in (7, 8, 9, 10)]
+        assert await store.fetch_document_chunk_ids("t", "other::k::a::1") == []

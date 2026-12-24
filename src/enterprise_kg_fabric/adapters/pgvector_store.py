@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Iterable, Sequence
 
 from ..models import (
     SHARED_TENANT_ID,
@@ -142,6 +142,19 @@ def _spread_documents(hits: list[RetrievedChunkContext], top_k: int) -> list[Ret
         h.rrf_score = round(h.rrf_score * _SAME_DOCUMENT ** seen.get(doc, 0), 5)
         seen[doc] = seen.get(doc, 0) + 1
     return sorted(hits, key=lambda x: (-x.rrf_score, x.chunk_id))[:top_k]
+
+
+def _in_reading_order(rows: Iterable[tuple[str, Any]], chunk_id: str, limit: int) -> list[str]:
+    """(chunk id, place) pairs of one document -> ids by place; of a long document, those around `chunk_id`."""
+    def place(row: tuple[str, Any]) -> tuple[int, int, str]:
+        text = str(row[1] if row[1] is not None else "")
+        return (0, int(text), row[0]) if text.isdigit() else (1, 0, row[0])
+
+    ids = [cid for cid, _ in sorted(rows, key=place)]
+    if len(ids) <= limit or chunk_id not in ids:
+        return ids[:limit]
+    start = min(max(0, ids.index(chunk_id) - limit // 2), len(ids) - limit)
+    return ids[start : start + limit]
 
 
 def _citation_fields(metadata: Any) -> dict[str, Any]:
@@ -416,6 +429,14 @@ CREATE INDEX IF NOT EXISTS idx_unified_chunks_tsv
 
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_tenant_kb
     ON unified_rag_chunks (tenant_id, kb_id, domain_tag);
+
+-- All passages of one document
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_document
+    ON unified_rag_chunks (tenant_id, kb_id, doc_id);
+
+-- For filters that few passages pass. Rows that only point at another table hold no vector
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_with_vector
+    ON unified_rag_chunks (tenant_id, kb_id) WHERE canonical_embedding IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_acl_gin
     ON unified_rag_chunks USING gin (acl_groups);
@@ -1503,6 +1524,10 @@ class PgVectorStorePort(ABC):
         caller_acl_groups: list[str] | None = None,
         include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
+        return []
+
+    async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
+        """Ids of the passages around this one in its document, in reading order. Read them with `fetch_chunks_by_ids`, which checks permissions."""
         return []
 
     @abstractmethod
@@ -2653,6 +2678,14 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             return len(table)
         return sum(1 for c in table.values() if c.tenant_id == tenant_id)
 
+    async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
+        for table in self._kb_tables.values():
+            hit = table.get(chunk_id)
+            if hit is not None and hit.tenant_id in _read_tenant_ids(tenant_id, True):
+                same = [(c.chunk_id, c.metadata.get("chunk_index")) for c in table.values() if (c.tenant_id, c.doc_id) == (hit.tenant_id, hit.doc_id)]
+                return _in_reading_order(same, chunk_id, limit)
+        return []
+
     async def fetch_chunks_by_ids(
         self,
         tenant_id: str,
@@ -2987,6 +3020,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._advisory_lock_conns: dict[int, Any] = {}
         self.write_parallel = max(1, min(16, int(os.getenv("KG_FABRIC_WRITE_PARALLEL", "4"))))
         self._lex_refreshing: set[str] = set()
+        self._iterative_scan: bool | None = None  # whether this pgvector can read on after filtering
         self._lex_tasks: set[asyncio.Task[Any]] = set()
         self._source_id_types: dict[str, str] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
@@ -3052,6 +3086,19 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     scope_val,
                 )
                 yield conn
+
+    async def _widen_vector_scan(self, conn: Any, want: int) -> None:
+        """
+        The vector index returns its nearest rows first, 40 unless told otherwise, and the filters for
+        tenant, permissions and domain apply after that. So ask it for as many as are wanted, and from
+        pgvector 0.8 on let it read further until enough of them pass. For this transaction only.
+        """
+        if self._iterative_scan is None:
+            version = str(await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'vector'") or "0")
+            self._iterative_scan = tuple(int(x) for x in re.findall(r"\d+", version)[:2]) >= (0, 8)
+        await conn.execute(f"SET LOCAL hnsw.ef_search = {min(1000, max(40, want))}")
+        if self._iterative_scan:
+            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
 
     async def migrate_schema_and_rls(
         self,
@@ -4640,6 +4687,20 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             return int(val or 0)
 
+    async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT c.chunk_id, c.metadata->>'chunk_index' AS place
+                FROM unified_rag_chunks c
+                JOIN unified_rag_chunks hit USING (tenant_id, kb_id, doc_id)
+                WHERE hit.chunk_id = $1 AND hit.tenant_id = ANY($2::text[])
+                LIMIT 5000
+                """,
+                chunk_id, _read_tenant_ids(tenant_id, True),
+            )
+        return _in_reading_order([(r["chunk_id"], r["place"]) for r in rows], chunk_id, limit)
+
     async def fetch_chunks_by_ids(
         self,
         tenant_id: str,
@@ -5819,9 +5880,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
         lex = await self._lexical_plan(tenant_id, query_text)
         pool_k = max(top_k * 4, 40)
-        async with self._scoped_conn(tenant_id) as conn:
-            rows = await conn.fetch(
-                """
+        sql = """
                 WITH terms AS MATERIALIZED (
                     SELECT q::tsquery AS q, idf FROM unnest($10::text[], $11::float8[]) AS t(q, idf)
                 ),
@@ -5889,24 +5948,32 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     FROM dense d
                     FULL OUTER JOIN lexical l ON d.chunk_id = l.chunk_id
                 )
-                SELECT * FROM fused
+                SELECT *, (SELECT count(*) FROM dense) AS n_dense FROM fused
                 ORDER BY rrf_score DESC
                 LIMIT $7
-                """,
-                tids,
-                vec_str,
-                lex.candidates,
-                pool_k,
-                kb_filter,
-                dom_exact,
-                pool_k,
-                list(caller_acl_groups) if caller_acl_groups is not None else None,
-                dom_prefixes,
-                [q for q, _ in lex.terms],
-                [idf for _, idf in lex.terms],
-                lex.avg_len,
-                *_rank_weights(),
-            )
+                """
+        args = (
+            tids,
+            vec_str,
+            lex.candidates,
+            pool_k,
+            kb_filter,
+            dom_exact,
+            pool_k,
+            list(caller_acl_groups) if caller_acl_groups is not None else None,
+            dom_prefixes,
+            [q for q, _ in lex.terms],
+            [idf for _, idf in lex.terms],
+            lex.avg_len,
+            *_rank_weights(),
+        )
+        async with self._scoped_conn(tenant_id) as conn:
+            await self._widen_vector_scan(conn, pool_k)
+            rows = await conn.fetch(sql, *args)
+            if not rows or rows[0]["n_dense"] < pool_k:
+                # Only a small part of the table passes the filters, and the index gave up before it found
+                # enough of it. Reading that part in full is cheap. `+ 0` keeps the index out.
+                rows = await conn.fetch(sql.replace("canonical_embedding <=> $2::vector", "(canonical_embedding <=> $2::vector) + 0"), *args)
             caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
             results: list[RetrievedChunkContext] = []
             for r in rows:
@@ -6190,6 +6257,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         vec_str = "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]"
         tids = _read_tenant_ids(tenant_id, include_shared)
         async with self._scoped_conn(tenant_id) as conn:
+            await self._widen_vector_scan(conn, top_k)
             rows = await conn.fetch(
                 """
                 SELECT entity_id, tenant_id, canonical_name, ontology_class,
