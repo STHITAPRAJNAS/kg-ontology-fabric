@@ -56,6 +56,7 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 
 ### Found by the OKF test build (2026-12-24)
 - **Concepts were lost when the LLM's answer was cut off** (120 of 573 pages with a local 8B model). Every later build asked the same question and was cut at the same place. The writer now asks a second time for a short version, and marks such a concept `short_version` for the steward.
+- A build with an LLM now saves its facts every 200 passages per parallel call (`KG_FABRIC_LLM_CONCURRENCY`), at most every 2,000. With a local model, a crash could lose more than three hours of work. `KG_FABRIC_BUILD_BATCH_CHUNKS` still sets it.
 - Choosing different passages took over half of the server's time per question. It now compares each candidate only with the newest pick. The result is the same.
 
 ### Fixed after a second review (2026-12-24)

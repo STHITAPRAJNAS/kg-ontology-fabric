@@ -148,3 +148,12 @@ def test_the_choice_of_different_passages_is_the_same_as_comparing_with_every_pi
         left = [i for i in range(40) if i not in want]
         want.append(max(left, key=lambda i: rr.mmr_lambda * (raw[i] - lo) / span - (1 - rr.mmr_lambda) * max((len(sets[i] & sets[j]) / len(sets[i] | sets[j]) for j in want), default=0.0)))
     assert [c.chunk_id for c in rr.rerank_chunks("w1 w2 w3", chunks, 15)] == [str(i) for i in want]
+
+
+@pytest.mark.parametrize(("live", "calls", "env", "want"), [(True, 1, "", 200), (True, 32, "", 2000), (False, 1, "", 2000), (True, 1, "50", 50)])
+def test_a_slow_llm_saves_its_facts_more_often(live: bool, calls: int, env: str, want: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from enterprise_kg_fabric.service import EnterpriseKGOntologyService
+
+    monkeypatch.setenv("KG_FABRIC_BUILD_BATCH_CHUNKS", env)
+    svc = EnterpriseKGOntologyService(llm_extractor=_LLM(), canonical_embedding_dim=64, use_live_llm=live, llm_concurrency=calls)
+    assert svc.build_batch_chunks == want

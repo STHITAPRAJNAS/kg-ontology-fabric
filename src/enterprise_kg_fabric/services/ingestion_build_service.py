@@ -176,7 +176,9 @@ class GraphIngestionAndBuildService:
         self.canonical_dim = canonical_embedding_dim
         self.llm_concurrency = max(1, int(llm_concurrency))
         self.max_concurrent_jobs_per_tenant = max(1, int(max_concurrent_jobs_per_tenant))
-        self.build_batch_chunks = max(0, int(os.getenv("KG_FABRIC_BUILD_BATCH_CHUNKS", "2000")))
+        # A build saves its facts after each batch. With an LLM, 2,000 passages one by one take hours.
+        usual = min(2000, 200 * self.llm_concurrency) if use_live_llm else 2000
+        self.build_batch_chunks = max(0, int(os.getenv("KG_FABRIC_BUILD_BATCH_CHUNKS", "").strip() or usual))
         self.job_heartbeat_interval_sec = max(0.2, float(job_heartbeat_interval_sec))
         self.job_stale_timeout_sec = max(2.0, float(job_stale_timeout_sec))
         self.extraction_version = (
