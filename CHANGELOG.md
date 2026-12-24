@@ -52,6 +52,7 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - **Filters could empty the vector search.** PostgreSQL's vector index returned its 40 nearest passages first and applied tenant, permissions, domain and knowledge base after that. A user who may read only a small part of a large tenant could get nothing from it. The search now reads on until enough passages pass (pgvector 0.8 and later), and reads the permitted part in full when it is small.
 - `get_context` reads the best documents in full. The search finds the right document more often than the right part of it.
 - Catalog pages also hold the names of tables and columns in plain words. Keyword search saw `lake.sales.InvoiceLine` as one word.
+- The keyword search scores more passages in a large tenant (`KG_FABRIC_KEYWORD_CANDIDATES`, 12,000 to 60,000 by default). With 1.9 million passages the old limit lost four points of the right documents.
 - Two new indexes on `unified_rag_chunks`. Run `kg-fabric migrate-db`.
 - **Documents loaded through this service never became concepts.** Their pieces had no place number, so the page counted as unreliable. Load such documents again once after the upgrade. Tables from LlamaIndex were not affected.
 - **A background build ignored most of its settings**, such as `scope`, `kb_ids` and `llm_budget`.
