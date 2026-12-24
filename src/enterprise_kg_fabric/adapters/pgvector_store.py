@@ -129,6 +129,64 @@ def _max_candidates(chunks: float) -> int:
     return max(1000, int(fixed)) if fixed else int(min(60_000, max(12_000, chunks * 0.032)))
 
 
+# The keyword half of the hybrid search: with the BM25 index, or worked out from the stored words without it
+_KEYWORDS_FROM_INDEX = """
+                best AS (
+                    -- The index filters while it reads, so it goes on until $4 permitted rows are found
+                    SELECT chunk_id, -distance AS score
+                    FROM (
+                        SELECT c.chunk_id, c.text <@> to_bm25query($3::text, 'idx_unified_chunks_bm25') AS distance
+                        FROM unified_rag_chunks c
+                        WHERE c.tenant_id = ANY($1::text[])
+                          AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
+                          AND (
+                                $6::text[] IS NULL
+                                OR lower(c.domain_tag) = ANY($6::text[])
+                                OR lower(c.domain_tag) LIKE ANY($9::text[])
+                          )
+                          AND ($8::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $8::text[])
+                        ORDER BY c.text <@> to_bm25query($3::text, 'idx_unified_chunks_bm25')
+                        LIMIT $4
+                    ) nearest
+                    WHERE distance < 0
+                ),
+"""
+_KEYWORDS_WORKED_OUT = """
+                -- Candidates hold at least one of the rarer words. All words count in the score.
+                cand AS MATERIALIZED (
+                    -- `||` unpacks the stored words once. Otherwise every word of the question unpacks them again
+                    SELECT c.chunk_id, c.tsv || ''::tsvector AS tsv
+                    FROM unified_rag_chunks c
+                    WHERE $3::text <> ''
+                      AND c.tsv @@ $3::text::tsquery
+                      AND c.tenant_id = ANY($1::text[])
+                      AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
+                      AND (
+                            $6::text[] IS NULL
+                            OR lower(c.domain_tag) = ANY($6::text[])
+                            OR lower(c.domain_tag) LIKE ANY($9::text[])
+                      )
+                      AND ($8::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $8::text[])
+                ),
+                best AS (
+                    -- With equal weights, ts_rank_cd of a single word is the number of times it occurs
+                    SELECT cand.chunk_id,
+                           sum(t.idf * x.tf * 2.2 / (x.tf + 1.2 * (0.25 + 0.75 * length(cand.tsv) / $12::float8))) AS score
+                    FROM cand
+                    CROSS JOIN terms t
+                    CROSS JOIN LATERAL (SELECT ts_rank_cd('{1,1,1,1}', cand.tsv, t.q)::float8 AS tf) x
+                    WHERE x.tf > 0
+                    GROUP BY cand.chunk_id
+                    ORDER BY score DESC, cand.chunk_id
+                    LIMIT $4
+                ),
+"""
+_KEYWORD_TERMS = """terms AS MATERIALIZED (
+                    SELECT q::tsquery AS q, idf FROM unnest($10::text[], $11::float8[]) AS t(q, idf)
+                ),
+                """
+
+
 def _rank_weights() -> tuple[float, float]:
     """
     How much the vector and the keyword ranking count when they are merged. Keywords count six times
@@ -351,6 +409,14 @@ def validate_legacy_table_access(
             )
 
 
+BM25_INDEX = "idx_unified_chunks_bm25"
+# pg_textsearch, an open-source BM25 index. Statements run only where the server has the extension loaded.
+BM25_INDEX_SQL = f"""
+CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+CREATE INDEX IF NOT EXISTS {BM25_INDEX}
+    ON unified_rag_chunks USING bm25 (text) WITH (text_config = 'english');
+"""
+
 VECTOR_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_hnsw
     ON unified_rag_chunks USING hnsw (canonical_embedding vector_cosine_ops)
@@ -442,6 +508,10 @@ CREATE INDEX IF NOT EXISTS idx_unified_chunks_tenant_kb
 -- All passages of one document
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_document
     ON unified_rag_chunks (tenant_id, kb_id, doc_id);
+
+-- The pages that an OKF concept points to
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_page
+    ON unified_rag_chunks (tenant_id, kb_id, (metadata->>'page_id'));
 
 -- For filters that few passages pass. Rows that only point at another table hold no vector
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_with_vector
@@ -1533,6 +1603,13 @@ class PgVectorStorePort(ABC):
         caller_acl_groups: list[str] | None = None,
         include_shared: bool = True,
     ) -> list[RetrievedChunkContext]:
+        return []
+
+    async def best_passage_of_pages(
+        self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
+        domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        """For each (kb_id, page_id) the passage nearest to the question, if the caller may read one. In the order given."""
         return []
 
     async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
@@ -2687,6 +2764,22 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             return len(table)
         return sum(1 for c in table.values() if c.tenant_id == tenant_id)
 
+    async def best_passage_of_pages(
+        self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
+        domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        ids: list[str] = []
+        for kb_id, page_id in dict.fromkeys(pages):
+            near: list[tuple[float, str]] = []
+            for c in self._kb_tables.get(kb_id, {}).values():
+                if str(c.metadata.get("page_id") or c.doc_id) != page_id or not c.canonical_embedding:
+                    continue
+                if await self.fetch_chunks_by_ids(tenant_id, [c.chunk_id], None, domain_filter, caller_acl_groups):
+                    near.append((-sum(a * b for a, b in zip(c.canonical_embedding, query_embedding)), c.chunk_id))
+            if near:
+                ids.append(min(near)[1])
+        return await self.fetch_chunks_by_ids(tenant_id, ids, None, domain_filter, caller_acl_groups)
+
     async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
         for table in self._kb_tables.values():
             hit = table.get(chunk_id)
@@ -3029,6 +3122,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._advisory_lock_conns: dict[int, Any] = {}
         self.write_parallel = max(1, min(16, int(os.getenv("KG_FABRIC_WRITE_PARALLEL", "4"))))
         self._lex_refreshing: set[str] = set()
+        self._bm25_index = False  # looked up until it is there
+        self._bm25_missing_said = False
         self._iterative_scan: bool | None = None  # whether this pgvector can read on after filtering
         self._lex_tasks: set[asyncio.Task[Any]] = set()
         self._source_id_types: dict[str, str] = {}
@@ -3073,6 +3168,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 async with self._pool.acquire() as conn:
                     try:
                         await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
+                        await self._ensure_bm25_index(conn)
                     except Exception as exc:
                         # Non-superuser runtime roles (`NOBYPASSRLS`) rely on pre-migrated schema
                         if "InsufficientPrivilege" not in type(exc).__name__ and "permission denied" not in str(exc).lower():
@@ -3118,8 +3214,37 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
+            await self._ensure_bm25_index(conn)
             if app_role_name:
                 await conn.execute(get_rls_app_role_ddl(app_role_name, app_role_password))
+
+    @staticmethod
+    async def _ensure_bm25_index(conn: Any) -> bool:
+        """Creates the BM25 index if this server has pg_textsearch. Without it, `hybrid_search_chunks` ranks keywords itself."""
+        ready = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_textsearch') "
+            "AND current_setting('shared_preload_libraries') LIKE '%pg_textsearch%'"
+        )
+        if ready:
+            await conn.execute("SET statement_timeout = 0")
+            try:
+                await conn.execute(BM25_INDEX_SQL, timeout=None)
+            finally:
+                await conn.execute("RESET statement_timeout")
+        return bool(ready)
+
+    async def _has_bm25_index(self, conn: Any) -> bool:
+        if not self._bm25_index:
+            self._bm25_index = bool(
+                await conn.fetchval("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)", BM25_INDEX)
+            )
+            if not self._bm25_index and not self._bm25_missing_said:
+                self._bm25_missing_said = True
+                logger.warning(
+                    "PostgreSQL has no BM25 index (extension pg_textsearch). Keyword search works without it, and gets slow "
+                    "with hundreds of thousands of passages. See deploy/postgres/Dockerfile."
+                )
+        return self._bm25_index
 
     async def suspend_vector_index(self) -> None:
         """
@@ -3131,6 +3256,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM unified_rag_chunks)"):
                 raise RuntimeError("The database already holds chunks. Dropping its vector index would slow every search.")
             await conn.execute("DROP INDEX IF EXISTS idx_unified_chunks_hnsw")
+            await conn.execute(f"DROP INDEX IF EXISTS {BM25_INDEX}")
+            self._bm25_index = False
 
     async def build_vector_index(self) -> None:
         pool = await self._get_pool()
@@ -3138,6 +3265,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await conn.execute("SET statement_timeout = 0")
             try:
                 await conn.execute(VECTOR_INDEX_SQL, timeout=None)
+                await self._ensure_bm25_index(conn)
                 await conn.execute("ANALYZE unified_rag_chunks", timeout=None)
             finally:
                 await conn.execute("RESET statement_timeout")
@@ -4696,6 +4824,31 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             return int(val or 0)
 
+    async def best_passage_of_pages(
+        self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
+        domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
+    ) -> list[RetrievedChunkContext]:
+        wanted = list(dict.fromkeys(pages))
+        if not wanted:
+            return []
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT ON (p.place) c.chunk_id
+                FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS p(kb_id, page_id, place)
+                JOIN unified_rag_chunks c ON c.kb_id = p.kb_id AND c.metadata->>'page_id' = p.page_id
+                WHERE c.tenant_id = ANY($1::text[])
+                  AND c.canonical_embedding IS NOT NULL
+                  AND ($5::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $5::text[])
+                ORDER BY p.place, c.canonical_embedding <=> $4::vector, c.chunk_id
+                """,
+                _read_tenant_ids(tenant_id, True), [k for k, _ in wanted], [p for _, p in wanted],
+                "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]", caller_acl_groups,
+            )
+        return await self.fetch_chunks_by_ids(
+            tenant_id, [r["chunk_id"] for r in rows], domain_filter=domain_filter, caller_acl_groups=caller_acl_groups
+        )
+
     async def fetch_document_chunk_ids(self, tenant_id: str, chunk_id: str, limit: int = 200) -> list[str]:
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
@@ -5886,13 +6039,18 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         vec_str = "[" + ",".join(f"{v:.6f}" for v in query_embedding) + "]"
         tids = _read_tenant_ids(tenant_id, include_shared)
         dom_exact, dom_prefixes = _sql_domain_filters(domain_filter)
-        lex = await self._lexical_plan(tenant_id, query_text)
+        weight_vector, weight_words = _rank_weights()
         pool_k = max(top_k * 4, 40)
+        acl_list = list(caller_acl_groups) if caller_acl_groups is not None else None
+        async with self._scoped_conn(tenant_id) as conn:
+            indexed = await self._has_bm25_index(conn)
+        if indexed:
+            words, scoring = " ".join(query_text.replace("\x00", " ").split())[:4000], ()
+        else:
+            lex = await self._lexical_plan(tenant_id, query_text)
+            words, scoring = lex.candidates, ([q for q, _ in lex.terms], [idf for _, idf in lex.terms], lex.avg_len)
         sql = """
-                WITH terms AS MATERIALIZED (
-                    SELECT q::tsquery AS q, idf FROM unnest($10::text[], $11::float8[]) AS t(q, idf)
-                ),
-                dense AS (
+                WITH @extra@dense AS (
                     SELECT chunk_id, kb_id, domain_tag, doc_id, text, acl_groups, metadata,
                            ROW_NUMBER() OVER (ORDER BY canonical_embedding <=> $2::vector) AS dense_rank
                     FROM unified_rag_chunks
@@ -5908,35 +6066,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     ORDER BY canonical_embedding <=> $2::vector
                     LIMIT $4
                 ),
-                -- Candidates hold at least one of the rarer words. All words count in the score.
-                cand AS MATERIALIZED (
-                    -- `||` unpacks the stored words once. Otherwise every word of the question unpacks them again
-                    SELECT c.chunk_id, c.tsv || ''::tsvector AS tsv
-                    FROM unified_rag_chunks c
-                    WHERE $3::text <> ''
-                      AND c.tsv @@ $3::text::tsquery
-                      AND c.tenant_id = ANY($1::text[])
-                      AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
-                      AND (
-                            $6::text[] IS NULL
-                            OR lower(c.domain_tag) = ANY($6::text[])
-                            OR lower(c.domain_tag) LIKE ANY($9::text[])
-                      )
-                      AND ($8::text[] IS NULL OR c.acl_groups ? 'public' OR c.acl_groups ?| $8::text[])
-                ),
-                best AS (
-                    -- With equal weights, ts_rank_cd of a single word is the number of times it occurs
-                    SELECT cand.chunk_id,
-                           sum(t.idf * x.tf * 2.2 / (x.tf + 1.2 * (0.25 + 0.75 * length(cand.tsv) / $12::float8))) AS score
-                    FROM cand
-                    CROSS JOIN terms t
-                    CROSS JOIN LATERAL (SELECT ts_rank_cd('{1,1,1,1}', cand.tsv, t.q)::float8 AS tf) x
-                    WHERE x.tf > 0
-                    GROUP BY cand.chunk_id
-                    ORDER BY score DESC, cand.chunk_id
-                    LIMIT $4
-                ),
-                lexical AS (
+@best@                lexical AS (
                     SELECT c.chunk_id, c.kb_id, c.domain_tag, c.doc_id, c.text, c.acl_groups, c.metadata,
                            ROW_NUMBER() OVER (ORDER BY best.score DESC, c.chunk_id) AS lex_rank
                     FROM best JOIN unified_rag_chunks c USING (chunk_id)
@@ -5949,8 +6079,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                            COALESCE(d.text, l.text) AS text,
                            COALESCE(d.acl_groups, l.acl_groups) AS acl_groups,
                            COALESCE(d.metadata, l.metadata) AS metadata,
-                           COALESCE($13::float8 / (60.0 + d.dense_rank), 0.0)
-                             + COALESCE($14::float8 / (60.0 + l.lex_rank), 0.0) AS rrf_score,
+                           COALESCE(@wv@ / (60.0 + d.dense_rank), 0.0)
+                             + COALESCE(@wk@ / (60.0 + l.lex_rank), 0.0) AS rrf_score,
                            (d.dense_rank IS NOT NULL) AS hit_dense,
                            (l.lex_rank IS NOT NULL) AS hit_lex
                     FROM dense d
@@ -5960,21 +6090,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 ORDER BY rrf_score DESC
                 LIMIT $7
                 """
-        args = (
-            tids,
-            vec_str,
-            lex.candidates,
-            pool_k,
-            kb_filter,
-            dom_exact,
-            pool_k,
-            list(caller_acl_groups) if caller_acl_groups is not None else None,
-            dom_prefixes,
-            [q for q, _ in lex.terms],
-            [idf for _, idf in lex.terms],
-            lex.avg_len,
-            *_rank_weights(),
+        sql = (
+            sql.replace("@extra@", "" if indexed else _KEYWORD_TERMS)
+            .replace("@best@", _KEYWORDS_FROM_INDEX if indexed else _KEYWORDS_WORKED_OUT)
+            .replace("@wv@", f"{weight_vector:.6f}")
+            .replace("@wk@", f"{weight_words:.6f}")
         )
+        args = (tids, vec_str, words, pool_k, kb_filter, dom_exact, pool_k, acl_list, dom_prefixes, *scoring)
         async with self._scoped_conn(tenant_id) as conn:
             await self._widen_vector_scan(conn, pool_k)
             rows = await conn.fetch(sql, *args)

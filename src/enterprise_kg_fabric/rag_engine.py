@@ -321,6 +321,7 @@ class EnterpriseHybridGraphRAGEngine:
             tbox,
             allow_llm_calls,
             concept_seeds=found.named,
+            source_pages=found.source_pages,
         )
         seeds = concept_flow.named_seed_surfaces(
             request.query, resp.seed_entities_matched, found.named
@@ -352,7 +353,9 @@ class EnterpriseHybridGraphRAGEngine:
         self, request: GraphRAGQueryRequest, tbox: EnterpriseCompiledTBox, concepts: Sequence[ConceptRecord]
     ) -> GraphRAGQueryResponse:
         """Facts and passages around concepts that were already found. Makes no LLM call."""
-        return await self._query_routes(request, tbox, allow_llm_calls=False, concept_seeds=concepts)
+        return await self._query_routes(request, tbox, allow_llm_calls=False, concept_seeds=concepts,
+            source_pages=concept_flow.source_pages_of(concepts), pointer_weight=max(5.0, concept_flow.concept_weight()),  # the question is about them
+        )
 
     async def _finish(
         self,
@@ -381,6 +384,8 @@ class EnterpriseHybridGraphRAGEngine:
         tbox: EnterpriseCompiledTBox,
         allow_llm_calls: bool = True,
         concept_seeds: Sequence[ConceptRecord] = (),
+        source_pages: Sequence[tuple[str, str]] = (),
+        pointer_weight: float | None = None,
     ) -> GraphRAGQueryResponse:
         t0 = time.perf_counter()
         if request.use_adaptive_routing:
@@ -507,6 +512,18 @@ class EnterpriseHybridGraphRAGEngine:
             domain_filter=request.domain_filter,
             caller_acl_groups=request.caller_acl_groups,
         )
+
+        # The pages that matching OKF concepts were written from join the same rank fusion
+        weight = concept_flow.concept_weight() if pointer_weight is None else pointer_weight
+        if source_pages and weight > 0:
+            wanted = [p for p in source_pages if request.kb_filter is None or p[0] in request.kb_filter]
+            raw_chunks = concept_flow.add_concept_passages(
+                raw_chunks,
+                await self.vector_store.best_passage_of_pages(
+                    request.tenant_id, wanted[:10], q_vec, domain_filter=request.domain_filter, caller_acl_groups=request.caller_acl_groups
+                ),
+                weight,
+            )
 
         # Route B: Fast Factual Vector-Only Route (skips graph overhead on simple lookups)
         if route == QueryRouteDecision.FACTUAL_VECTOR:

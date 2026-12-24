@@ -5,6 +5,7 @@ pointers for the agent to use with its own rights.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import Iterable, Sequence
@@ -146,18 +147,25 @@ class ContextService:
             kb_filter=req.kb_filter, as_of_iso=req.as_of_iso, use_adaptive_routing=True, synthesize_with_llm=False,
             top_k_chunks=min(50, max(8, req.max_tokens * CHARS_PER_TOKEN // 700)),  # about what fits
         )
-        resp = await self.svc.query_graph_rag(base, llm=False)
+        # Three independent lookups, so nobody waits for one before the next starts
+        resp, matching, terms = await asyncio.gather(
+            self.svc.query_graph_rag(base, llm=False), self._matching_tables(tenant, acls, req), self._terms(tenant, req.query)
+        )
         evidence = list(resp.evidence)
         answerable, reason = resp.answerable, resp.fallback_reason
         if not evidence and not reason:  # a tenant without concepts: the routes do not judge their own results
             evidence = self._judge(req.query, resp)
             answerable = bool(evidence)
             reason = "" if evidence else concept_flow.INSUFFICIENT_EVIDENCE
-        elif req.depth == "wide" and resp.concepts and not resp.graph_facts and req.as_of_iso is None:
+        elif resp.concepts and not resp.graph_facts and req.as_of_iso is None and (req.depth == "wide" or all(e.kind == "concept" for e in evidence)):
+            # A concept explains, and its source pages hold the details, so a definition never comes alone
             named = [await self.svc.get_concept(tenant, c.concept_id, caller_acl_groups=acls) for c in resp.concepts]
             seeds = [c for c in named if c is not None]
             more = await self.svc.rag_engine.query_related(base.model_copy(update={"use_adaptive_routing": False}), await self.svc.load_or_get_tbox(tenant), seeds)
-            evidence += self._judge(req.query, more, [n for c in seeds for n in (c.title, *c.aliases)])
+            related = self._judge(req.query, more, [n for c in seeds for n in (c.title, *c.aliases)])
+            behind = {(src.kb_id, src.page_id) for c in seeds for src in c.sources}
+            related.sort(key=lambda e: e.kind == "chunk" and (e.citations[0].kb_id, e.citations[0].page_id) not in behind)
+            evidence += related if req.depth == "wide" else [e for e in related if e.kind == "chunk"]
 
         conflicts = resp.conflicts
         if not req.include_drafts:
@@ -172,14 +180,15 @@ class ContextService:
             shown = {e.concept_id for e in evidence if e.concept_id}
             pack.tables = await self._tables(tenant, acls, req, [c for c in resp.concepts if c.concept_id in shown], evidence)
         room = req.max_tokens * CHARS_PER_TOKEN * TABLE_SHARE
-        for t in await self._matching_tables(tenant, acls, req, {t.name for t in pack.tables}):
+        known = {t.name for t in pack.tables}
+        for t in [t for t in matching if t.name not in known]:
             room -= len(render_table(t))
             if room < 0 and pack.tables:
                 break
             pack.tables.append(t)
         if pack.tables and not pack.answerable:
             pack.answerable, pack.reason = True, ONLY_TABLES
-        pack.ontology = await self._terms(tenant, req.query)
+        pack.ontology = terms
         self._fill(pack, await self._read_on(tenant, acls, req, evidence) if pack.answerable else evidence, req.max_tokens)
         return pack
 
@@ -296,7 +305,7 @@ class ContextService:
                 out[table.entity_id] = await self._pointer(tenant, acls, table, why)
         return list(out.values())
 
-    async def _matching_tables(self, tenant: str, acls: list[str] | None, req: ContextRequest, known: set[str]) -> list[TablePointer]:
+    async def _matching_tables(self, tenant: str, acls: list[str] | None, req: ContextRequest) -> list[TablePointer]:
         """
         Tables whose catalog page fits the question. They have a search of their own: a catalog page is
         short and holds names only, so in one list with documents it hardly ever comes first.
@@ -318,8 +327,6 @@ class ContextService:
         for name in names:
             if len(out) == MAX_MATCHING_TABLES:
                 break
-            if name in known:
-                continue
             found = await self.svc.graph_store.search_entities_indexed(
                 tenant_id=tenant, query=name, limit=5, include_quarantined=False, caller_acl_groups=acls
             )

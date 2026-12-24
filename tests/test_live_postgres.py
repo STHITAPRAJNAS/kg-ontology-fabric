@@ -513,3 +513,24 @@ async def test_the_passages_of_a_document_come_back_in_reading_order() -> None:
         assert await store.fetch_document_chunk_ids("t", "t::k::a::4") == [f"t::k::a::{i}" for i in range(12)]
         assert await store.fetch_document_chunk_ids("t", "t::k::a::9", limit=4) == [f"t::k::a::{i}" for i in (7, 8, 9, 10)]
         assert await store.fetch_document_chunk_ids("t", "other::k::a::1") == []
+
+
+@pytest.mark.asyncio
+async def test_keywords_are_ranked_by_the_bm25_index_where_the_server_has_it() -> None:
+    from enterprise_kg_fabric.models import RawDocumentInput
+
+    async with _Db() as db:
+        st = await db.app_store()
+        async with st._scoped_conn("a") as conn:
+            if not await st._has_bm25_index(conn):
+                pytest.skip("this PostgreSQL has no pg_textsearch; deploy/postgres/Dockerfile has")
+        s = EnterpriseKGOntologyService(vector_store=st, canonical_embedding_dim=64)
+        docs = [f"zebra zebra zebra rules number {n}" for n in range(400)] + ["One zebra near the end of a long page about holidays in the summer months"] * 1
+        await s.ingest_raw_documents(
+            [RawDocumentInput(doc_id=f"d{i}", kb_id="kb", tenant_id="a", title="t", content=t, acl_groups=["hr"] if i == 400 else ["staff"]) for i, t in enumerate(docs)]
+        )
+        mine = await st.hybrid_search_chunks("a", "zebra", [0.0] * 64, top_k=5, caller_acl_groups=["hr"])
+        assert [h.doc_id for h in mine] == ["d400"] and "pg_tsvector_bm25" in mine[0].retrieval_channels
+        assert not await st.hybrid_search_chunks("b", "zebra", [0.0] * 64, top_k=5)
+        async with st._scoped_conn("a") as conn:
+            assert await conn.fetchval("SELECT count(*) FROM kg_lexeme_stats") == 0  # our own statistics are not needed

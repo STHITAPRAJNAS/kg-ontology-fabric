@@ -104,6 +104,8 @@ class ConceptFindings:
     cards: list[ConceptCard] = field(default_factory=list)
     conflicts: list[ConceptConflict] = field(default_factory=list)
     tenant_has_concepts: bool = False
+    # (kb_id, page_id) that the best matching concepts were written from, also of concepts the question does not name
+    source_pages: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _within_kbs(concept: ConceptRecord, kb_filter: Sequence[str] | None) -> bool:
@@ -159,12 +161,13 @@ async def find_concepts(
         if rec is not None and _within_kbs(rec, request.kb_filter):
             records.append(rec)
 
+    source_pages = source_pages_of(records)
     norm_q, core_q = extract_query_concept_target(request.query)
     named = _most_specific(records, norm_q, core_q)
     if request.domain_filter:
         named = [c for c in named if domain_matches_filter(c.domain_path, request.domain_filter)]
     if not named:
-        return ConceptFindings(tenant_has_concepts=True)
+        return ConceptFindings(tenant_has_concepts=True, source_pages=source_pages)
 
     # The other side of a visible conflict is always shown, after the concepts that were asked for
     conflicts, others = await visible_conflicts_for(
@@ -187,7 +190,33 @@ async def find_concepts(
         ],
         conflicts=conflicts,
         tenant_has_concepts=True,
+        source_pages=source_pages,
     )
+
+
+def source_pages_of(concepts: Sequence[ConceptRecord]) -> list[tuple[str, str]]:
+    return list(dict.fromkeys((s.kb_id, s.page_id) for c in concepts for s in c.sources if s.kb_id and s.page_id))
+
+
+def concept_weight() -> float:
+    """What the pages behind matching OKF concepts count in the rank fusion, next to words (1.9) and vectors (0.3). 0 leaves them out."""
+    return min(5.0, max(0.0, float(os.getenv("KG_FABRIC_CONCEPT_WEIGHT", "1"))))
+
+
+def add_concept_passages(
+    found: list[RetrievedChunkContext], pointed: Sequence[RetrievedChunkContext], weight: float
+) -> list[RetrievedChunkContext]:
+    """Reciprocal rank fusion of the search result with the passages that OKF concepts point to."""
+    by_id = {c.chunk_id: c for c in found}
+    for rank, chunk in enumerate(pointed, start=1):
+        hit = by_id.get(chunk.chunk_id)
+        if hit is None:
+            hit = chunk.model_copy(update={"rrf_score": 0.0, "retrieval_channels": []})
+            by_id[chunk.chunk_id] = hit
+            found.append(hit)
+        hit.rrf_score = round(hit.rrf_score + weight / (60.0 + rank), 5)
+        hit.retrieval_channels.append("okf_concept_source")
+    return sorted(found, key=lambda c: (-c.rrf_score, c.chunk_id))
 
 
 def concept_card(concept: ConceptRecord, *, conflict: bool = False, score: float = 0.0) -> ConceptCard:
