@@ -1181,6 +1181,7 @@ class SyncJobRecord(BaseModel):
     report: KGGraphBuildReport | None = None
     dlq_count: int = 0
     chunks_done: int = 0
+    progress: str = Field(default="", description="What a running job does now, in words.")
     batches_done: int = 0
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)

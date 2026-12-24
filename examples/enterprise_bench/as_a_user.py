@@ -30,7 +30,7 @@ async def wait(api: httpx.AsyncClient, job: dict[str, Any], every: float) -> dic
         r = await api.get(f"/v1/jobs/{job['job_id']}")
         r.raise_for_status()
         job = r.json()
-        now = f"{job['status']} llm calls {job.get('llm_calls_used', 0)}, passages {job.get('chunks_done', 0)}"
+        now = f"{job['status']} {job.get('progress') or ''} passages {job.get('chunks_done', 0)}"
         if now != said:
             print(time.strftime("%H:%M:%S"), now, flush=True)
             said = now

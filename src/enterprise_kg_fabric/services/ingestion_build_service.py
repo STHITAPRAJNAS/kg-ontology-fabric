@@ -258,6 +258,16 @@ class GraphIngestionAndBuildService:
         if schema_induce_fn is not None:
             self._schema_induce_fn = schema_induce_fn
 
+    def _say(self, tenant_id: str, what: str) -> None:
+        if self._concepts_service is not None:
+            self._concepts_service.progress[tenant_id] = what
+
+    def progress_of(self, tenant_id: str) -> str:
+        """For the job list: the stage of a running build, and how many LLM calls this process has made."""
+        stage = self._concepts_service.progress.get(tenant_id, "") if self._concepts_service is not None else ""
+        calls = getattr(self.kg_extractor, "llm_usage", {}).get("calls", 0)
+        return f"{stage} ({calls} LLM calls by this worker)" if stage and calls else stage
+
     def bind_build_dispatch(self, fn: Callable[..., Any]) -> None:
         self._build_dispatch_fn = fn
 
@@ -1712,6 +1722,7 @@ class GraphIngestionAndBuildService:
                     safe_tenant, max_age_days=miss_retention_days()
                 )
                 demand_pages = await demanded_pages(self.vector_store, safe_tenant, pages)
+                self._say(safe_tenant, f"scoring {len(pages)} pages")
                 scores = await run_blocking(
                     lambda: score_pages(pages, texts, demand_pages=demand_pages, embedding_provider=self.embedding_provider)
                 )
@@ -1845,6 +1856,7 @@ class GraphIngestionAndBuildService:
                     if (kid, pid) in pages_by_key
                 ]
                 if selected_page_records and self._concepts_service is not None and scope != "graph":
+                    self._say(safe_tenant, f"reading {len(selected_page_records)} pages for concepts")
                     concept_result = await self._concepts_service.build_concepts_from_pages(
                         safe_tenant,
                         selected_page_records,
@@ -2049,6 +2061,7 @@ class GraphIngestionAndBuildService:
                     batch_kwargs["verifier_mode"] = eff_verifier
                 if "budget" in batch_params or has_varkw:
                     batch_kwargs["budget"] = active_budget
+                self._say(safe_tenant, "extracting facts")
                 batch_results = await self.kg_extractor.extract_batch_async(**batch_kwargs)
                 for chk, outcome in batch_results:
                     if isinstance(outcome, ExtractionBudgetExhaustedError):

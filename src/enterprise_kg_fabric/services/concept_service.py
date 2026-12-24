@@ -3,9 +3,10 @@ OKF Concept orchestration, domain-steward review, and dual-steward conflict reso
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -93,6 +94,8 @@ class ConceptService:
         self.promotion_policy = promotion_policy or PromotionPolicy.load()
         self.writer = concept_writer or ConceptWriter(llm_extractor=llm_extractor)
         self.queued_splits: dict[str, set[str]] = {}
+        self.save_every = 10
+        self.progress: dict[str, str] = {}  # what a build of this tenant does now
 
     async def _written_here(self, tenant_id: str) -> list[ConceptRecord]:
         """All concepts that builds wrote. Those of a team's own OKF bundle change only with the bundle."""
@@ -352,6 +355,31 @@ class ConceptService:
                 return False
         return True
 
+    async def _save_conflicts(self, tenant_id: str, detected: Sequence[ConceptConflict]) -> None:
+        # Preserve existing resolution status when conflict pair was already resolved/accepted
+        existing_confs = {
+            c.conflict_id: c
+            for c in await self.vector_store.list_concept_conflicts(
+                tenant_id, include_shared=False
+            )
+        }
+        merged_confs: list[ConceptConflict] = []
+        for conf in detected:
+            prev_c = existing_confs.get(conf.conflict_id)
+            same_text = prev_c is not None and {
+                cid: " ".join(q.split()) for cid, q in prev_c.quotes.items()
+            } == {cid: " ".join(q.split()) for cid, q in conf.quotes.items()}
+            if prev_c is not None and same_text:
+                merged_confs.append(prev_c)
+            elif prev_c is not None:
+                # The disputed text changed: reopen it, but keep who said what before
+                merged_confs.append(
+                    conf.model_copy(update={"resolution_notes": list(prev_c.resolution_notes)})
+                )
+            else:
+                merged_confs.append(conf)
+        await self.vector_store.save_concept_conflicts(merged_confs)
+
     async def build_concepts_from_pages(
         self,
         tenant_id: str,
@@ -397,6 +425,7 @@ class ConceptService:
             and not sc.duplicate_of
             and (p.kb_id, p.page_id) not in kinds
         ]
+        self.progress[tenant_id] = f"sorting {len(unclear)} pages that the rules could not"
         new_kinds = await run_blocking(
             resolve_unclear_kinds, unclear, texts, self.llm_extractor, budget
         )
@@ -458,7 +487,14 @@ class ConceptService:
         current_ids: set[str] = set()
         home_of_page: dict[tuple[str, str], str] = {}
 
+        loop = asyncio.get_running_loop()
+
+        def _save(work: Coroutine[Any, Any, Any]) -> None:
+            """From the writing thread. An LLM may write for hours, and a crash must not cost that work."""
+            asyncio.run_coroutine_threadsafe(work, loop).result()
+
         def _match_and_write() -> tuple[list[ConceptRecord], list[ConceptConflict], int]:
+            self.progress[tenant_id] = f"comparing {len(named_pages)} pages"
             groups, conflicts = match_concepts(
                 named_pages,
                 scores,
@@ -469,6 +505,8 @@ class ConceptService:
                 changed_page_keys=changed_page_keys,
                 watch=watch,
             )
+            if conflicts:  # before the concepts, so that no side of a disagreement ever stands alone
+                _save(self._save_conflicts(tenant_id, conflicts))
             pages_by_key = {f"{p.kb_id}::{p.page_id}": p for p in page_list}
             pages_by_bare = {p.page_id: p for p in page_list}
             for g in groups:
@@ -478,9 +516,13 @@ class ConceptService:
                         home_of_page[(hit.kb_id, hit.page_id)] = g.concept_id
 
             written: list[ConceptRecord] = []
-            skipped_unchanged = 0
+            saved = skipped_unchanged = 0
 
-            for grp in groups:
+            for n, grp in enumerate(groups, start=1):
+                self.progress[tenant_id] = f"writing concepts, {n} of {len(groups)}"
+                if len(written) - saved >= self.save_every:
+                    _save(self.vector_store.save_concepts(written[saved:]))
+                    saved = len(written)
                 dec = self.promotion_policy.decide_okf(grp, grp.domain_path)
                 if not dec.allow:
                     continue
@@ -568,31 +610,6 @@ class ConceptService:
                     await self.vector_store.delete_concept(tenant_id, stub_cid)
                 self.queued_splits.get(tenant_id, set()).discard(stub_cid)
         await self._retire_absorbed(tenant_id, existing_list, current_ids, home_of_page)
-        if detected_conflicts:
-            # Preserve existing resolution status when conflict pair was already resolved/accepted
-            existing_confs = {
-                c.conflict_id: c
-                for c in await self.vector_store.list_concept_conflicts(
-                    tenant_id, include_shared=False
-                )
-            }
-            merged_confs: list[ConceptConflict] = []
-            for conf in detected_conflicts:
-                prev_c = existing_confs.get(conf.conflict_id)
-                same_text = prev_c is not None and {
-                    cid: " ".join(q.split()) for cid, q in prev_c.quotes.items()
-                } == {cid: " ".join(q.split()) for cid, q in conf.quotes.items()}
-                if prev_c is not None and same_text:
-                    merged_confs.append(prev_c)
-                elif prev_c is not None:
-                    # The disputed text changed: reopen it, but keep who said what before
-                    merged_confs.append(
-                        conf.model_copy(update={"resolution_notes": list(prev_c.resolution_notes)})
-                    )
-                else:
-                    merged_confs.append(conf)
-            await self.vector_store.save_concept_conflicts(merged_confs)
-
         return {
             "concepts_written": len(written_concepts),
             "concepts_skipped_unchanged": skipped_cnt,

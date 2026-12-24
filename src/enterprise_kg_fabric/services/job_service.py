@@ -227,6 +227,7 @@ class JobService:
             while True:
                 await asyncio.sleep(self.ing.job_heartbeat_interval_sec)
                 try:
+                    job.progress = self.ing.progress_of(job.tenant_id) if job.kind == "build" else ""
                     alive = await self.store.beat_sync_job(job)
                 except Exception as exc:  # the database may be back before the job counts as lost
                     logger.warning("Heartbeat of job %s failed: %s", job.job_id, exc)
@@ -246,7 +247,7 @@ class JobService:
             elif result is not None:
                 job.chunks_done = int(result)
             job.dlq_count = sum(1 for r in self.ing._dlq_records if r.tenant_id == job.tenant_id and r.failed_at >= started)
-            job.status, job.error, job.completed_at = SyncJobStatus.COMPLETED, None, utc_now_iso()
+            job.status, job.error, job.completed_at, job.progress = SyncJobStatus.COMPLETED, None, utc_now_iso(), ""
         except (asyncio.CancelledError, _JobLostError) as exc:
             if lost or isinstance(exc, _JobLostError):
                 logger.warning("Job %s stopped: it was cancelled or given to another worker.", job.job_id)

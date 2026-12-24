@@ -184,3 +184,25 @@ async def test_the_budget_in_the_environment_limits_a_build(monkeypatch: pytest.
     r = await (await _svc(llm)).build_or_update_knowledge_graph(tenant_id=T)
     assert 0 < llm.total_calls <= 3
     assert sum(r.llm_calls_by_stage.values()) == llm.total_calls
+
+
+@pytest.mark.asyncio
+async def test_concepts_are_saved_while_others_are_still_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model may write for hours. When the process dies in the middle, what it wrote stays."""
+    from enterprise_kg_fabric.concept_writer import ConceptWriter
+
+    svc = await _svc(_LLM())
+    svc.concepts.save_every = 1
+    write, seen = ConceptWriter.write, []
+
+    def dies(self, *a, **kw):
+        seen.append(svc.concepts.progress.get(T, ""))
+        if len(seen) == len(TITLES):
+            raise RuntimeError("process died")
+        return write(self, *a, **kw)
+
+    monkeypatch.setattr(ConceptWriter, "write", dies)
+    with pytest.raises(RuntimeError):
+        await svc.build_or_update_knowledge_graph(tenant_id=T)
+    assert len(await svc.vector_store.list_concepts(T, caller_acl_groups=None)) == len(TITLES) - 1
+    assert "writing concepts, " in seen[-1] and " of " in seen[-1]
