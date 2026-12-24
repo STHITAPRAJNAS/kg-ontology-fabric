@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import heapq
 import math
+import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from enum import Enum
 from typing import Any
 
@@ -89,12 +90,18 @@ def _counterparts(
     return sorted(hits.values(), key=lambda s: (-s.score, s.kb_id, s.page_id))
 
 
+def page_share() -> float:
+    """The share of a tenant's pages that the LLM reads in the end. Large estates often want 0.02 to 0.05."""
+    return min(1.0, max(0.0, float(os.getenv("KG_FABRIC_LLM_PAGE_SHARE", "0.10"))))
+
+
 def select_pages(
     scores: Sequence[PageScore],
     *,
     pages: Sequence[PageRecord] | Mapping[tuple[str, str], PageRecord] | None = None,
     fraction: float = 0.10,
     max_pages: int | None = None,
+    already_read: Collection[tuple[str, str]] = (),
     min_per_space: int = 3,
     exploration: float = 0.05,
     seed: int = 7,
@@ -109,6 +116,8 @@ def select_pages(
          pages of other sources on the same topic as a page chosen so far.
       4. Reserves `exploration` (default 5%) of total slots for a seeded random sample of
          unselected non-duplicate pages (including `SKIP` pages).
+      With `max_pages`, pages in `already_read` (kb_id, page_id) stay selected and do not count, so each
+      build with a budget goes on with the next best pages until `fraction` of all pages is reached.
       5. Marks remaining eligible pages `DEFERRED` (not failed) so later runs can pick them up.
     """
     if not scores:
@@ -158,7 +167,9 @@ def select_pages(
     # Compute main & exploration slot targets
     base_total = max(desired_from_fraction, floor_needed)
     if max_pages is not None:
-        total_slots = min(base_total, max(0, int(max_pages)))
+        read = set(already_read)
+        kept = [s for s in eligible if (s.kb_id, s.page_id) in read]
+        total_slots = min(max(base_total, len(kept)), len(kept) + max(0, int(max_pages)))
     else:
         total_slots = base_total
 
@@ -180,10 +191,17 @@ def select_pages(
     selected_keys: set[tuple[str, str]] = set()
     selected_reasons: dict[tuple[str, str], str] = {}
 
+    if max_pages is not None:
+        for s in kept[:main_slots]:
+            selected_keys.add((s.kb_id, s.page_id))
+            selected_reasons[(s.kb_id, s.page_id)] = "read in an earlier build"
+
     # 1. Pages that real people needed and no concept covered, for up to a third of the budget
     demanded = [s for s in eligible if s.proven_demand > 0]
     demanded.sort(key=lambda s: (-s.proven_demand, -s.score, s.kb_id, s.page_id))
     for cand in demanded[: math.ceil(main_slots / 3)]:
+        if len(selected_keys) >= main_slots:
+            break
         selected_keys.add((cand.kb_id, cand.page_id))
         selected_reasons[(cand.kb_id, cand.page_id)] = (
             f"asked for by {cand.proven_demand} callers"

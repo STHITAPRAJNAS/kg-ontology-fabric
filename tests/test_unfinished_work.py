@@ -206,3 +206,25 @@ async def test_concepts_are_saved_while_others_are_still_written(monkeypatch: py
         await svc.build_or_update_knowledge_graph(tenant_id=T)
     assert len(await svc.vector_store.list_concepts(T, caller_acl_groups=None)) == len(TITLES) - 1
     assert "writing concepts, " in seen[-1] and " of " in seen[-1]
+
+
+@pytest.mark.asyncio
+async def test_nightly_builds_with_a_budget_work_through_the_list() -> None:
+    """The budget covers a few pages. Every build once picked the same ones again, so the rest was never read."""
+    svc = await _svc(_LLM())
+    await svc.ingest_raw_documents(
+        [
+            RawDocumentInput(
+                doc_id=f"p{n}", kb_id="kb", tenant_id=T, domain_tag="retail/returns", title=f"Alpha{n} Beta{n * 3} Policy", acl_groups=["public"],
+                content=f"# Alpha{n} Beta{n * 3} Policy\n\nAlpha{n} beta{n * 3} must not exceed {n} units per order. " + f"Team {n} reviews desk {n * 7} on day {n % 28}. " * 15,
+            )
+            for n in range(297)
+        ]
+    )  # fmt: skip
+    grown = []
+    for _ in range(6):
+        await svc.build_or_update_knowledge_graph(tenant_id=T, llm_budget=20)
+        sel = await svc.vector_store.list_page_selections(T, caller_acl_groups=None)
+        grown.append(sum(s.status.value in ("SELECTED", "EXPLORATION") for s in sel))
+    assert grown[0] == 10 and grown[1] == 20, grown
+    assert grown[-1] == grown[-2] == 30, f"it stops at 10% of the pages: {grown}"

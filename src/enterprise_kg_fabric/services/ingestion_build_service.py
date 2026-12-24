@@ -1682,7 +1682,7 @@ class GraphIngestionAndBuildService:
                 from ..page_kind_resolver import ResolvedKind
                 from ..page_scorer import PageKind, score_pages
                 from ..query_demand import demanded_pages, miss_retention_days
-                from ..page_selection import SelectionStatus, select_pages
+                from ..page_selection import SelectionStatus, page_share, select_pages
 
                 regs_by_id = {
                     kb.kb_id: kb
@@ -1732,10 +1732,31 @@ class GraphIngestionAndBuildService:
                     ext_quota = active_budget.snapshot()["allocated_by_stage"].get("EXTRACTION", 0)
                     if ext_quota < 10**8:
                         explicit_max_pages = max(1, ext_quota)
+                prior_selections = await self.vector_store.list_page_selections(
+                    safe_tenant, caller_acl_groups=None
+                )
+                prior_selected_sigs: dict[tuple[str, str], tuple[str, str]] = {
+                    (ps.kb_id, ps.page_id): (ps.page_version, ps.content_sha256)
+                    for ps in prior_selections
+                    if (
+                        ps.status.value if hasattr(ps.status, "value") else str(ps.status)
+                    ).upper()
+                    in {"SELECTED", "EXPLORATION"}
+                }
+
                 selections = select_pages(
                     scores,
                     pages=pages_by_key,
                     max_pages=explicit_max_pages,
+                    fraction=page_share(),
+                    already_read={
+                        (ps.kb_id, ps.page_id)
+                        for ps in prior_selections
+                        if (ps.kb_id, ps.page_id) in prior_selected_sigs
+                        and "concept_open" not in ps.score_json
+                        and (now := pages_by_key.get((ps.kb_id, ps.page_id))) is not None
+                        and (now.version, now.content_sha256) == prior_selected_sigs[(ps.kb_id, ps.page_id)]
+                    },
                 )
 
                 # Tiny-corpus quickstart guard: if a 1..3 page tenant had 0 selected pages solely
@@ -1755,18 +1776,6 @@ class GraphIngestionAndBuildService:
                         ) and not s.score_json.get("duplicate_of"):
                             s.status = SelectionStatus.SELECTED
                             s.reasons.append("selected (small-corpus quickstart)")
-
-                prior_selections = await self.vector_store.list_page_selections(
-                    safe_tenant, caller_acl_groups=None
-                )
-                prior_selected_sigs: dict[tuple[str, str], tuple[str, str]] = {
-                    (ps.kb_id, ps.page_id): (ps.page_version, ps.content_sha256)
-                    for ps in prior_selections
-                    if (
-                        ps.status.value if hasattr(ps.status, "value") else str(ps.status)
-                    ).upper()
-                    in {"SELECTED", "EXPLORATION"}
-                }
 
                 # Apply permission changes & deleted sources to concepts BEFORE any LLM call!
                 if self._concepts_service is not None:
