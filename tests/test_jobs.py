@@ -336,3 +336,34 @@ async def test_one_budget_covers_all_batches() -> None:
 
 def test_utc_now_sorts_with_run_after() -> None:
     assert js._later(60) > utc_now_iso()
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_goes_on_while_a_build_scores_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scoring thousands of pages once took longer than a job may be silent, and the job was given up three times."""
+    import time
+
+    from enterprise_kg_fabric import page_scorer
+
+    svc = _svc()
+    await svc.ingest_raw_documents([RawDocumentInput(doc_id="d", kb_id="k", tenant_id="t", title="Refund policy", content="Refunds are paid within ten days. " * 20)])
+    real, beats = page_scorer.score_pages, []
+
+    def slow(*a: Any, **kw: Any) -> Any:
+        beats.append(0)
+        time.sleep(1.2)
+        beats.append(seen["n"])
+        return real(*a, **kw)
+
+    seen = {"n": 0}
+    beat = svc.vector_store.beat_sync_job
+
+    async def counted(job: Any) -> bool:
+        seen["n"] += 1
+        return await beat(job)
+
+    monkeypatch.setattr(page_scorer, "score_pages", slow)
+    monkeypatch.setattr(svc.vector_store, "beat_sync_job", counted)
+    job = await svc.submit_async_build_job(tenant_id="t", page_selection="scored")
+    await _until(svc, job.job_id, DONE)
+    assert beats[1] >= 3

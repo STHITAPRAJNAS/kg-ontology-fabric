@@ -68,7 +68,7 @@ from ..ontology_inducer import OWLSHACLCompiler
 from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
-from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider
+from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider, run_blocking
 from .job_service import JobService
 from .source_service import SourceService
 from .contracts import (
@@ -1700,22 +1700,20 @@ class GraphIngestionAndBuildService:
                         else:
                             prose_chunks_by_id[chk.chunk_id] = chk
 
-                pages, _ = assemble_pages(prose_chunks_by_id.values(), regs_by_id)
+                # In a thread: on thousands of pages this takes minutes, and the job's heartbeat has to go on
+                pages, _ = await run_blocking(assemble_pages, list(prose_chunks_by_id.values()), regs_by_id)
                 pages_by_key: dict[tuple[str, str], PageRecord] = {
                     (p.kb_id, p.page_id): p for p in pages
                 }
-                texts = {
-                    f"{p.kb_id}::{p.page_id}": page_text(p, prose_chunks_by_id) for p in pages
-                }
+                texts = await run_blocking(
+                    lambda: {f"{p.kb_id}::{p.page_id}": page_text(p, prose_chunks_by_id) for p in pages}
+                )
                 await self.vector_store.prune_query_misses(
                     safe_tenant, max_age_days=miss_retention_days()
                 )
                 demand_pages = await demanded_pages(self.vector_store, safe_tenant, pages)
-                scores = score_pages(
-                    pages,
-                    texts,
-                    demand_pages=demand_pages,
-                    embedding_provider=self.embedding_provider,
+                scores = await run_blocking(
+                    lambda: score_pages(pages, texts, demand_pages=demand_pages, embedding_provider=self.embedding_provider)
                 )
                 # Bound max_pages by 50% extraction share when an explicit integer/budget ceiling was provided
                 explicit_max_pages: int | None = None

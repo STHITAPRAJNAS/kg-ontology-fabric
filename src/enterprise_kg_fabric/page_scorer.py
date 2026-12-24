@@ -5,12 +5,12 @@ import hashlib
 import io
 import math
 import re
-import struct
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from datasketch import MinHash
 from pydantic import BaseModel, Field
 
 from .page_assembler import PageRecord
@@ -155,25 +155,10 @@ _BODY_CONCEPT_PHRASES = (
     "depends on ",
 )
 
-# Deterministic 64-permutation universal hashing coefficients mod Mersenne prime (2^61 - 1)
 _MERSENNE_61 = (1 << 61) - 1
 _MINHASH_NUM_PERMS = 64
 _MINHASH_BANDS = 16
 _MINHASH_ROWS_PER_BAND = 4
-
-
-def _build_minhash_coeffs() -> list[tuple[int, int]]:
-    coeffs: list[tuple[int, int]] = []
-    for i in range(_MINHASH_NUM_PERMS):
-        digest = hashlib.sha256(f"kg-fabric-minhash-perm-{i}".encode("utf-8")).digest()
-        a_raw, b_raw = struct.unpack(">QQ", digest[:16])
-        a = (a_raw % (_MERSENNE_61 - 1)) + 1
-        b = b_raw % _MERSENNE_61
-        coeffs.append((a, b))
-    return coeffs
-
-
-_MINHASH_COEFFS = _build_minhash_coeffs()
 
 
 class PageKind(str, Enum):
@@ -450,13 +435,10 @@ def _shingle_hashes(words: Sequence[str], k: int = 5) -> set[int]:
 
 
 def _minhash_signature(shingles: set[int]) -> tuple[int, ...]:
-    if not shingles:
-        return (_MERSENNE_61,) * _MINHASH_NUM_PERMS
-    sig: list[int] = []
-    for a, b in _MINHASH_COEFFS:
-        min_val = min(((a * x + b) % _MERSENNE_61) for x in shingles)
-        sig.append(min_val)
-    return tuple(sig)
+    sketch = MinHash(num_perm=_MINHASH_NUM_PERMS, seed=1, hashfunc=lambda h: h & 0xFFFFFFFF)
+    if shingles:
+        sketch.update_batch(sorted(shingles))
+    return tuple(int(v) for v in sketch.hashvalues)
 
 
 def _conflict_fingerprint(words: Sequence[str], raw_text: str) -> tuple[frozenset[str], frozenset[str]]:
