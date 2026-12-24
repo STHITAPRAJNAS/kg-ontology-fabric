@@ -25,12 +25,17 @@ from ..models import (
     QueryMissRecord,
 )
 
+from ..vector_clustering import run_blocking
 from ..query_demand import REPORTED_HELPFUL, REPORTED_UNHELPFUL, caller_hash
 
 if TYPE_CHECKING:
     from ..service import EnterpriseKGOntologyService
 
 CHARS_PER_TOKEN = 4
+CATALOG_DOMAIN = "data_catalog"
+MAX_MATCHING_TABLES = 5
+ONLY_TABLES = "only_tables"  # no text is about it, but a table fits
+_TABLE_PAGE = re.compile(r"\bTable (\S+)$")
 
 
 class ContextRequest(BaseModel):
@@ -83,6 +88,7 @@ class TablePointer(BaseModel):
     resource: str = Field(default="", description="Where the table lives, such as databricks://catalog.schema.table.")
     description: str = ""
     columns: list[str] = Field(default_factory=list)
+    joins: list[str] = Field(default_factory=list, description="How to join it, such as orders.customer_id = customers.id.")
     why: str = ""
 
 
@@ -158,6 +164,9 @@ class ContextService:
         if answerable:
             shown = {e.concept_id for e in evidence if e.concept_id}
             pack.tables = await self._tables(tenant, acls, req, [c for c in resp.concepts if c.concept_id in shown], evidence)
+        pack.tables += await self._matching_tables(tenant, acls, req, {t.name for t in pack.tables})
+        if pack.tables and not pack.answerable:
+            pack.answerable, pack.reason = True, ONLY_TABLES
         pack.ontology = await self._terms(tenant, req.query)
         self._fill(pack, evidence, req.max_tokens)
         return pack
@@ -235,23 +244,62 @@ class ContextService:
             if len(fits) != 1:  # unknown, hidden, or it could be several tables
                 continue
             table = next(iter(fits.values()))
-            facts, _ = await self.svc.graph_store.expand_k_hop_subgraph(
-                tenant_id=tenant, seed_entity_ids=[table.entity_id], max_hops=1, caller_acl_groups=acls
-            )
-            prefix = table.canonical_name.lower() + "."
-            columns = sorted(
-                {
-                    f.target_name[len(prefix):] if f.target_name.lower().startswith(prefix) else f.target_name
-                    for f in facts
-                    if f.source_name == table.canonical_name and f.predicate == "HAS_COLUMN"
-                }
-            )
-            out[table.entity_id] = TablePointer(
-                name=table.canonical_name, resource=str(table.properties.get("resource") or ""),
-                description=" ".join(str(table.properties.get("description") or table.summary or "").split())[:300],
-                columns=columns[:60], why=why,
-            )
+            if table.entity_id not in out:
+                out[table.entity_id] = await self._pointer(tenant, acls, table, why)
         return list(out.values())
+
+    async def _matching_tables(self, tenant: str, acls: list[str] | None, req: ContextRequest, known: set[str]) -> list[TablePointer]:
+        """
+        Tables whose catalog page fits the question. They have a search of their own: a catalog page is
+        short and holds names only, so in one list with documents it hardly ever comes first.
+        """
+        if req.domain_filter:
+            return []
+        vec = await run_blocking(self.svc.embedding_provider.embed_text, req.query, self.svc.rag_engine.canonical_dim)
+        hits = await self.svc.vector_store.hybrid_search_chunks(
+            tenant_id=tenant, query_text=req.query, query_embedding=vec, top_k=15, kb_filter=req.kb_filter,
+            domain_filter=[CATALOG_DOMAIN], caller_acl_groups=acls,
+        )
+        if not concept_flow.chunk_evidence(req.query, hits, self.svc.rag_engine.reranker):
+            return []
+        out: list[TablePointer] = []
+        for name in dict.fromkeys(m.group(1) for h in hits for m in [_TABLE_PAGE.search(h.metadata.get("title") or "")] if m):
+            if len(out) == MAX_MATCHING_TABLES:
+                break
+            if name in known:
+                continue
+            found = await self.svc.graph_store.search_entities_indexed(
+                tenant_id=tenant, query=name, limit=5, include_quarantined=False, caller_acl_groups=acls
+            )
+            table = next((e for e in found if e.ontology_class == "DataTable" and e.canonical_name == name and is_acl_allowed(e.acl_groups, acls)), None)
+            if table is not None:
+                out.append(await self._pointer(tenant, acls, table, "Its catalog page fits the question"))
+        return out
+
+    async def _pointer(self, tenant: str, acls: list[str] | None, table: Any, why: str) -> TablePointer:
+        facts, _ = await self.svc.graph_store.expand_k_hop_subgraph(
+            tenant_id=tenant, seed_entity_ids=[table.entity_id], max_hops=1, caller_acl_groups=acls
+        )
+        prefix = table.canonical_name.lower() + "."
+        columns = sorted(
+            {
+                f.target_name[len(prefix):] if f.target_name.lower().startswith(prefix) else f.target_name
+                for f in facts
+                if f.source_name == table.canonical_name and f.predicate == "HAS_COLUMN"
+            }
+        )
+        joins = sorted(
+            {
+                f"{f.source_name}.{f.qualifiers['from_column']} = {f.target_name}.{f.qualifiers['to_column']}"
+                for f in facts
+                if f.predicate == "JOINS_WITH" and f.qualifiers.get("from_column") and f.qualifiers.get("to_column") and not f.qualifiers.get("inferred")
+            }
+        )
+        return TablePointer(
+            name=table.canonical_name, resource=str(table.properties.get("resource") or ""),
+            description=" ".join(str(table.properties.get("description") or table.summary or "").split())[:300],
+            columns=columns[:60], joins=joins[:12], why=why,
+        )
 
     async def _terms(self, tenant: str, query: str) -> list[OntologyTerm]:
         """Approved classes that the question names, with their rules."""
@@ -345,6 +393,7 @@ def render_pack(pack: ContextPack) -> str:
             lines.append(f"- `{tb.name}` {tb.resource}".rstrip() + (f": {tb.description}" if tb.description else ""))
             if tb.columns:
                 lines.append(f"  - Columns: {', '.join(tb.columns)}")
+            lines += [f"  - Join: {j}" for j in tb.joins]
         lines.append("")
     sources = [(i.ref, s) for i in pack.items for s in i.sources[:1]]
     if sources:

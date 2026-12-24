@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import statistics
 import sys
 import time
@@ -30,6 +29,7 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bench", type=Path, required=True)
     ap.add_argument("--sql-data", type=Path, required=True)
+    ap.add_argument("--loaded", action="store_true", help="the tables are in the database already")
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--out", type=Path, default=Path("bench_mixed.json"))
     a = ap.parse_args()
@@ -61,11 +61,11 @@ async def main() -> int:
             ctx.append(len(gold & {s.page_id for i in p.items for s in i.sources}) / len(gold))
         return {"search recall@5": round(100 * statistics.mean(r5), 1), "get_context recall": round(100 * statistics.mean(ctx), 1)}
 
-    if not os.getenv("SKIP_BEFORE"):
+    if not a.loaded:
         report["documents alone"] = await documents()
         print("documents alone", report["documents alone"], flush=True)
     t0 = time.perf_counter()
-    for n, tables in schema.items():
+    for n, tables in (() if a.loaded else schema.items()):
         specs = [
             CatalogTableSpec(
                 catalog_name="lake", schema_name=n, table_name=t,
