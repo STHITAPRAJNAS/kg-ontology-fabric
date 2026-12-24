@@ -62,129 +62,129 @@
     "A. schema text only (vector+BM25)": {
       "k=3": {
         "questions": 502,
-        "mean_table_recall_pct": 71.1,
-        "all_gold_tables_found_pct": 54.6,
+        "mean_table_recall_pct": 70.9,
+        "all_gold_tables_found_pct": 54.2,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 34.9,
-        "multi_table_all_found_with_join_evidence_pct": 2.6,
-        "latency_p50_ms": 20,
-        "mean_context_chars": 1278
+        "multi_table_all_found_pct": 33.7,
+        "multi_table_all_found_with_join_evidence_pct": 1.3,
+        "latency_p50_ms": 25,
+        "mean_context_chars": 1291
       },
       "k=5": {
         "questions": 502,
-        "mean_table_recall_pct": 78.9,
-        "all_gold_tables_found_pct": 64.1,
+        "mean_table_recall_pct": 78.5,
+        "all_gold_tables_found_pct": 63.9,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 47.1,
-        "multi_table_all_found_with_join_evidence_pct": 3.5,
-        "latency_p50_ms": 11,
-        "mean_context_chars": 2163
+        "multi_table_all_found_pct": 47.4,
+        "multi_table_all_found_with_join_evidence_pct": 3.2,
+        "latency_p50_ms": 13,
+        "mean_context_chars": 2196
       },
       "k=10": {
         "questions": 502,
-        "mean_table_recall_pct": 85.3,
-        "all_gold_tables_found_pct": 73.3,
+        "mean_table_recall_pct": 84.5,
+        "all_gold_tables_found_pct": 71.9,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 60.9,
-        "multi_table_all_found_with_join_evidence_pct": 7.1,
-        "latency_p50_ms": 11,
-        "mean_context_chars": 4530
+        "multi_table_all_found_pct": 59.0,
+        "multi_table_all_found_with_join_evidence_pct": 4.5,
+        "latency_p50_ms": 14,
+        "mean_context_chars": 4571
       }
     },
     "B. + induced domain ontology docs": {
       "k=3": {
         "questions": 502,
-        "mean_table_recall_pct": 77.1,
-        "all_gold_tables_found_pct": 61.0,
+        "mean_table_recall_pct": 76.3,
+        "all_gold_tables_found_pct": 59.8,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 41.0,
-        "multi_table_all_found_with_join_evidence_pct": 26.3,
-        "latency_p50_ms": 21,
-        "mean_context_chars": 1363
+        "multi_table_all_found_pct": 39.1,
+        "multi_table_all_found_with_join_evidence_pct": 25.0,
+        "latency_p50_ms": 25,
+        "mean_context_chars": 1377
       },
       "k=5": {
         "questions": 502,
-        "mean_table_recall_pct": 85.7,
-        "all_gold_tables_found_pct": 72.5,
+        "mean_table_recall_pct": 85.4,
+        "all_gold_tables_found_pct": 72.3,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 57.7,
-        "multi_table_all_found_with_join_evidence_pct": 38.8,
-        "latency_p50_ms": 12,
-        "mean_context_chars": 2226
+        "multi_table_all_found_pct": 58.3,
+        "multi_table_all_found_with_join_evidence_pct": 39.4,
+        "latency_p50_ms": 14,
+        "mean_context_chars": 2260
       },
       "k=10": {
         "questions": 502,
-        "mean_table_recall_pct": 92.7,
-        "all_gold_tables_found_pct": 84.9,
+        "mean_table_recall_pct": 92.0,
+        "all_gold_tables_found_pct": 83.1,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 76.6,
-        "multi_table_all_found_with_join_evidence_pct": 57.4,
-        "latency_p50_ms": 12,
-        "mean_context_chars": 4559
+        "multi_table_all_found_pct": 73.7,
+        "multi_table_all_found_with_join_evidence_pct": 54.8,
+        "latency_p50_ms": 14,
+        "mean_context_chars": 4594
       }
     },
     "C. GraphRAG (chunks + graph facts)": {
       "k=3": {
         "questions": 502,
-        "mean_table_recall_pct": 97.2,
-        "all_gold_tables_found_pct": 95.0,
+        "mean_table_recall_pct": 97.0,
+        "all_gold_tables_found_pct": 94.8,
         "multi_table_questions": 312,
         "multi_table_all_found_pct": 93.9,
         "multi_table_all_found_with_join_evidence_pct": 90.7,
-        "latency_p50_ms": 63,
-        "mean_context_chars": 2845
+        "latency_p50_ms": 75,
+        "mean_context_chars": 2850
       },
       "k=5": {
         "questions": 502,
-        "mean_table_recall_pct": 98.1,
-        "all_gold_tables_found_pct": 96.2,
+        "mean_table_recall_pct": 98.0,
+        "all_gold_tables_found_pct": 96.0,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 94.9,
-        "multi_table_all_found_with_join_evidence_pct": 91.7,
-        "latency_p50_ms": 60,
-        "mean_context_chars": 3739
+        "multi_table_all_found_pct": 94.6,
+        "multi_table_all_found_with_join_evidence_pct": 91.3,
+        "latency_p50_ms": 76,
+        "mean_context_chars": 3762
       },
       "k=10": {
         "questions": 502,
-        "mean_table_recall_pct": 98.3,
+        "mean_table_recall_pct": 98.4,
         "all_gold_tables_found_pct": 96.4,
         "multi_table_questions": 312,
         "multi_table_all_found_pct": 94.9,
-        "multi_table_all_found_with_join_evidence_pct": 91.7,
-        "latency_p50_ms": 62,
-        "mean_context_chars": 6059
+        "multi_table_all_found_with_join_evidence_pct": 92.0,
+        "latency_p50_ms": 80,
+        "mean_context_chars": 6110
       }
     },
     "D. GraphRAG + mined query history": {
       "k=3": {
         "questions": 502,
-        "mean_table_recall_pct": 96.5,
-        "all_gold_tables_found_pct": 94.0,
+        "mean_table_recall_pct": 96.4,
+        "all_gold_tables_found_pct": 93.8,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 92.6,
+        "multi_table_all_found_pct": 92.3,
         "multi_table_all_found_with_join_evidence_pct": 90.4,
-        "latency_p50_ms": 71,
-        "mean_context_chars": 3073
+        "latency_p50_ms": 91,
+        "mean_context_chars": 3077
       },
       "k=5": {
         "questions": 502,
-        "mean_table_recall_pct": 97.5,
-        "all_gold_tables_found_pct": 95.4,
+        "mean_table_recall_pct": 97.4,
+        "all_gold_tables_found_pct": 95.2,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 94.2,
-        "multi_table_all_found_with_join_evidence_pct": 92.3,
-        "latency_p50_ms": 60,
-        "mean_context_chars": 3972
+        "multi_table_all_found_pct": 93.9,
+        "multi_table_all_found_with_join_evidence_pct": 92.0,
+        "latency_p50_ms": 77,
+        "mean_context_chars": 3983
       },
       "k=10": {
         "questions": 502,
-        "mean_table_recall_pct": 98.2,
-        "all_gold_tables_found_pct": 96.4,
+        "mean_table_recall_pct": 97.9,
+        "all_gold_tables_found_pct": 96.0,
         "multi_table_questions": 312,
-        "multi_table_all_found_pct": 95.2,
-        "multi_table_all_found_with_join_evidence_pct": 93.3,
-        "latency_p50_ms": 64,
-        "mean_context_chars": 6310
+        "multi_table_all_found_pct": 94.9,
+        "multi_table_all_found_with_join_evidence_pct": 92.9,
+        "latency_p50_ms": 83,
+        "mean_context_chars": 6349
       }
     }
   },
@@ -209,7 +209,7 @@
   "sql_mining": {
     "queries": 506,
     "joins": 100,
-    "engine": "regex_sql_alias_parser"
+    "engine": "sqlglot_ast"
   },
   "failures": []
 }

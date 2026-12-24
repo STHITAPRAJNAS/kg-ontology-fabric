@@ -8,18 +8,20 @@ Measured on 2026-12-23 on one workstation (RTX 3080, PostgreSQL 16 with pgvector
 
 **Measure:** recall@5 is the share of those documents behind the first five passages. The controls get the same passages and the same vectors (`bge-small-en-v1.5`), without permissions.
 
-5,722 documents (all right ones, and 5,000 others picked at random):
+Right documents in the first 5 passages, passages of 2,000 characters:
 
-| | Right documents in the first 5 passages |
-|---|---|
-| This service, search, at the start of the day | 79.5% |
-| **This service, search, now** | **86.0%** |
-| Plain BM25 (`bm25s`) | 82.6% |
-| LlamaIndex 0.14 on PostgreSQL, vector and text search merged | 77.4% |
+| | 5,722 documents | 50,722 documents |
+|---|---|---|
+| **This service, search** | **86.3%** | **75.9%** |
+| This service, `get_context` | 86.4% | 75.9% |
+| Plain BM25 (`bm25s`) | 84.5% | 75.3% |
+| LlamaIndex 0.14 on PostgreSQL, vector and text search merged | 79.0% | 67.8% |
 
-`get_context`, the call for agents, put **93%** of the right documents into a pack of 6,000 tokens. At the start of the day it was 11% in the first five passages: its check for "enough evidence" had been set on generated questions that reuse the page's words, and refused 87% of the questions here.
-
-Larger sets: see the end.
+- Each set holds all the right documents, and others picked at random. The larger set contains the smaller one.
+- **At 50,000 documents this service is level with plain BM25, not better.** It does better on 43 questions and worse on 27. BM25 also finds more within the first ten documents (83.4% and 82.0%). What this service adds is permissions, citations, definitions and tables, not a better ranking of text.
+- At the start of the day search found 79.5% on the smaller set (passages of 650 characters), and `get_context` found 11%. Its check for "enough evidence" had been set on generated questions that reuse the page's words, and refused 87% of the questions here.
+- With 6,000 tokens, `get_context` holds 93% of the right documents of the smaller set.
+- Half of the searches took less than 0.35 and 0.45 seconds, and of the `get_context` calls 0.65 and 0.67, while the workstation was loading another data set. BM25 in memory takes 2 milliseconds.
 
 ### What made the difference
 
@@ -31,6 +33,10 @@ Chosen on one half of the questions, checked on the other half.
 | Keywords count three times as much | 81.0% |
 | And a second passage of one document counts less | 87.2% |
 
+The weight was raised to six after the test with 50,000 documents. There it brought about two points, and on the smaller set one or two. The questions used for that choice are among those in the first table, so expect slightly less on new ones.
+
+Finding the candidates took two attempts. Looking up only the rarest words was fast and lost four points at 50,000 documents. Rare words alone plus the next ones in pairs lose nothing and take a sixth of the time of scoring everything.
+
 - **A small vector model alone is weak here:** 68%. A stronger model may deserve more weight: `KG_FABRIC_KEYWORD_WEIGHT`.
 - **Passages of 2,000 characters find as much as 650** (87.3% and 87.2%), with 23,909 passages instead of 63,364.
 - **A reranking model adds about two to three points** on the checked half (`bge-reranker-base` 89.9%, `ms-marco-MiniLM` merged with the first order 90.0%). It is optional.
@@ -38,8 +44,8 @@ Chosen on one half of the questions, checked on the other half.
 ### What does not work
 
 - **Telling whether the answer is there.** No score that we tried separates questions with an answer from questions without one. The check now refuses 5% of the questions that have an answer, and only 25% of those that have none. So `answerable: true` means "these passages are about the question". The agent has to check that they hold the answer.
-- **Questions that need every document on a topic** ("completeness"): 52%.
-- **Questions in quite different words** ("semantic"): 72%, and 60% through `get_context` in the first five passages.
+- **Questions that need every document on a topic** ("completeness"): 56%, and 42% with 50,000 documents.
+- **Questions in quite different words** ("semantic"): 75%, and 56% with 50,000 documents.
 - **Routing a question to the nearest clusters first.** Vector search over everything found 71%. Over the nearest 2% of clusters it found 54%, over 10% it found 67%. Clusters are good for topics, not for leaving documents out.
 
 ## Tables
@@ -48,10 +54,10 @@ Chosen on one half of the questions, checked on the other half.
 
 | First 5 results | Right tables | All tables of a question that needs several, with the join |
 |---|---|---|
-| Search over table descriptions | 78.9% | 3.5% |
-| And the generated ontology | 85.7% | 38.8% |
-| **And the graph** | **98.1%** | **91.7%** |
-| And joins learned from past queries | 97.5% | 92.3% |
+| Search over table descriptions | 78.5% | 3.2% |
+| And the generated ontology | 85.4% | 39.4% |
+| **And the graph** | **98.0%** | **91.3%** |
+| And joins learned from past queries | 97.4% | 92.0% |
 
 Here the graph earns its place: it knows which tables join. Learning from past queries added nothing, because these databases declare their keys.
 
@@ -65,7 +71,7 @@ Here the graph earns its place: it knows which tables join. Learning from past q
 | With tables, before | 93.0% | 59.5% |
 | **With tables, now** | **94.0%** ¹ | **85.3%** ¹ |
 
-¹ Every fourth question: 118 about documents, 252 about tables. On the same questions, tables were at 59.2% before.
+¹ Every fourth question: 118 about documents, 252 about tables. On the same questions, tables were at 59.2% before. Measured with keyword weight 3.
 
 Tables were lost because a catalog page holds only names and never comes first among thousands of documents. They now have a search of their own, and the pack shows their columns and joins.
 
@@ -82,6 +88,4 @@ python examples/enterprise_bench/score.py --bench <EnterpriseRAG-Bench> --ways h
 python examples/enterprise_bench/mixed.py --bench <EnterpriseRAG-Bench> --sql-data <folder>
 ```
 
-## Larger sets
-
-PLACEHOLDER
+All 511,958 documents have not been scored yet.
