@@ -41,7 +41,10 @@ def make_room_for_calls(parallel: int) -> None:
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
-    loop = asyncio.get_running_loop()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # a caller that steps coroutines by hand
     needed = parallel + 8  # some are left for embeddings and other blocking work
     if needed > _threads_of_loop.get(loop, min(32, (os.cpu_count() or 1) + 4)):
         loop.set_default_executor(ThreadPoolExecutor(needed, "kg-fabric"))
