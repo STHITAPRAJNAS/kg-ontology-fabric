@@ -172,6 +172,6 @@ Ten percent of 5,000 pages is an evening's work. Ten percent of a million is not
 
 **Limits to know:**
 
-- One build loads the text of all pages of its knowledge bases into memory. 20,000 pages took 2.6 GB, so 200,000 would need about 25 GB. Build large tenants in parts with `kb_ids`.
-- 200,000 pages in one build have not been tested. Search has been, with [512,000 documents](./retrieval_results.md).
+- A build of 200,000 pages took [4.5 GB of memory](./scale_results.md#memory-with-200000-pages) with a stand-in LLM. More pages in one build have not been tested. Build larger tenants in parts with `kb_ids`.
+- Search has been tested with [512,000 documents](./retrieval_results.md).
 - A definition is compared with those of other knowledge bases only if both are in the same build. Put knowledge bases that share terms together. If a concept also uses pages outside the build, it is left as it is.

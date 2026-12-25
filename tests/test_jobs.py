@@ -367,3 +367,36 @@ async def test_the_heartbeat_goes_on_while_a_build_scores_pages(monkeypatch: pyt
     job = await svc.submit_async_build_job(tenant_id="t", page_selection="scored")
     await _until(svc, job.job_id, DONE)
     assert beats[1] >= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_live_llm", [True, False])
+async def test_the_event_loop_is_free_while_tables_are_read(use_live_llm: bool) -> None:
+    """Tables need no LLM. 800 of them in one batch once stopped every other request for 37 seconds."""
+    import time
+
+    from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
+    from enterprise_kg_fabric.models import EnterpriseCompiledTBox, VectorChunkRecord
+
+    class Slow(StructuredLLMExtractorAdapter):
+        def extract_from_chunk(self, chunk: Any, tbox: Any, **kw: Any) -> Any:
+            time.sleep(0.05)
+            return chunk.chunk_id
+
+    tables = [VectorChunkRecord(chunk_id=str(i), kb_id="k", doc_id="d", text="t", metadata={"zero_model_parsed": True}) for i in range(10)]
+    longest = 0.0
+
+    async def watch() -> None:
+        nonlocal longest
+        while True:
+            t0 = time.perf_counter()
+            await asyncio.sleep(0.005)
+            longest = max(longest, time.perf_counter() - t0)
+
+    watching = asyncio.create_task(watch())
+    await asyncio.sleep(0.02)
+    llm = Slow(provider="ollama", model_name="fake", use_live_llm=use_live_llm)
+    out = await llm.extract_batch_async(tables, EnterpriseCompiledTBox(), max_concurrency=1)
+    watching.cancel()
+    assert [r for _, r in out] == [str(i) for i in range(10)]
+    assert longest < 0.25, "ten tables take half a second"

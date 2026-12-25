@@ -402,24 +402,29 @@ def page_text(
     return _merge_ordered_chunk_texts(ordered)
 
 
-def _assemble_single_kb_pages(
+def page_id_of(metadata: Mapping[str, Any] | None, doc_id: str, mapping: PageMetadataMapping) -> str:
+    """The page a passage belongs to."""
+    meta = metadata or {}
+    nc = _parse_node_content(meta)
+    nc_meta = nc.get("metadata") if isinstance(nc.get("metadata"), Mapping) else {}
+    raw_pid = _read_mapped_value(meta, nc_meta, mapping, "page_id")
+    return str(raw_pid).strip() if raw_pid is not None and str(raw_pid).strip() else doc_id
+
+
+def iter_pages_with_text(
     kb_id: str,
     kb_chunks: Sequence[VectorChunkRecord],
     registration: VectorKBRegistration | None,
     report: AssemblyReport,
-) -> Iterator[PageRecord]:
+) -> Iterator[tuple[PageRecord, str]]:
+    """The pages of one KB. `kb_chunks` may be a part of the KB if it holds whole pages."""
     mapping = registration.page_mapping if registration is not None else PageMetadataMapping()
     reg_domain = normalize_domain_path(registration.domain_tag) if registration is not None else ""
 
     by_page_id: dict[str, list[VectorChunkRecord]] = {}
     for chk in kb_chunks:
         report.chunks_inspected += 1
-        meta = chk.metadata or {}
-        nc = _parse_node_content(meta)
-        nc_meta = nc.get("metadata") if isinstance(nc.get("metadata"), Mapping) else {}
-        raw_pid = _read_mapped_value(meta, nc_meta, mapping, "page_id")
-        pid = str(raw_pid).strip() if raw_pid is not None and str(raw_pid).strip() else chk.doc_id
-        by_page_id.setdefault(pid, []).append(chk)
+        by_page_id.setdefault(page_id_of(chk.metadata, chk.doc_id, mapping), []).append(chk)
 
     for pid, p_chunks in by_page_id.items():
         merged_acls = combine_acls([c.acl_groups for c in p_chunks])
@@ -490,7 +495,7 @@ def _assemble_single_kb_pages(
             order_reliable=reliable,
         )
         report.pages_assembled += 1
-        yield rec
+        yield rec, assembled_txt
 
 
 def iter_assembled_pages(
@@ -503,7 +508,8 @@ def iter_assembled_pages(
     regs = registrations or {}
     for kb_id, kb_chunks in chunks_by_kb.items():
         chunk_seq = kb_chunks if isinstance(kb_chunks, Sequence) else list(kb_chunks)
-        yield from _assemble_single_kb_pages(kb_id, chunk_seq, regs.get(kb_id), rep)
+        for page, _ in iter_pages_with_text(kb_id, chunk_seq, regs.get(kb_id), rep):
+            yield page
 
 
 def assemble_pages(

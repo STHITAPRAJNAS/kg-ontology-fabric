@@ -289,6 +289,10 @@ class JobService:
         )
 
     async def _run_build(self, job: SyncJobRecord) -> KGGraphBuildReport:
+        with self.ing.keep_pages(job.tenant_id):
+            return await self._run_batches(job)
+
+    async def _run_batches(self, job: SyncJobRecord) -> KGGraphBuildReport:
         params = dict(job.params)
         incremental = bool(params.pop("incremental", True))
         limit = params.pop("llm_budget", None)

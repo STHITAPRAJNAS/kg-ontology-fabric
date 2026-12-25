@@ -33,10 +33,38 @@ Measured on 2026-12-23. The pipeline is described in [`how_the_app_works.md`](./
 | p95 time to find evidence, concept question | 1.2 s | 0.33 s | 0.40 s |
 | p95, fact question | 1.8 s | 0.42 s | 0.98 s |
 | p95, relationship question | 2.5 s | 0.74 s | 0.92 s |
-| Peak memory of the build | 4 GB | 0.4 GB | 2.6 GB |
+| Peak memory of the build, before the change below | 4 GB | 0.4 GB | 2.6 GB |
 | First build, stand-in LLM |  | 18 s | 187 s |
 
-Tier L (200,000 pages) was **not run**. Memory grows with the number of pages, because the concept step loads the text of a whole tenant. At this rate L would need about 25 GB, well over its 4 GB target. Until that step reads in parts, split a tenant of that size or give the build pod the memory.
+Tier L (200,000 pages) was **not run**. Its size was tested with longer pages instead, see the next section.
+
+## Memory with 200,000 pages
+
+Measured on 2026-12-25. A build used to hold the text and the vectors of all pages. Now it reads pages in parts and keeps about 5 KB for each, however long it is. Texts are loaded only for the pages that were picked and for possible copies.
+
+The generated pages of the tiers are short. These have about 5 KB of text in four passages, like real ones (`generate_long_pages.py`), in 40 knowledge bases. About 1.5 GB of every number is the program with its language model for personal data.
+
+**Reading, comparing, scoring and picking pages**
+
+| Pages | Peak before | Peak now | Time before | Time now | Same pages picked |
+|---|---|---|---|---|---|
+| 5,722 real ones ([test company](./retrieval_results.md)) | 3.1 GB | 1.5 GB | 86 s | 26 s | Yes |
+| 19,806 | 5.6 GB | 1.7 GB | 152 s | 66 s | Yes |
+| 49,511 | not run, about 12 GB | 1.8 GB | | 3 minutes | not compared |
+| 198,053 | not run, about 43 GB | 3.0 GB | | 12 minutes | not compared |
+
+"Same" means that status, score, reasons and copies of every page are equal. "About" is calculated from the 19,806 pages. Other programs used the computer at the same time, so times are rough.
+
+**A whole build of 198,053 pages**, stand-in LLM, 19,806 pages picked, 17,912 concepts, 4,000 passages in five batches: **4.5 GB** of private memory at the peak, of which 2.0 GB are there before it starts. That is over the 4 GB target. The part above 3.7 GB comes from the concepts, which each batch loads several times.
+
+**What this means for a worker**
+
+- One tenant with 200,000 pages: allow 6 GB.
+- Builds of different tenants in one process add up: 2 GB for the program, and up to 2.5 GB for each tenant of this size. Two of them make about 7 GB. This is calculated from the single build, not measured.
+- A million pages were not tested. Calculated from these numbers, picking pages needs about 9 GB. Build such a tenant in parts with `kb_ids`.
+- For existing tables that are read in place, each build still loads the text of one knowledge base at a time. Each passage is also searched for personal data, 20 to 45 ms for each on this computer.
+- The batches of one job read the pages once. Between two jobs nothing is kept.
+- While many concepts are saved or loaded, the process does not answer other requests: up to 138 seconds with 17,912 concepts. A job that is silent for 45 seconds can be taken for lost. Run builds of this size in a worker of their own and raise `job_stale_timeout_sec`.
 
 ## Failures (tier S)
 
@@ -139,6 +167,7 @@ The questions were made from the planted facts, and qwen3:8b wrote and marked th
 python examples/scale/run_scale.py --tier S --seed 23 --admin-dsn postgresql://... --neo4j bolt://...
 python examples/scale/run_failures.py --tier S --admin-dsn postgresql://... --neo4j bolt://... --restart-pg "docker restart ..." --restart-neo4j "docker restart ..."
 python examples/score_claim_checker.py --provider ollama --model qwen3:8b
+python examples/scale/generate_long_pages.py --dsn postgresql://.../sc_pages --tenant big --pages 200000
 ```
 
 Use a database server made for the test. The scripts create and drop databases.

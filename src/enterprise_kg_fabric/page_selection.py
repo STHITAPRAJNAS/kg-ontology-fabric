@@ -40,6 +40,8 @@ class PageSelection(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
+_SELECTION_FIELDS = set(PageSelection.model_fields)
+
 # Words that say what a page is, not what it is about
 _FORM_WORDS = frozenset(
     "a an and definition for glossary guide how kpi metric of overview page policy procedure "
@@ -260,6 +262,7 @@ def select_pages(
 
     # 5. Materialize deterministic PageSelection records
     out: list[PageSelection] = []
+    now = utc_now_iso()
     for sc in ordered_scores:
         ckey = (sc.kb_id, sc.page_id)
         prec = page_lookup.get(ckey)
@@ -281,7 +284,9 @@ def select_pages(
             reasons.append("deferred past selection quota")
 
         out.append(
-            PageSelection(
+            # Not checked again, and one set of field names for all: half the time and memory
+            PageSelection.model_construct(
+                _SELECTION_FIELDS,
                 tenant_id=prec.tenant_id if prec is not None else "enterprise_default",
                 kb_id=sc.kb_id,
                 page_id=sc.page_id,
@@ -301,6 +306,7 @@ def select_pages(
                 page_version=prec.version if prec is not None else "",
                 content_sha256=prec.content_sha256 if prec is not None else "",
                 acl_groups=list(prec.acl_groups) if prec is not None else ["public"],
+                updated_at=now,
             )
         )
     return out

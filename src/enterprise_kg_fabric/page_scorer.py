@@ -5,11 +5,15 @@ import hashlib
 import io
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
+from itertools import accumulate
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from datasketch import MinHash
 from pydantic import BaseModel, Field
 
@@ -159,6 +163,10 @@ _MERSENNE_61 = (1 << 61) - 1
 _MINHASH_NUM_PERMS = 64
 _MINHASH_BANDS = 16
 _MINHASH_ROWS_PER_BAND = 4
+_ANCHORS_PER_BUCKET = 8
+# Two texts with 85% of their shingles in common agree in about 54 of the 64 places of the signature.
+# 32 or fewer happens once in ten billion such pairs, so these need no reading.
+_MIN_EQUAL_PLACES = 33
 
 
 class PageKind(str, Enum):
@@ -193,6 +201,9 @@ class PageScore(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     # Distinct callers whose question this page answered when no concept could
     proven_demand: int = 0
+
+
+_SCORE_FIELDS = set(PageScore.model_fields)
 
 
 def _parse_utc(raw: datetime | str | None) -> datetime | None:
@@ -255,7 +266,8 @@ def _has_whole_phrase(haystack_low: str, phrase: str) -> bool:
     or 'ratio' in 'Migration'/'Operations' or 'api' in 'Capital' NEVER false-match.
     """
     clean = phrase.strip().lower()
-    if not clean or not haystack_low:
+    # Plain search first: it rules out nearly every phrase and is many times faster than the pattern
+    if not clean or (clean[:-1] if clean[-1] == "y" else clean) not in haystack_low:
         return False
     pat = _WHOLE_PHRASE_CACHE.get(clean)
     if pat is None:
@@ -426,15 +438,16 @@ def _shingle_hashes(words: Sequence[str], k: int = 5) -> set[int]:
         gram = " ".join(words)
         h = int.from_bytes(hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest(), "big") & _MERSENNE_61
         return {h}
-    out: set[int] = set()
-    for i in range(len(words) - k + 1):
-        gram = " ".join(words[i : i + k])
-        h = int.from_bytes(hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest(), "big") & _MERSENNE_61
-        out.add(h)
-    return out
+    line = " ".join(words).encode("utf-8")
+    ends = list(accumulate(len(w.encode("utf-8")) + 1 for w in words))  # one past the space after each word
+    starts = [0, *ends]
+    digests = b"".join(
+        hashlib.blake2b(line[start : end - 1], digest_size=8).digest() for start, end in zip(starts, ends[k - 1 :])
+    )
+    return set((np.frombuffer(digests, dtype=">u8") & np.uint64(_MERSENNE_61)).tolist())
 
 
-def _minhash_signature(shingles: set[int]) -> tuple[int, ...]:
+def _minhash_signature(shingles: Iterable[int]) -> tuple[int, ...]:
     sketch = MinHash(num_perm=_MINHASH_NUM_PERMS, seed=1, hashfunc=lambda h: h & 0xFFFFFFFF)
     if shingles:
         sketch.update_batch(sorted(shingles))
@@ -452,95 +465,165 @@ def _conflict_fingerprint(words: Sequence[str], raw_text: str) -> tuple[frozense
     return nums, pols
 
 
-def _find_near_duplicates(
-    pages: Sequence[PageRecord],
-    words_per_page: Sequence[list[str]],
-    raw_texts: Sequence[str],
-    authority_vals: Sequence[float | None],
-    updated_dts: Sequence[datetime | None],
-) -> dict[int, int]:
+@dataclass(frozen=True, slots=True)
+class PageFacts:
+    """All that scoring needs to know about the text of a page. Under 1 KB, however long the page is."""
+
+    kind: PageKind
+    kind_reason: str
+    concept: float
+    concept_reason: str
+    text_hash: bytes  # of the words, without case and punctuation
+    signature: bytes  # MinHash, empty for a page without words
+    conflict: bytes  # stands for the numbers and words like "not"
+
+
+def _body_words(page: PageRecord, text: str) -> list[str]:
+    return _WORD_RE.findall((text if text.strip() else f"{page.title} {text}").lower())
+
+
+def page_shingles(page: PageRecord, text: str) -> np.ndarray:
+    """Hashes of all runs of five words, sorted. Eight bytes for each word of the page."""
+    return np.array(sorted(_shingle_hashes(_body_words(page, text))), dtype=np.uint64)
+
+
+def read_page(page: PageRecord, text: str) -> tuple[PageFacts, np.ndarray]:
+    """The facts to keep, and the shingles, which are as long as the text."""
+    kind, kind_reason = _classify_page(page, text, _WORD_RE.findall(f"{page.title} {text}".lower()))
+    concept, concept_reason = _compute_concept_signal(page, text)
+    words = _body_words(page, text)
+    numbers, polarity = _conflict_fingerprint(words, text)
+    shingles = page_shingles(page, text)
+    signature = np.array(_minhash_signature(shingles.tolist()), dtype=np.uint32).tobytes() if words else b""
+    facts = PageFacts(
+        kind=kind,
+        kind_reason=kind_reason,
+        concept=concept,
+        concept_reason=concept_reason,
+        text_hash=hashlib.sha256(" ".join(words).encode("utf-8")).digest(),
+        signature=signature,
+        conflict=hashlib.sha256(repr((sorted(numbers), sorted(polarity))).encode("utf-8")).digest()[:16],
+    )
+    return facts, shingles
+
+
+def _codes(keys: Iterable[Any]) -> np.ndarray:
+    """The same small number for the same key."""
+    seen: dict[Any, int] = {}
+    return np.array([seen.setdefault(k, len(seen)) for k in keys], dtype=np.uint64)
+
+
+def _pairs_in_buckets(high: np.ndarray, low: np.ndarray) -> np.ndarray:
     """
-    Banded 64-permutation 5-shingle MinHash + exact normalized hash deduplication (Jaccard >= 0.85).
-    Returns `{loser_idx: winner_idx}` keeping higher authority first, then newer `updated_at`.
+    Pairs of positions whose (high, low) keys are equal, as `first << 32 | second`. In each bucket only
+    the first eight are compared with the rest, so that thousands of copies of one template stay cheap.
     """
-    n = len(pages)
-    if n <= 1:
-        return {}
+    order = np.lexsort((low, high))
+    high, low = high[order], low[order]
+    first = np.ones(len(order), dtype=bool)
+    first[1:] = (high[1:] != high[:-1]) | (low[1:] != low[:-1])
+    start = np.maximum.accumulate(np.where(first, np.arange(len(order)), 0))
+    place = np.arange(len(order)) - start
+    found = []
+    for anchor in range(_ANCHORS_PER_BUCKET):
+        later = np.flatnonzero(place > anchor)
+        found.append(order[start[later] + anchor].astype(np.uint64) << np.uint64(32) | order[later].astype(np.uint64))
+    return np.concatenate(found)
 
-    norm_hashes: list[str] = [
-        hashlib.sha256(" ".join(words).encode("utf-8")).hexdigest() for words in words_per_page
-    ]
-    shingles_list: list[set[int]] = [_shingle_hashes(words, k=5) for words in words_per_page]
-    conflict_fps = [_conflict_fingerprint(words_per_page[i], raw_texts[i]) for i in range(n)]
-    acl_keys = [
-        tuple(sorted({g.strip().lower() for g in p.acl_groups if g.strip()})) for p in pages
-    ]
 
-    # Rank pages by canonical preference: higher authority -> newer timestamp -> deterministic ID
-    epoch_zero = datetime(1970, 1, 1, tzinfo=timezone.utc)
+class NearCopies:
+    """
+    Finds pages with almost the same text: 64-permutation MinHash over 5-word shingles in 16 bands, then
+    the exact share of common shingles (Jaccard >= 0.85). Of two copies the one with higher authority
+    stays, then the newer one.
 
-    def _pref_key(i: int) -> tuple[float, float, str, str]:
-        auth = authority_vals[i] if authority_vals[i] is not None else -1.0
-        ts = (updated_dts[i] or epoch_zero).timestamp()
-        return (auth, ts, pages[i].kb_id, pages[i].page_id)
+    The exact share needs the shingles of the few pages that look alike. Take the `batches()` one by one
+    and `decide` each, with the shingles of its pages, before the next. `found` maps a copy to the page
+    that stays.
+    """
 
-    # Sort indices from highest-preference winner to lowest
-    ranked_indices = sorted(range(n), key=lambda i: (-_pref_key(i)[0], -_pref_key(i)[1], pages[i].kb_id, pages[i].page_id))
-    rank_pos = {idx: pos for pos, idx in enumerate(ranked_indices)}
+    def __init__(self, pages: Sequence[PageRecord], facts: Sequence[PageFacts]) -> None:
+        self.found: dict[int, int] = {}
 
-    exact_buckets: dict[str, list[int]] = {}
-    band_buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
-    for i in ranked_indices:
-        if not words_per_page[i]:
-            continue
-        exact_buckets.setdefault(norm_hashes[i], []).append(i)
-        sig = _minhash_signature(shingles_list[i])
-        for b in range(_MINHASH_BANDS):
-            start = b * _MINHASH_ROWS_PER_BAND
-            band_key = (b, sig[start : start + _MINHASH_ROWS_PER_BAND])
-            band_buckets.setdefault(band_key, []).append(i)
+        def preference(i: int) -> tuple[float, float, str, str]:
+            authority = _compute_authority_signal(pages[i])[0]
+            updated = _parse_utc(pages[i].updated_at)
+            return (
+                -(authority if authority is not None else -1.0),
+                -(updated.timestamp() if updated else 0.0),
+                pages[i].kb_id,
+                pages[i].page_id,
+            )
 
-    candidate_pairs: set[tuple[int, int]] = set()
-    for bucket in (*exact_buckets.values(), *band_buckets.values()):
-        if len(bucket) < 2:
-            continue
-        # Within a bucket, compare members against the top few higher-ranked candidates
-        # (avoids quadratic blowup even on giant identical-template buckets!)
-        anchors = bucket[:8]
-        for wi in anchors:
-            for li in bucket:
-                if rank_pos[wi] < rank_pos[li]:
-                    candidate_pairs.add((wi, li))
+        # From here on a page is its place in this list. The better one of a pair comes first.
+        self._ranked = sorted((i for i in range(len(pages)) if facts[i].signature), key=preference)
+        self._texts = _codes(facts[i].text_hash for i in self._ranked)
+        self._pairs = np.empty(0, dtype=np.uint64)
+        if len(self._ranked) < 2:
+            return
+        # Never across different readers, nor when a number or a word like "not" differs
+        readers = _codes(
+            tuple(sorted({g.strip().lower() for g in pages[i].acl_groups if g.strip()})) for i in self._ranked
+        )
+        conflicts = _codes(facts[i].conflict for i in self._ranked)
+        signatures = np.frombuffer(b"".join(facts[i].signature for i in self._ranked), dtype=np.uint32)
+        signatures = signatures.reshape(len(self._ranked), _MINHASH_NUM_PERMS)
+        # Two rows of a band in one number, so a band is two numbers
+        halves = signatures.reshape(len(self._ranked), -1, 2).astype(np.uint64)
+        halves = halves[:, :, 0] << np.uint64(32) | halves[:, :, 1]
+        step = _MINHASH_ROWS_PER_BAND // 2
+        keys = [(self._texts, np.zeros_like(self._texts))]
+        keys += [(halves[:, b * step], halves[:, b * step + 1]) for b in range(_MINHASH_BANDS)]
+        for high, low in keys:
+            pairs = _pairs_in_buckets(high, low)
+            a, b = (pairs >> np.uint64(32)).astype(np.int64), (pairs & np.uint64(0xFFFFFFFF)).astype(np.int64)
+            possible = np.flatnonzero((readers[a] == readers[b]) & (conflicts[a] == conflicts[b]))
+            for some in np.array_split(possible, len(possible) // 100_000 + 1):
+                equal = np.count_nonzero(signatures[a[some]] == signatures[b[some]], axis=1)
+                self._pairs = np.union1d(self._pairs, pairs[some[equal >= _MIN_EQUAL_PLACES]])
 
-    duplicate_of_idx: dict[int, int] = {}
-    for wi, li in sorted(candidate_pairs, key=lambda pair: (rank_pos[pair[0]], rank_pos[pair[1]])):
-        if li in duplicate_of_idx or wi in duplicate_of_idx:
-            continue
-        # Never deduplicate across different ACL visibility scopes!
-        if acl_keys[wi] != acl_keys[li]:
-            continue
-        # Never collapse pages whose numbers or negation/polarity words differ!
-        if conflict_fps[wi] != conflict_fps[li]:
-            continue
-        if norm_hashes[wi] == norm_hashes[li]:
-            duplicate_of_idx[li] = wi
-            continue
-        s_w = shingles_list[wi]
-        s_l = shingles_list[li]
-        union_sz = len(s_w | s_l)
-        if union_sz == 0:
-            continue
-        jacc = len(s_w & s_l) / union_sz
-        if jacc >= 0.85:
-            duplicate_of_idx[li] = wi
+    def batches(self, pages_at_once: int = 500) -> Iterator[list[tuple[int, int]]]:
+        """Pairs still to be decided, best pages first. A batch needs the shingles of about `pages_at_once` pages."""
+        batch: list[tuple[int, int]] = []
+        pages: set[int] = set()
+        for pair in self._pairs:
+            keep, copy = int(pair) >> 32, int(pair) & 0xFFFFFFFF
+            if self._ranked[keep] in self.found or self._ranked[copy] in self.found:
+                continue
+            batch.append((keep, copy))
+            if self._texts[keep] != self._texts[copy]:
+                pages |= {keep, copy}
+            if len(pages) >= pages_at_once:
+                yield batch
+                batch, pages = [], set()
+        if batch:
+            yield batch
 
-    return duplicate_of_idx
+    def pages_needed(self, batch: Sequence[tuple[int, int]]) -> list[int]:
+        return sorted({self._ranked[i] for a, b in batch if self._texts[a] != self._texts[b] for i in (a, b)})
+
+    def decide(self, batch: Sequence[tuple[int, int]], shingles: Mapping[int, np.ndarray]) -> None:
+        """A page without shingles, because it changed a moment ago, is not a copy in this build."""
+        for a, b in batch:
+            keep, copy = self._ranked[a], self._ranked[b]
+            if keep in self.found or copy in self.found:
+                continue
+            if self._texts[a] != self._texts[b]:
+                if keep not in shingles or copy not in shingles:
+                    continue
+                one, two = shingles[keep], shingles[copy]
+                common = len(np.intersect1d(one, two, assume_unique=True))
+                if common / (len(one) + len(two) - common) < 0.85:
+                    continue
+            self.found[copy] = keep
 
 
 def score_pages(
     pages: Sequence[PageRecord],
-    texts: Mapping[str, str] | Sequence[str],
+    texts: Mapping[str, str] | Sequence[str] = (),
     *,
+    facts: Sequence[PageFacts] | None = None,
+    copies: Mapping[int, int] | None = None,
     demand_questions: Sequence[str] = (),
     weights: ScoreWeights | None = None,
     now: datetime | str | None = None,
@@ -554,6 +637,9 @@ def score_pages(
     (e.g. absent `view_count` or `inbound_links`) never masquerades as zero usage.
     `demand_pages` holds pages whose raw text answered real questions that no concept could, with
     the number of distinct callers. Such a page gets full demand.
+
+    Too many pages to hold their texts? Give both the `facts` of each page (`read_page`) and the `copies`
+    found by `NearCopies` instead.
     """
     if not pages:
         return []
@@ -561,22 +647,24 @@ def score_pages(
     now_dt = _parse_utc(now) or datetime.now(timezone.utc)
     embedder = embedding_provider or SemanticFeatureHashEmbeddingProvider(default_dim=256)
 
-    raw_texts = [_lookup_page_text(i, p, texts) for i, p in enumerate(pages)]
-    words_per_page = [_WORD_RE.findall(f"{p.title} {txt}".lower()) for p, txt in zip(pages, raw_texts)]
-    body_words_per_page = [
-        (_WORD_RE.findall(txt.lower()) if txt.strip() else words_per_page[idx])
-        for idx, txt in enumerate(raw_texts)
-    ]
-
-    # Embed every page once as `title + first 500 characters` in the unified service vector space
-    embed_inputs = [f"{p.title}\n{txt[:500]}".strip() for p, txt in zip(pages, raw_texts)]
-    p_vecs = embedder.embed_batch(embed_inputs)
-    if page_embeddings is not None:
-        for p, vec in zip(pages, p_vecs):
-            page_embeddings[(p.kb_id, p.page_id)] = vec
-
     clean_questions = [str(q).strip() for q in demand_questions if str(q).strip()]
     q_vecs = embedder.embed_batch(clean_questions) if clean_questions else []
+    p_vecs: list[list[float]] = []
+    if q_vecs or page_embeddings is not None:
+        # Embed every page once as `title + first 500 characters` in the unified service vector space
+        p_vecs = embedder.embed_batch(
+            [f"{p.title}\n{_lookup_page_text(i, p, texts)[:500]}".strip() for i, p in enumerate(pages)]
+        )
+        if page_embeddings is not None:
+            for p, vec in zip(pages, p_vecs):
+                page_embeddings[(p.kb_id, p.page_id)] = vec
+    if facts is None or copies is None:
+        read = [read_page(p, _lookup_page_text(i, p, texts)) for i, p in enumerate(pages)]
+        facts = [f for f, _ in read]
+        near = NearCopies(pages, facts)
+        for batch in near.batches():
+            near.decide(batch, {i: read[i][1] for i in near.pages_needed(batch)})
+        copies = near.found
 
     # Domain-scoped p95 denominators for `links` and `usage`
     links_by_dom: dict[str, list[int]] = {}
@@ -612,15 +700,9 @@ def score_pages(
         authority_reasons.append(a_reason)
         updated_dts.append(_parse_utc(p.updated_at))
 
-    dup_map = _find_near_duplicates(
-        pages, body_words_per_page, raw_texts, authority_vals, updated_dts
-    )
-
     scored: list[PageScore] = []
     for i, p in enumerate(pages):
-        txt = raw_texts[i]
-        words = words_per_page[i]
-        kind, kind_reason = _classify_page(p, txt, words)
+        kind, kind_reason = facts[i].kind, facts[i].kind_reason
 
         signals: dict[str, float] = {}
         missing: list[str] = []
@@ -643,7 +725,7 @@ def score_pages(
             missing.append("demand")
 
         # 2. concept (0.25)
-        c_sig, c_reason = _compute_concept_signal(p, txt)
+        c_sig, c_reason = facts[i].concept, facts[i].concept_reason
         signals["concept"] = round(c_sig, 4)
         if c_reason:
             reasons.append(c_reason)
@@ -699,8 +781,8 @@ def score_pages(
 
         # 7. duplication (-0.50)
         dup_of: str | None = None
-        if i in dup_map:
-            winner = pages[dup_map[i]]
+        if i in copies:
+            winner = pages[copies[i]]
             dup_of = winner.page_id if winner.kb_id == p.kb_id else f"{winner.kb_id}:{winner.page_id}"
             signals["duplication"] = 1.0
             reasons.append(f"near-duplicate of {dup_of}")
@@ -724,7 +806,9 @@ def score_pages(
         final_score = 0.0 if kind == PageKind.SKIP else max(0.0, min(1.0, pos_rescaled + penalty))
 
         scored.append(
-            PageScore(
+            # Not checked again, and one set of field names for all: half the time and memory
+            PageScore.model_construct(
+                _SCORE_FIELDS,
                 page_id=p.page_id,
                 kb_id=p.kb_id,
                 kind=kind,
