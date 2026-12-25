@@ -15,6 +15,9 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - An exported concept links to the catalog tables that its source pages name (`resource` and `describes_asset`).
 - **A build no longer holds the text of all pages.** Picking pages among 200,000 takes 3 GB instead of an estimated 43 GB, and picks the same ones. The batches of a job read the pages once. A page that changes while it is scored waits for the next build. Limits: [`docs/scale_results.md`](docs/scale_results.md#memory-with-200000-pages).
 
+### Added: ontology-anything as an optional extractor (2026-12-24)
+`KG_FABRIC_EXTRACTOR=ontology_anything` lets this open source service read the passages. Off by default. All checks stay in this app. [How to switch it on, and its limits](docs/usage_and_eks_deployment_guide.md#d-optional-extractor-ontology-anything).
+
 ### Added: the ontology as reviewed files (2026-12-23)
 Guide: [`docs/ontology_as_files.md`](docs/ontology_as_files.md).
 

@@ -1,0 +1,60 @@
+# The app with the optional extractor ontology-anything, and the Ollama that runs on this computer.
+# Guide: docs/usage_and_eks_deployment_guide.md, section 5D
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ontology-anything.yml --profile app up -d --build
+#
+# Needs Docker Compose 2.23 or newer, and `ollama pull qwen3:8b`. On Linux, Ollama must also listen on
+# the Docker network (OLLAMA_HOST=0.0.0.0, with a firewall in front of it).
+services:
+  ontology-anything:
+    profiles: ["app"]
+    build:
+      context: https://github.com/gogoymh/ontology-anything.git#83b10846861e24be0509236d3d77581564ea3875
+    image: ontology-anything:83b10846
+    # It has no login of its own, so no port is published: only the containers of this file reach it.
+    environment:
+      ONTOLOGY_CONFIG: /etc/ontology-anything.toml
+    configs:
+      - source: ontology-anything
+        target: /etc/ontology-anything.toml
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kg-fabric-api:
+    depends_on:
+      ontology-anything:
+        condition: service_healthy
+    environment:
+      KG_FABRIC_EXTRACTOR: ontology_anything
+      KG_FABRIC_ONTOLOGY_ANYTHING_URL: http://ontology-anything:8080
+      # The app's own LLM still checks every fact and writes the concepts
+      KG_FABRIC_USE_LIVE_LLM: "true"
+      KG_FABRIC_LLM_PROVIDER: ollama
+      KG_FABRIC_LLM_MODEL: ${KG_FABRIC_LLM_MODEL:-qwen3:8b}
+      KG_FABRIC_OLLAMA_URL: ${KG_FABRIC_OLLAMA_URL:-http://host.docker.internal:11434}
+      # The same as num_ctx below. With two sizes, Ollama loads the model again at every change of caller.
+      KG_FABRIC_OLLAMA_NUM_CTX: ${KG_FABRIC_OLLAMA_NUM_CTX:-16384}
+      KG_FABRIC_LLM_CONCURRENCY: ${KG_FABRIC_LLM_CONCURRENCY:-2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+configs:
+  ontology-anything:
+    content: |
+      [provider]
+      default_provider = "local"
+
+      [[providers]]
+      name = "local"
+      kind = "ollama"
+      base_url = "${KG_FABRIC_OLLAMA_URL:-http://host.docker.internal:11434}"
+      text_model = "${KG_FABRIC_LLM_MODEL:-qwen3:8b}"
+      think = false
+      num_ctx = ${KG_FABRIC_OLLAMA_NUM_CTX:-16384}
+      max_output_tokens = 8192
+      timeout_secs = 120

@@ -424,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.offline:
             os.environ["KG_FABRIC_USE_LIVE_LLM"] = "false"
+            os.environ["KG_FABRIC_EXTRACTOR"] = "builtin"
             os.environ.setdefault("KG_FABRIC_EMBEDDING_PROVIDER", "hash")
 
         # Stateless in-memory service (no Postgres/Neo4j required for `kg-fabric extract`!)

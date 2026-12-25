@@ -151,6 +151,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_ONTOLOGY_SOURCE` | `builds` (default) or `files` | With `files`, a class or relation that a build finds waits until its ontology file is approved. See [Writing the ontology as OKF files](./ontology_as_files.md) |
 | `KG_FABRIC_PROMOTION_POLICY` / `KG_FABRIC_RETRIEVAL_POLICY` | Paths to YAML files | Rules for what enters the graph and OKF, and the evidence thresholds |
 | `KG_FABRIC_USE_LIVE_LLM` | `false` (default) · `true` | Enables concurrent structured LLM extraction (`KG_FABRIC_LLM_PROVIDER=ollama\|anthropic\|gemini\|openai\|bedrock`) & synthesis |
+| `KG_FABRIC_EXTRACTOR` / `KG_FABRIC_ONTOLOGY_ANYTHING_URL` | `builtin` (default) or `ontology_anything` / private address | Which tool reads facts out of passages. See [section D](#d-optional-extractor-ontology-anything) |
 | `KG_FABRIC_AUTH_MODE` | `none` (loopback only) · `api_key` · `jwt` · `custom` | Pure-ASGI authentication mode (unknown values fail closed) |
 | `KG_FABRIC_JWT_SECRET` / `KG_FABRIC_JWKS_URL` | `>=32B` HS256 secret **or** OIDC JWKS URL + `ISSUER` + `AUDIENCE` | Tenant-scoped & platform-admin JWT verification |
 | `KG_FABRIC_ALLOWED_LEGACY_TABLES` | Comma-separated `schema.table` globs (`public.legacy_*`) | Fail-closed allowlist required before reading physical `EXISTING_PGVECTOR_KB` tables |
@@ -189,6 +190,42 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
 curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/v1/metrics?tenant_id=acme"
 curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/metrics"
 ```
+
+### D. Optional Extractor: ontology-anything
+
+[ontology-anything](https://github.com/gogoymh/ontology-anything) is an open source tool in Rust that reads facts out of text with an LLM. You can use it instead of the built-in extractor. It is off by default. Only the step that reads a passage changes. Everything it finds then goes through the usual checks: the exact quote, the direction, the approved relations, the permissions of the passage, and the held list.
+
+**When to choose it.** If it finds more facts in your own pages than the built-in extractor. In [our test on short sentences](./competitor_results.md) it found slightly more true facts and let more false ones through, before the checks of this app. Try both on a sample. Stay with the built-in extractor if you want one service less.
+
+**Switch it on**
+
+```bash
+KG_FABRIC_EXTRACTOR=ontology_anything
+KG_FABRIC_ONTOLOGY_ANYTHING_URL=http://ontology-anything:8080
+KG_FABRIC_USE_LIVE_LLM=true                      # the app's own LLM checks the facts
+# KG_FABRIC_ONTOLOGY_ANYTHING_TIMEOUT_SEC=300    # for one passage
+```
+
+A full example with a local Ollama, pinned to commit `83b10846`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ontology-anything.yml --profile app up -d --build
+```
+
+Pages that were read before are not read again. To read them with the new extractor, also change `KG_FABRIC_EXTRACTION_VERSION`.
+
+**Where the text goes.** Passages, their section titles and the names in your ontology go to this one address. The app takes the address only from its own settings, never from a request. It refuses a public address, ignores proxy settings and follows no redirects. From there the text goes to the model that *you* set in the service. Without a config file that is OpenRouter, a cloud service, so set a local model as the example does. The service has no login: do not publish its port. It keeps its latest answers in memory until it restarts.
+
+**Limits**
+
+- If the service is down, too slow, or gives half an answer, the passage counts as failed and the next build reads it again. One case cannot be seen from outside: the service asks its model a second time for missed relations, and if that call fails it only says so in its own log.
+- The service reports its LLM calls after it made them, often two for a passage. They count against `KG_FABRIC_LLM_BUDGET_MAX_CALLS`, but the last passages of a build can go a little over the limit. Calls that failed are not reported.
+- If both use the same model in one Ollama, give both the same context window (`KG_FABRIC_OLLAMA_NUM_CTX` here, `num_ctx` there). With two sizes, Ollama loads the model again each time the other one calls. The compose example sets both.
+- It gets approved classes and relations only, at most 36 relations per passage, those closest to the text. It cannot propose new ones.
+- A relation there has one class at each end. If yours allows several, it is told so in words only.
+- Facts that it held itself appear in the held list with a reason that starts with `ONTOLOGY_ANYTHING:`. Entities and single values that it held are not shown.
+
+**Licence.** Apache-2.0. It runs as a separate service, and none of its code is in this project.
 
 ---
 

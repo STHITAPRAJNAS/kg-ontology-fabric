@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 import logging
 import os
 import re
@@ -155,9 +156,12 @@ class StructuredLLMExtractorAdapter:
         ollama_timeout_sec: float = 120.0,
         default_verifier_mode: str | None = None,
         claim_checker: ClaimChecker | None = None,
+        extraction_service: Any | None = None,
     ):
         self.provider = provider
         self.claim_checker = claim_checker
+        # Reads passages in place of the LLM call (see ontology_anything.py). All checks stay here.
+        self.extraction_service = extraction_service
         self.default_verifier_mode = (
             default_verifier_mode or os.environ.get("KG_FABRIC_VERIFIER_MODE", "exact")
         ).strip().lower() or "exact"
@@ -205,6 +209,13 @@ class StructuredLLMExtractorAdapter:
         if self.provider == "bedrock":
             return f"aws_bedrock:{self.model_name}"
         return "deterministic_llamaindex_extractor"
+
+    @property
+    def extraction_backend(self) -> str:
+        """What reads the passages: the optional service, or the LLM that also does everything else."""
+        if self.use_live_llm and self.extraction_service is not None:
+            return str(self.extraction_service.name)
+        return self.active_backend
 
     @classmethod
     def extract_nary_qualifiers(cls, text: str) -> dict[str, Any]:
@@ -546,7 +557,11 @@ class StructuredLLMExtractorAdapter:
             return det_only
 
         live_caller = None
-        if self.use_live_llm:
+        breaker = self.circuit_breaker
+        if self.use_live_llm and self.extraction_service is not None:
+            live_caller = partial(self.extraction_service.extract, budget=budget, usage=self.llm_usage)
+            breaker = self.extraction_service.circuit_breaker
+        elif self.use_live_llm:
             if self.provider == "ollama":
                 live_caller = self._call_ollama_structured
             elif self.provider in ("gemini", "auto") and self.api_key:
@@ -562,10 +577,10 @@ class StructuredLLMExtractorAdapter:
                 raise ExtractionUnavailableError(
                     f"Live LLM provider '{self.provider}' is unavailable or missing credentials."
                 )
-            if live_caller is not None and self.circuit_breaker.state == "OPEN":
-                raise ExtractionUnavailableError(
-                    f"Live LLM circuit breaker is OPEN for '{self.active_backend}'."
-                )
+        if live_caller is not None and breaker.state == "OPEN":
+            raise ExtractionUnavailableError(
+                f"Live LLM circuit breaker is OPEN for '{self.extraction_backend}'."
+            )
 
         if live_caller is not None:
             if budget is not None and not budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag):
@@ -574,11 +589,11 @@ class StructuredLLMExtractorAdapter:
                 )
             try:
                 payload = live_caller(chunk, tbox)
-                self.circuit_breaker.record_success()
+                breaker.record_success()
             except Exception as exc:
-                self.circuit_breaker.record_failure()
+                breaker.record_failure()
                 raise ExtractionUnavailableError(
-                    f"Live LLM extraction failed for chunk '{chunk.chunk_id}' ({self.active_backend}): {exc}"
+                    f"Live LLM extraction failed for chunk '{chunk.chunk_id}' ({self.extraction_backend}): {exc}"
                 ) from exc
 
             entities: list[ExtractedEntityMention] = []
@@ -601,6 +616,8 @@ class StructuredLLMExtractorAdapter:
                     allow_dynamic_emergent=allow_dynamic_emergent,
                     is_deterministic=False,
                 )
+                if held_reason := getattr(t, "held_reason", ""):  # the extraction service did not trust it
+                    v_out = replace(v_out, verified=False, hold_reason=held_reason)
                 if not v_out.verified:
                     held_triples.append(
                         verifier.build_held_record(
