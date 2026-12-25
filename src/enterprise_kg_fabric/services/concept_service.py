@@ -6,18 +6,21 @@ from __future__ import annotations
 import asyncio
 import copy
 import uuid
+from collections import deque
 from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from ..acl import combine_acls
 from ..adapters.pgvector_store import PgVectorStorePort
 from ..auth import AuthPrincipal, get_current_principal, principal_is_domain_steward
-from ..call_watch import CallWatch
+from ..call_watch import NO_ANSWER, CallWatch
 from ..concept_matcher import match_concepts
 from ..concept_models import (
     ConceptClaim,
     ConceptConflict,
+    ConceptGroup,
     ConceptRecord,
     ConceptSection,
     VerificationEvent,
@@ -85,6 +88,7 @@ class ConceptService:
         llm_extractor: Any | None = None,
         promotion_policy: PromotionPolicy | None = None,
         concept_writer: ConceptWriter | None = None,
+        llm_concurrency: int = 1,
     ) -> None:
         self.vector_store = vector_store
         self.embedding_provider = embedding_provider
@@ -95,6 +99,7 @@ class ConceptService:
         self.writer = concept_writer or ConceptWriter(llm_extractor=llm_extractor)
         self.queued_splits: dict[str, set[str]] = {}
         self.save_every = 10
+        self.llm_concurrency = max(1, int(llm_concurrency))
         self.progress: dict[str, str] = {}  # what a build of this tenant does now
 
     async def _written_here(self, tenant_id: str) -> list[ConceptRecord]:
@@ -488,9 +493,19 @@ class ConceptService:
         split_stubs_to_delete: list[str] = list(queued_for_tenant)
 
         watch = CallWatch(self.llm_extractor, budget)
-        writer = copy.copy(self.writer)
-        if writer.llm_extractor is not None:
-            writer.llm_extractor = watch.llm_for(writer.llm_extractor)
+
+        def _write_one(
+            grp: ConceptGroup, grp_pages: list[PageRecord]
+        ) -> tuple[ConceptRecord | None, bool, dict[tuple[str, str], str]]:
+            """One concept with a watch of its own, so that concepts written at the same time do not mix up their misses."""
+            own = CallWatch(self.llm_extractor, budget)
+            writer = copy.copy(self.writer)
+            if writer.llm_extractor is not None:
+                writer.llm_extractor = own.llm_for(writer.llm_extractor)
+            before = own.mark()
+            rec = writer.write(grp, page_list, texts, own.budget)
+            own.note(before, [(p.kb_id, p.page_id) for p in grp_pages])
+            return rec, own.mark() == before, own.open_pages
 
         current_ids: set[str] = set()
         home_of_page: dict[tuple[str, str], str] = {}
@@ -547,6 +562,45 @@ class ConceptService:
                 if changed_page_keys is None or any(k in changed_page_keys for t in g.page_ids if (p := pages_by_key.get(t) or pages_by_bare.get(t)) for k in [(p.kb_id, p.page_id)])
             }
 
+            def finish(
+                grp: ConceptGroup,
+                prior: ConceptRecord | None,
+                result: tuple[ConceptRecord | None, bool, dict[tuple[str, str], str]],
+            ) -> None:
+                new_rec, complete, open_pages = result
+                for key, why in open_pages.items():
+                    if why == NO_ANSWER or key not in watch.open_pages:
+                        watch.open_pages[key] = why
+                if not complete:
+                    return  # half a concept must not replace a whole one
+                if new_rec is None or (prior is None and not new_rec.sections):
+                    return
+
+                new_rec.data_refs = table_mentions(
+                    "\n".join(
+                        texts.get(f"{p.kb_id}::{p.page_id}", texts.get(p.page_id, ""))
+                        for tok in grp.page_ids
+                        if (p := pages_by_key.get(tok) or pages_by_bare.get(tok)) is not None and p.order_reliable
+                    )
+                )
+                if prior is not None:
+                    # Task 16 meaning-preservation check: if normalized claims did not change,
+                    # preserve `generated_at`, `status`, and `verified` reviews!
+                    if new_rec.compute_meaning_sha256() == prior.compute_meaning_sha256():
+                        new_rec.generated_at = prior.generated_at
+                        new_rec.verified = list(prior.verified)
+                        new_rec.status = prior.status
+                    else:
+                        # Advance `generated_at` strictly past prior timestamps while retaining review history
+                        new_rec.generated_at = self._next_generated_at(prior)
+                        new_rec.verified = list(prior.verified)
+                        new_rec.status = "draft"
+
+                written.append(new_rec)
+                unwritten.discard(new_rec.concept_id)
+                if len(written) - saved >= self.save_every:
+                    flush()
+
             for n, grp in enumerate(groups, start=1):
                 self.progress[tenant_id] = f"writing concepts, {n} of {len(groups)}"
                 if len(written) - saved >= self.save_every:
@@ -600,37 +654,29 @@ class ConceptService:
                     skipped_unchanged += 1
                     continue
 
-                before = watch.mark()
-                new_rec = writer.write(grp, page_list, texts, watch.budget)
-                watch.note(before, [(p.kb_id, p.page_id) for p in grp_pages])
-                if watch.mark() != before:
-                    continue  # half a concept must not replace a whole one
-                if new_rec is None or (prior is None and not new_rec.sections):
+                if pool is None:
+                    finish(grp, prior, _write_one(grp, grp_pages))
                     continue
+                # Results are taken in the order of the groups, so what is stored does not depend on timing
+                running.append((grp, prior, pool.submit(_write_one, grp, grp_pages)))
+                if len(running) >= 2 * self.llm_concurrency:
+                    g0, p0, fut = running.popleft()
+                    finish(g0, p0, fut.result())
 
-                new_rec.data_refs = table_mentions(
-                    "\n".join(texts.get(f"{p.kb_id}::{p.page_id}", texts.get(p.page_id, "")) for p in grp_pages)
-                )
-                if prior is not None:
-                    # Task 16 meaning-preservation check: if normalized claims did not change,
-                    # preserve `generated_at`, `status`, and `verified` reviews!
-                    if new_rec.compute_meaning_sha256() == prior.compute_meaning_sha256():
-                        new_rec.generated_at = prior.generated_at
-                        new_rec.verified = list(prior.verified)
-                        new_rec.status = prior.status
-                    else:
-                        # Advance `generated_at` strictly past prior timestamps while retaining review history
-                        new_rec.generated_at = self._next_generated_at(prior)
-                        new_rec.verified = list(prior.verified)
-                        new_rec.status = "draft"
-
-                written.append(new_rec)
-                unwritten.discard(new_rec.concept_id)
-
+            while running:
+                g0, p0, fut = running.popleft()
+                finish(g0, p0, fut.result())
             flush()
             return written, conflicts, skipped_unchanged
 
-        written_concepts, detected_conflicts, skipped_cnt = await run_blocking(_match_and_write)
+        live = bool(getattr(self.llm_extractor, "use_live_llm", False))
+        pool = ThreadPoolExecutor(self.llm_concurrency, "concepts") if live and self.llm_concurrency > 1 else None
+        running: deque[tuple[ConceptGroup, ConceptRecord | None, Future[Any]]] = deque()
+        try:
+            written_concepts, detected_conflicts, skipped_cnt = await run_blocking(_match_and_write)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
         written_ids = {c.concept_id for c in written_concepts}
         if written_concepts:
             await self.vector_store.save_concepts(written_concepts)

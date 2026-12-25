@@ -5,6 +5,7 @@ import math
 import os
 import re
 import threading
+import weakref
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Sequence, TypeVar
 
@@ -27,6 +28,24 @@ async def run_blocking(fn: Callable[..., _T], *args: Any) -> _T:
     except RuntimeError:
         return fn(*args)
     return await asyncio.to_thread(fn, *args)
+
+
+_threads_of_loop: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+
+
+def make_room_for_calls(parallel: int) -> None:
+    """
+    `asyncio.to_thread` shares min(32, CPUs + 4) threads. A pod with 2 CPUs would make 6 LLM calls at a
+    time whatever `KG_FABRIC_LLM_CONCURRENCY` says, so the running loop gets a larger pool if needed.
+    """
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    needed = parallel + 8  # some are left for embeddings and other blocking work
+    if needed > _threads_of_loop.get(loop, min(32, (os.cpu_count() or 1) + 4)):
+        loop.set_default_executor(ThreadPoolExecutor(needed, "kg-fabric"))
+        _threads_of_loop[loop] = needed
 
 
 def cosine_similarity(v1: Sequence[float], v2: Sequence[float]) -> float:

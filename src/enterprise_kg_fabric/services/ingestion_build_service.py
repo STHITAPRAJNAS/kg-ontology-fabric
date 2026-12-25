@@ -68,7 +68,7 @@ from ..ontology_inducer import OWLSHACLCompiler
 from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
-from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider, run_blocking
+from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider, make_room_for_calls, run_blocking
 from .job_service import JobService
 from .source_service import SourceService
 from .contracts import (
@@ -2080,6 +2080,7 @@ class GraphIngestionAndBuildService:
                 if "budget" in batch_params or has_varkw:
                     batch_kwargs["budget"] = active_budget
                 self._say(safe_tenant, "extracting facts")
+                make_room_for_calls(self.llm_concurrency)
                 batch_results = await self.kg_extractor.extract_batch_async(**batch_kwargs)
                 for chk, outcome in batch_results:
                     if isinstance(outcome, ExtractionBudgetExhaustedError):

@@ -321,6 +321,7 @@ class EnterpriseKGOntologyService:
             security=self.security,
             llm_extractor=self.kg_extractor,
             promotion_policy=self.ingestion.promotion_policy,
+            llm_concurrency=self.llm_concurrency,
         )
         self.ingestion.bind_concept_service(self.concepts)
         self.ingestion.jobs.handlers["clusters"] = self.query.run_cluster_job
