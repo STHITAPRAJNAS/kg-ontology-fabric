@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import json
 import logging
 import math
@@ -11,7 +12,7 @@ from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Iterable, Sequence
+from typing import Any, AsyncIterator, Iterable, NamedTuple, Sequence
 
 from ..models import (
     SHARED_TENANT_ID,
@@ -72,6 +73,26 @@ _FORBIDDEN_LEGACY_TABLES = {
 
 
 logger = logging.getLogger(__name__)
+
+
+class PassageHead(NamedTuple):
+    """A passage without its text and vector."""
+
+    chunk_id: str
+    doc_id: str
+    metadata: dict[str, Any]
+
+
+class PageState(NamedTuple):
+    """What the last build noted about a page, without the score and its reasons."""
+
+    status: str
+    page_version: str
+    content_sha256: str
+    notes: dict[str, Any]  # "resolved" and "concept_open" of `PageSelection.score_json`, if they are there
+
+
+PAGE_NOTES = ("resolved", "concept_open")
 
 
 @dataclass(frozen=True)
@@ -1436,6 +1457,18 @@ class PgVectorStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def list_page_states(self, tenant_id: str) -> dict[tuple[str, str], PageState]:
+        """For builds, by (kb_id, page_id), whoever may read the pages."""
+        return {
+            (s.kb_id, s.page_id): PageState(
+                (s.status.value if hasattr(s.status, "value") else str(s.status)).upper(),
+                s.page_version,
+                s.content_sha256,
+                {k: s.score_json[k] for k in PAGE_NOTES if k in s.score_json},
+            )
+            for s in await self.list_page_selections(tenant_id, caller_acl_groups=None)
+        }
+
     async def save_concepts(self, concepts: Sequence[Any]) -> int:
         return 0
 
@@ -1558,7 +1591,31 @@ class PgVectorStorePort(ABC):
         limit: int | None = None,
         target_extraction_version: str | None = None,
         doc_ids: Sequence[str] | None = None,
+        with_vectors: bool = True,
     ) -> list[VectorChunkRecord]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def iter_passage_heads(
+        self, kb_id: str, tenant_id: str, batch_size: int = 2000
+    ) -> AsyncIterator[list[PassageHead]]:
+        """All passages of one KB in stored order, without texts and vectors, a batch at a time."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def fetch_passages(
+        self, kb_id: str, tenant_id: str, chunk_ids: Sequence[str], resolve_reference_text: bool = True
+    ) -> list[VectorChunkRecord]:
+        """These passages of one KB with their text and without vectors, in the order asked for."""
+        raise NotImplementedError
+
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
+        """Changes when any text, metadata or permission of the KB changes. None if the store cannot tell."""
+        return None
+
+    @abstractmethod
+    async def list_outdated_chunk_ids(self, kb_id: str, tenant_id: str) -> list[str]:
+        """Passages that facts were taken from and whose text has changed since."""
         raise NotImplementedError
 
     async def fetch_watermarks_for_kb(self, kb_id: str) -> dict[str, KBWatermarkState]:
@@ -2854,6 +2911,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         limit: int | None = None,
         target_extraction_version: str | None = None,
         doc_ids: Sequence[str] | None = None,
+        with_vectors: bool = True,
     ) -> list[VectorChunkRecord]:
         if doc_ids is not None and len(doc_ids) == 0:
             return []
@@ -2883,6 +2941,33 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             ):
                 delta_chunks.append(chk)
         return delta_chunks[:limit] if limit else delta_chunks
+
+    async def iter_passage_heads(  # type: ignore[override]
+        self, kb_id: str, tenant_id: str, batch_size: int = 2000
+    ) -> AsyncIterator[list[PassageHead]]:
+        found = await self.fetch_kb_chunks(kb_id, tenant_id=tenant_id)
+        for i in range(0, len(found), batch_size):
+            yield [PassageHead(c.chunk_id, c.doc_id, c.metadata or {}) for c in found[i : i + batch_size]]
+
+    async def fetch_passages(
+        self, kb_id: str, tenant_id: str, chunk_ids: Sequence[str], resolve_reference_text: bool = True
+    ) -> list[VectorChunkRecord]:
+        table = self._kb_tables.get(kb_id, {})
+        return [c for cid in chunk_ids if (c := table.get(cid)) is not None and c.tenant_id == tenant_id]
+
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
+        seen = hashlib.sha256()
+        for c in await self.fetch_kb_chunks(kb_id, tenant_id=tenant_id):
+            row = [c.chunk_id, c.doc_id, c.domain_tag, c.content_sha256, c.acl_groups, c.metadata]
+            seen.update(json.dumps(row, sort_keys=True, default=str).encode())
+        return seen.hexdigest()
+
+    async def list_outdated_chunk_ids(self, kb_id: str, tenant_id: str) -> list[str]:
+        return [
+            c.chunk_id
+            for c in await self.fetch_kb_chunks(kb_id, tenant_id=tenant_id)
+            if (wm := self._watermarks.get((kb_id, c.chunk_id))) is not None and wm.content_sha256 != c.content_sha256
+        ]
 
     async def iter_kb_vectors(  # type: ignore[override]
         self, kb: VectorKBRegistration, page_size: int = 5000
@@ -4539,15 +4624,19 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     )
                 async with self._scoped_alias_conn(alias, kb_tenant) as conn:
                     rows = await conn.fetch(" UNION ALL ".join(selects), *[ids for _, _, ids in part])
-                by_row = {(r["k"], r["cid"]): r for r in rows}
-                for k, (_, pending, row_ids) in enumerate(part):
-                    for it, rid in zip(pending, row_ids):
-                        src = by_row.get((k, rid))
-                        if src is None:
-                            continue  # deleted at the source since the last sync
-                        it.text = self._scrub(str(src["txt"]))
-                        if with_vectors and src["emb"]:
-                            it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
+
+                def fill(part: Any = part, by_row: Any = {(r["k"], r["cid"]): r for r in rows}) -> None:
+                    for k, (_, pending, row_ids) in enumerate(part):
+                        for it, rid in zip(pending, row_ids):
+                            src = by_row.get((k, rid))
+                            if src is None:
+                                continue  # deleted at the source since the last sync
+                            it.text = self._scrub(str(src["txt"]))
+                            if with_vectors and src["emb"]:
+                                it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
+
+                # In a thread: looking for personal data takes tens of milliseconds for each passage
+                await run_blocking(fill)
 
     async def iter_kb_vectors(  # type: ignore[override]
         self, kb: VectorKBRegistration, page_size: int = 5000
@@ -4733,16 +4822,18 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         limit: int | None = None,
         target_extraction_version: str | None = None,
         doc_ids: Sequence[str] | None = None,
+        with_vectors: bool = True,
     ) -> list[VectorChunkRecord]:
         if doc_ids is not None and len(doc_ids) == 0:
             return []
         doc_list = list(doc_ids) if doc_ids is not None else None
+        vector = "{}canonical_embedding::text" if with_vectors else "NULL::text"
         async with self._scoped_conn(tenant_id or "*") as conn:
             if only_unindexed_or_changed:
                 rows = await conn.fetch(
-                    """
+                    f"""
                     SELECT c.chunk_id, c.kb_id, c.tenant_id, c.domain_tag, c.doc_id,
-                           c.text, c.content_sha256, c.canonical_embedding::text AS emb_txt,
+                           c.text, c.content_sha256, {vector.format("c.")} AS emb_txt,
                            c.section_path, c.acl_groups, c.metadata, c.updated_at
                     FROM unified_rag_chunks c
                     LEFT JOIN kb_ingestion_watermarks w
@@ -4764,9 +4855,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 )
             else:
                 rows = await conn.fetch(
-                    """
+                    f"""
                     SELECT chunk_id, kb_id, tenant_id, domain_tag, doc_id,
-                           text, content_sha256, canonical_embedding::text AS emb_txt,
+                           text, content_sha256, {vector.format("")} AS emb_txt,
                            section_path, acl_groups, metadata, updated_at
                     FROM unified_rag_chunks
                     WHERE kb_id = $1
@@ -4779,31 +4870,97 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     limit,
                     doc_list,
                 )
-            out: list[VectorChunkRecord] = []
-            for r in rows:
-                meta = self._parse_json_safe(r["metadata"]) if r["metadata"] else {}
-                raw_acls = self._parse_json_safe(r["acl_groups"]) if r["acl_groups"] else None
-                if not isinstance(raw_acls, list) or not raw_acls:
-                    raw_acls = meta.get("acl_groups", ["public"]) if isinstance(meta, dict) else ["public"]
-                out.append(
-                    VectorChunkRecord(
-                        chunk_id=r["chunk_id"],
-                        kb_id=r["kb_id"],
-                        tenant_id=r["tenant_id"],
-                        domain_tag=r["domain_tag"],
-                        doc_id=r["doc_id"],
-                        text=r["text"],
-                        content_sha256=r["content_sha256"],
-                        canonical_embedding=self._parse_json_safe(r["emb_txt"]) if r["emb_txt"] else [],
-                        section_path=r["section_path"],
-                        acl_groups=[str(g) for g in raw_acls],
-                        metadata=meta if isinstance(meta, dict) else {},
-                        updated_at=r["updated_at"].isoformat() if r["updated_at"] else utc_now_iso(),
-                    )
-                )
+            out = [self._chunk_record(r) for r in rows]
         if resolve_reference_text:
-            await self._resolve_reference_text(out, tenant_id=tenant_id, with_vectors=True)
+            await self._resolve_reference_text(out, tenant_id=tenant_id, with_vectors=with_vectors)
         return out
+
+    def _chunk_record(self, r: Any) -> VectorChunkRecord:
+        meta = self._parse_json_safe(r["metadata"]) if r["metadata"] else {}
+        raw_acls = self._parse_json_safe(r["acl_groups"]) if r["acl_groups"] else None
+        if not isinstance(raw_acls, list) or not raw_acls:
+            raw_acls = meta.get("acl_groups", ["public"]) if isinstance(meta, dict) else ["public"]
+        return VectorChunkRecord(
+            chunk_id=r["chunk_id"],
+            kb_id=r["kb_id"],
+            tenant_id=r["tenant_id"],
+            domain_tag=r["domain_tag"],
+            doc_id=r["doc_id"],
+            text=r["text"],
+            content_sha256=r["content_sha256"],
+            canonical_embedding=self._parse_json_safe(r["emb_txt"]) if r["emb_txt"] else [],
+            section_path=r["section_path"],
+            acl_groups=[str(g) for g in raw_acls],
+            metadata=meta if isinstance(meta, dict) else {},
+            updated_at=r["updated_at"].isoformat() if r["updated_at"] else utc_now_iso(),
+        )
+
+    async def iter_passage_heads(  # type: ignore[override]
+        self, kb_id: str, tenant_id: str, batch_size: int = 2000
+    ) -> AsyncIterator[list[PassageHead]]:
+        async with self._scoped_conn(tenant_id) as conn:
+            cursor = await conn.cursor(
+                "SELECT chunk_id, doc_id, metadata FROM unified_rag_chunks "
+                "WHERE kb_id = $1 AND tenant_id = $2 ORDER BY ctid",
+                kb_id,
+                tenant_id,
+            )
+            while rows := await cursor.fetch(batch_size):
+                yield [
+                    PassageHead(r["chunk_id"], r["doc_id"], meta if isinstance(meta, dict) else {})
+                    for r in rows
+                    for meta in [self._parse_json_safe(r["metadata"]) if r["metadata"] else {}]
+                ]
+
+    async def fetch_passages(
+        self, kb_id: str, tenant_id: str, chunk_ids: Sequence[str], resolve_reference_text: bool = True
+    ) -> list[VectorChunkRecord]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT chunk_id, kb_id, tenant_id, domain_tag, doc_id, text, content_sha256,
+                       NULL::text AS emb_txt, section_path, acl_groups, metadata, updated_at
+                FROM unified_rag_chunks
+                WHERE kb_id = $1 AND tenant_id = $2 AND chunk_id = ANY($3::text[])
+                """,
+                kb_id,
+                tenant_id,
+                list(chunk_ids),
+            )
+        found = {r["chunk_id"]: self._chunk_record(r) for r in rows}
+        out = [found[cid] for cid in chunk_ids if cid in found]
+        if resolve_reference_text:
+            await self._resolve_reference_text(out, tenant_id=tenant_id)
+        return out
+
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
+        async with self._scoped_conn(tenant_id) as conn:
+            return str(
+                await conn.fetchval(
+                    """
+                    SELECT count(*)::text || ':' || coalesce(sum(hashtextextended(concat_ws(E'\x1f',
+                        chunk_id, doc_id, domain_tag, content_sha256, acl_groups::text, metadata::text), 0)), 0)::text
+                    FROM unified_rag_chunks
+                    WHERE kb_id = $1 AND tenant_id = $2
+                    """,
+                    kb_id,
+                    tenant_id,
+                )
+            )
+
+    async def list_outdated_chunk_ids(self, kb_id: str, tenant_id: str) -> list[str]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT c.chunk_id
+                FROM kb_ingestion_watermarks w
+                JOIN unified_rag_chunks c ON c.chunk_id = w.chunk_id AND c.kb_id = w.kb_id
+                WHERE w.kb_id = $1 AND c.tenant_id = $2 AND w.content_sha256 <> c.content_sha256
+                """,
+                kb_id,
+                tenant_id,
+            )
+        return [r["chunk_id"] for r in rows]
 
     async def fetch_kb_chunk_hashes(
         self, kb_id: str, tenant_id: str | None = None
@@ -5313,25 +5470,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
     async def save_page_selections(self, selections: Sequence[Any]) -> int:
         if not selections:
             return 0
-        by_tenant: dict[str, list[tuple[Any, ...]]] = {}
+        by_tenant: dict[str, list[Any]] = {}
         for sel in selections:
-            st_val = sel.status.value if hasattr(sel.status, "value") else str(sel.status)
-            by_tenant.setdefault(sel.tenant_id, []).append(
-                (
-                    sel.tenant_id,
-                    sel.kb_id,
-                    sel.page_id,
-                    sel.doc_id,
-                    json.dumps(sel.score_json),
-                    st_val,
-                    json.dumps(sel.reasons),
-                    sel.page_version,
-                    sel.content_sha256,
-                    json.dumps(list(sel.acl_groups or ["public"])),
-                    sel.model_dump_json(),
-                )
+            by_tenant.setdefault(sel.tenant_id, []).append(sel)
+
+        def row(sel: Any) -> tuple[Any, ...]:
+            return (
+                sel.tenant_id,
+                sel.kb_id,
+                sel.page_id,
+                sel.doc_id,
+                json.dumps(sel.score_json),
+                sel.status.value if hasattr(sel.status, "value") else str(sel.status),
+                json.dumps(sel.reasons),
+                sel.page_version,
+                sel.content_sha256,
+                json.dumps(list(sel.acl_groups or ["public"])),
+                sel.model_dump_json(),
             )
-        for tid, rows in by_tenant.items():
+
+        for tid, found in by_tenant.items():
             async with self._scoped_conn(tid) as conn:
                 await conn.executemany(
                     """
@@ -5350,7 +5508,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         selection_json = EXCLUDED.selection_json,
                         updated_at = NOW()
                     """,
-                    rows,
+                    map(row, found),  # made while sending: a large tenant has hundreds of thousands
                 )
         return len(selections)
 
@@ -5386,6 +5544,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             for r in rows
         ]
         out.sort(key=lambda s: (-float(s.score), s.kb_id, s.page_id))
+        return out
+
+    async def list_page_states(self, tenant_id: str) -> dict[tuple[str, str], PageState]:
+        out: dict[tuple[str, str], PageState] = {}
+        async with self._scoped_conn(tenant_id) as conn:
+            async for r in conn.cursor(
+                """
+                SELECT kb_id, page_id, status, page_version, content_sha256,
+                       CASE WHEN score_json ?| $2::text[] THEN score_json END AS notes
+                FROM kg_page_selection
+                WHERE tenant_id = $1
+                """,
+                tenant_id,
+                list(PAGE_NOTES),
+                prefetch=2000,
+            ):
+                notes = self._parse_json_safe(r["notes"]) if r["notes"] else {}
+                out[(r["kb_id"], r["page_id"])] = PageState(
+                    r["status"].upper(), r["page_version"], r["content_sha256"], {k: notes[k] for k in PAGE_NOTES if k in notes}
+                )
         return out
 
     async def save_concepts(self, concepts: Sequence[Any]) -> int:
