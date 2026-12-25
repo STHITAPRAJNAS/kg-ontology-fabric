@@ -200,7 +200,7 @@ class ContextService:
         tenant, acls = self.svc.security.enforce_principal(fb.tenant_id, fb.caller_acl_groups, required_role="reader")
         principal = get_current_principal()
         seen = await self.svc.vector_store.fetch_chunks_by_ids(tenant, fb.chunk_ids, caller_acl_groups=acls) if fb.chunk_ids else []
-        scrub = self.svc.pii_redactor.scrub
+        scrub = self.svc.question_redactor.scrub
         await self.svc.vector_store.record_query_miss(
             QueryMissRecord(
                 miss_id=uuid.uuid4().hex, tenant_id=tenant, question=scrub(fb.query)[:1000], caller_hash=caller_hash(tenant, principal.subject if principal else "local"),

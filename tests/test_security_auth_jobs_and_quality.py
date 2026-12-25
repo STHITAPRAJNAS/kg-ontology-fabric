@@ -1287,8 +1287,8 @@ def test_third_review_remediation_legacy_repoint_hmac_ingest_acl_narrowing_and_l
     Regression suite reproducing EVERY finding from the third external review:
       1. Medium: Tenant writer CANNOT re-point an existing `EXISTING_PGVECTOR_KB` to another table
          by sending `source_type=MANAGED_RAW_DOC_KB` (`403` — requires `platform_admin`).
-      2. Medium: `ingest_raw_documents` honors the service's configured `PresidioPIIRedactor`
-         (e.g., `HMAC_PSEUDONYMIZE` produces `<EMAIL_ADDRESS:hmac_...>`, NOT plain `<EMAIL_ADDRESS>`).
+      2. Documents are stored as they are, and the service's configured `PresidioPIIRedactor`
+         masks what leaves it (e.g. `HMAC_PSEUDONYMIZE` gives `<EMAIL_ADDRESS_...>`).
       3. Low: Deleting a document narrows surviving entities' & edges' `acl_groups` in both
          directions (`["public", "sre"]` -> `["public"]`, and `["public", "sec_only"]` -> `["sec_only"]`).
       4. Low: `GET /v1/quality/report?use_llm_judge=true` & MCP `audit_kg_quality(use_llm_judge=True)`
@@ -1306,6 +1306,7 @@ def test_third_review_remediation_legacy_repoint_hmac_ingest_acl_narrowing_and_l
         hmac_redactor = PresidioPIIRedactor(
             mode=PIIRedactionMode.HMAC_PSEUDONYMIZE,
             hmac_secret_key="unit-test-hmac-key-for-ingest-pii-mode",
+            entities=["EMAIL_ADDRESS"],
         )
         svc = EnterpriseKGOntologyService(
             pii_redactor=hmac_redactor,
@@ -1313,7 +1314,6 @@ def test_third_review_remediation_legacy_repoint_hmac_ingest_acl_narrowing_and_l
             min_chunk_support_for_approval=1,
         )
 
-        # Ingest raw doc with email -> MUST use HMAC pseudonymization, not <EMAIL_ADDRESS>
         ingested = await svc.ingest_raw_documents(
             [
                 RawDocumentInput(
@@ -1358,12 +1358,9 @@ def test_third_review_remediation_legacy_repoint_hmac_ingest_acl_narrowing_and_l
             ]
         )
         hmac_chunk = next(c for c in ingested if c.doc_id == "doc_hmac_pub")
-        assert "alice.smith@corp.example" not in hmac_chunk.text
-        assert "<EMAIL_ADDRESS>" not in hmac_chunk.text
-        assert re.search(r"<EMAIL_ADDRESS_[0-9a-f]{8}>", hmac_chunk.text), (
-            f"Expected HMAC pseudonymized email (<EMAIL_ADDRESS_xxxxxxxx>) on ingest, got: {hmac_chunk.text}"
-        )
-        assert svc._pii_redaction_audit_counts.get("EMAIL_ADDRESS", 0) >= 1
+        assert "alice.smith@corp.example" in hmac_chunk.text
+        assert re.search(r"Owner <EMAIL_ADDRESS_[0-9a-f]{8}> confirmed", svc.pii_redactor.mask({"text": hmac_chunk.text})["text"])
+        assert svc.query.get_metrics_snapshot()["pii_redaction_audit_counts"] == {"EMAIL_ADDRESS": 1}
 
         await svc.induce_and_align_ontology(tenant_id="tenant_a")
         await svc.build_or_update_knowledge_graph(tenant_id="tenant_a", incremental=False)

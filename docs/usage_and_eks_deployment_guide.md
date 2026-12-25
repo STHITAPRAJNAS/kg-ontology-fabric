@@ -4,7 +4,7 @@ This guide covers:
 1. **Three-Service Bounded-Context Architecture & Independent Role Scaling (`--role all|ingestion|governance|query`)**
 2. **Operational Warmup, Readiness (`GET /readyz`), Per-Route Latency Budgets & Saga Recovery**
 3. **How the Service Handles 100s of KBs with Different Embedding Models** (Zero-Re-Embedding Dual-Space Architecture)
-4. **Microsoft Presidio PII & Secret Redaction** (including protecting technical KG entities from false positives)
+4. **Masking of personal data and secrets in answers and exports**
 5. **CLI, Environment Matrix, REST API & MCP Workflow**
 6. **Production Deployment on Amazon EKS** (with Role-Split Pods, Amazon Neptune, Aurora PostgreSQL `pgvector`, and IRSA)
 
@@ -80,12 +80,22 @@ In an enterprise with 100+ existing `pgvector` stores, teams inevitably run **in
 
 ---
 
-## 4. Robust PII & Secret Redaction with Microsoft Presidio
+## 4. Masking personal data in what leaves the service
 
-Every chunk hydrated from legacy `pgvector` KBs and every raw document ingested passes through [`PresidioPIIRedactor`](../src/enterprise_kg_fabric/pii_redaction.py) **before** embeddings, ontology induction, or graph writes occur:
-* **Built-In + Enterprise Secret Recognizers**: Scrubs `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `US_SSN`, `CREDIT_CARD`, `IBAN_CODE`, `IP_ADDRESS`, `BEARER_JWT_TOKEN`, `AWS_ACCESS_KEY_ID`, `PRIVATE_KEY_HEADER`, and `GENERIC_API_SECRET`.
-* **Technical KG Entity Allow-List Guard**: Protects technical identifiers (`CVE-2026-9981`, `PCI-DSS-4.0`, `CC-209-Global`, `INC-99421`, `us-east-1`) from false-positive PII masking so graph entity IDs remain intact.
-* **3 Modes (`PIIRedactionMode`)**: `REPLACE_TAG` (`<EMAIL_ADDRESS>`), `HMAC_PSEUDONYMIZE` (`<EMAIL_ADDRESS_a91f3c2d>` for cross-KB linking without storing raw PII), and `MASK`.
+**Documents and tables are stored, searched and read by builds as the source holds them. Masking happens at the exits:** every answer of the REST API and of the MCP server (HTTP and stdio), exports and OKF bundles, and `kg-fabric extract`. One place covers all routes ([`output_masking.py`](../src/enterprise_kg_fabric/output_masking.py)), so a new route cannot forget it. An answer that cannot be checked is not sent.
+
+| Masked by default | Readable by default |
+|---|---|
+| US social security numbers, card numbers (checked with the Luhn sum), IBANs, bank account numbers named as such, access tokens, AWS keys, private keys, passwords | Names of people, email addresses, phone numbers, IP addresses |
+
+Names stay readable because the graph has to say who owns or approved something. `PII_ENTITIES` changes the list. Names (`PERSON`) are found by Microsoft Presidio, which needs the extra `pii` and its language model. The other kinds need neither.
+
+* `PII_REDACTION_MODE`: `replace_tag` gives `<US_SSN>`, `mask` keeps the last four characters, and `hmac_pseudonymize` gives the same token for the same value and needs `PII_HMAC_SECRET_KEY`.
+* **The database now holds the original values.** Protect it like the source: encryption at rest, few people with direct access, and `acl_groups` that match the source.
+* A build sends the passages it reads to your LLM as they are. Use a model that may see this data.
+* Python code that calls `EnterpriseKGOntologyService` directly gets the original values. `service.pii_redactor.mask(answer)` masks them.
+* Questions and notes kept for the list of gaps come from users. They are stored without the values above and without email addresses and phone numbers.
+* Documents loaded with an earlier version were changed on the way in. Load them again to get the original text.
 
 ---
 
@@ -144,7 +154,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_AUTH_MODE` | `none` (loopback only) · `api_key` · `jwt` · `custom` | Pure-ASGI authentication mode (unknown values fail closed) |
 | `KG_FABRIC_JWT_SECRET` / `KG_FABRIC_JWKS_URL` | `>=32B` HS256 secret **or** OIDC JWKS URL + `ISSUER` + `AUDIENCE` | Tenant-scoped & platform-admin JWT verification |
 | `KG_FABRIC_ALLOWED_LEGACY_TABLES` | Comma-separated `schema.table` globs (`public.legacy_*`) | Fail-closed allowlist required before reading physical `EXISTING_PGVECTOR_KB` tables |
-| `PII_REDACTION_MODE` / `PII_HMAC_SECRET_KEY` | `replace_tag` · `hmac_pseudonymize` · `mask` | Microsoft Presidio PII transformation across raw ingest and legacy hydration |
+| `PII_REDACTION_MODE` / `PII_HMAC_SECRET_KEY` / `PII_ENTITIES` | `replace_tag` · `hmac_pseudonymize` · `mask` | How and what is masked in answers and exports, see section 4 |
 
 ### C. Core Operational & Retrieval REST Calls (`curl`)
 ```bash

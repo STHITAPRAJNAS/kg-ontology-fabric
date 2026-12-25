@@ -6,7 +6,6 @@ from enterprise_kg_fabric import (
     EntitySearchRequest,
     GraphRAGQueryRequest,
     PIIRedactionMode,
-    PIIRedactor,
     PresidioPIIRedactor,
     RawDocumentInput,
     ReadOnlyCypherSearchRequest,
@@ -125,7 +124,8 @@ def test_presidio_pii_redactor_preserves_kg_identifiers_and_supports_hmac_mode()
         "and CC-209-Global in us-east-1."
     )
     # 1. Default REPLACE_TAG mode
-    res_tag = PIIRedactor.analyze_and_redact(raw)
+    everything = [*PresidioPIIRedactor.DEFAULT_ENTITIES, "EMAIL_ADDRESS", "PHONE_NUMBER"]
+    res_tag = PresidioPIIRedactor(entities=everything).analyze_and_redact(raw)
     assert "alice.smith@globalbank.com" not in res_tag.scrubbed_text
     assert "415-555-0199" not in res_tag.scrubbed_text
     assert "123-45-6789" not in res_tag.scrubbed_text
@@ -147,6 +147,7 @@ def test_presidio_pii_redactor_preserves_kg_identifiers_and_supports_hmac_mode()
     hmac_redactor = PresidioPIIRedactor(
         mode=PIIRedactionMode.HMAC_PSEUDONYMIZE,
         hmac_secret_key="test-kms-key",
+        entities=everything,
     )
     r1 = hmac_redactor.analyze_and_redact("Ticket opened by alice.smith@globalbank.com for CVE-2026-9981.")
     r2 = hmac_redactor.analyze_and_redact("Follow-up from ALICE.SMITH@GLOBALBANK.COM on PCI-DSS-4.0.")

@@ -41,6 +41,7 @@ from .api_routes import (
     register_query_and_retrieval_routes,
 )
 from .api_ui import GOVERNANCE_UI_HTML as _GOVERNANCE_UI_HTML
+from .output_masking import MaskOutputMiddleware
 from .auth import (
     AuthConfig,
     AuthEnforcer,
@@ -220,6 +221,7 @@ def create_kg_fabric_app(
                 reset_current_principal(ctx_token)
 
     app.add_middleware(_AuthASGIMiddleware)
+    app.add_middleware(MaskOutputMiddleware, masker=svc.pii_redactor)
 
     async def get_principal(request: Request) -> AuthPrincipal | None:
         if hasattr(request.state, "principal"):

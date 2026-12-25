@@ -132,7 +132,6 @@ from .llama_index_bridge import (
     LlamaIndexHierarchicalNodeParser,
     LlamaIndexSchemaAndDynamicExtractor,
     LlamaTextNode,
-    PIIRedactor,
 )
 from .llm_extractor import (
     AsyncCircuitBreaker,
@@ -408,7 +407,6 @@ __all__ = [
     "PIIRedactionMode",
     "PIIRedactionResult",
     "PresidioPIIRedactor",
-    "PIIRedactor",
     "LlamaTextNode",
     "LlamaIndexHierarchicalNodeParser",
     "LlamaIndexSchemaAndDynamicExtractor",

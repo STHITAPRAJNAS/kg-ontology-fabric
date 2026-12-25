@@ -1,17 +1,28 @@
+"""
+Masks personal data and secrets in what leaves the service.
+
+Documents and tables are stored, searched and read by builds as their source holds them. Card numbers,
+social security numbers, bank accounts and secrets are replaced in every answer of the REST API and the
+MCP server, in exports and on the command line.
+"""
 from __future__ import annotations
 
 import hashlib
 import hmac
-import os
+import io
+import json
 import re
+import zipfile
+from collections import Counter
 from enum import Enum
-from typing import Any
+from functools import cache
+from typing import Any, Iterator
 
 from pydantic import BaseModel, Field
 
 
 class PIIRedactionMode(str, Enum):
-    """Controls how detected PII spans are transformed before embedding or graph extraction."""
+    """What a found value is replaced with."""
 
     REPLACE_TAG = "replace_tag"  # e.g. <US_SSN>, <EMAIL_ADDRESS>, <BEARER_JWT_TOKEN>
     HMAC_PSEUDONYMIZE = "hmac_pseudonymize"  # Deterministic keyed token e.g. <EMAIL_ADDRESS_9f3a1c2b> for safe cross-KB linkage
@@ -23,14 +34,14 @@ class PIIDetectionSpan(BaseModel):
     start: int
     end: int
     score: float
-    engine: str = "presidio"
+    engine: str = "patterns"
 
 
 class PIIRedactionResult(BaseModel):
     scrubbed_text: str
     redaction_counts: dict[str, int] = Field(default_factory=dict)
     total_redactions: int = 0
-    engine_used: str = "presidio_compatible_fallback"
+    engine_used: str = "patterns"
     protected_technical_tokens_preserved: int = 0
 
 
@@ -49,56 +60,93 @@ _PROTECTED_TECHNICAL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(?:us|eu|ap|sa|ca|me|af)-(?:east|west|central|north|south|northeast|southeast)-\d\b", re.I),
 ]
 
-_PEM_HEADER_REGEX = r"-{5}BEGIN (?:RSA |EC |OPENSSH )?PRIVATE" + r" KEY-{5}"
-
-# Custom enterprise secret & PII patterns registered BOTH as Presidio PatternRecognizers
-# and used by the zero-dependency Presidio-compatible fallback engine.
-_ENTERPRISE_PII_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
-    ("BEARER_JWT_TOKEN", re.compile(r"\bBearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)?\b"), 0.99),
-    ("BEARER_JWT_TOKEN", re.compile(r"\bBearer\s+[A-Za-z0-9\-_\.]{18,}\b"), 0.95),
-    ("AWS_ACCESS_KEY_ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0.99),
-    ("PRIVATE_KEY_HEADER", re.compile(_PEM_HEADER_REGEX), 0.99),
+# Values with a fixed form. A group named `v` is the part to replace, when words around it must stay.
+# A number is not taken out of a longer number, a decimal or a word.
+_START, _STOP = r"(?<![\w.])", r"(?![\w]|\.\d)"
+_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("PRIVATE_KEY", re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE" + r" KEY-{5}[\s\S]*?(?:-{5}END [A-Z ]*PRIVATE KEY-{5}|\Z)")),
+    ("BEARER_JWT_TOKEN", re.compile(r"\bBearer\s+(?P<v>[A-Za-z0-9\-_.]{18,})")),
+    ("AWS_ACCESS_KEY_ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     (
         "GENERIC_API_SECRET",
-        re.compile(r"\b(?:api[_-]?key|client[_-]?secret|db[_-]?password|password|secret[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9\-_\.\/\+]{10,}['\"]?", re.I),
-        0.95,
+        re.compile(
+            r"\b(?:api[_-]?key|client[_-]?secret|db[_-]?password|password|secret[_-]?token)[\"\']?\s*[:=]\s*[\"\']?"
+            r"(?P<v>[A-Za-z0-9\-_./+]{10,})", re.I,
+        ),
     ),
-    ("US_SSN", re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b"), 0.95),
-    ("EMAIL_ADDRESS", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), 0.95),
-    ("CREDIT_CARD", re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"), 0.92),
-    ("PHONE_NUMBER", re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"), 0.85),
-    ("IBAN_CODE", re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"), 0.90),
-    ("IP_ADDRESS", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"), 0.85),
+    ("US_SSN", re.compile(_START + r"(?!000|666|9\d\d)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}" + _STOP)),
+    ("US_SSN", re.compile(r"\b(?:SSN|social security(?: number| no\.?)?)\W{1,5}(?:is\s+)?(?P<v>\d{9})\b", re.I)),
+    # Visa, Mastercard, American Express, Discover, Diners Club and JCB, with or without spaces
+    ("CREDIT_CARD", re.compile(_START + r"(?:4|5[1-5]|2[2-7]|3[04-9]|6[045])(?:[ -]?\d){11,17}")),
+    ("IBAN_CODE", re.compile(_START + r"[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}")),
+    ("US_BANK_NUMBER", re.compile(r"\bbank account(?: number| no\.?)?\W{1,5}(?:is\s+)?(?P<v>\d{6,17})\b", re.I)),
+    ("EMAIL_ADDRESS", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
+    ("PHONE_NUMBER", re.compile(_START + r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}" + _STOP)),
+    ("IP_ADDRESS", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b")),
 ]
+_FIXED_FORM = frozenset(kind for kind, _ in _PATTERNS)
+_SPACY_MODEL = "en_core_web_lg"  # what Presidio loads by default
+
+
+def _luhn(value: str) -> bool:
+    digits = [int(c) for c in value if c.isdigit()][::-1]
+    return 13 <= len(digits) <= 19 and sum(d if i % 2 == 0 else sum(divmod(2 * d, 10)) for i, d in enumerate(digits)) % 10 == 0
+
+
+def _iban(value: str) -> bool:
+    v = value.replace(" ", "")
+    return 15 <= len(v) <= 34 and int("".join(str(int(c, 36)) for c in v[4:] + v[:4])) % 97 == 1
+
+
+_VALID = {"CREDIT_CARD": _luhn, "IBAN_CODE": _iban}
+
+
+def _find(kind: str, pattern: re.Pattern[str], text: str) -> Iterator[tuple[int, int]]:
+    valid = _VALID.get(kind)
+    at = 0
+    while m := pattern.search(text, at):
+        start, end = m.span("v") if "v" in pattern.groupindex else m.span()
+        at = m.end()
+        if valid is not None:
+            # What follows a number can look like more of it: "4111 1111 1111 1111 12/27"
+            ends = (e for e in range(end, start + 12, -1) if text[e - 1].isalnum() and not text[e : e + 1].isalnum())
+            end = next((e for e in ends if valid(text[start:e])), 0)
+            at = end or m.start() + 1
+            if not end:
+                continue
+        yield start, end
+
+
+@cache
+def _presidio_analyzer() -> Any:
+    """One for the whole process: it holds a language model of 600 MB. That is never downloaded here."""
+    try:
+        import spacy
+        from presidio_analyzer import AnalyzerEngine
+    except ImportError:
+        raise ValueError("PII_ENTITIES asks for data that only Presidio finds. Install the extra `pii`") from None
+    if not spacy.util.is_package(_SPACY_MODEL):
+        raise ValueError(f"PII_ENTITIES asks for data that only Presidio finds. Run: python -m spacy download {_SPACY_MODEL}")
+    return AnalyzerEngine()
 
 
 class PresidioPIIRedactor:
     """
-    Enterprise-grade PII & Secret Redaction Engine powered by Microsoft Presidio
-    (`presidio-analyzer` + `presidio-anonymizer`) with:
-      1. Custom Enterprise Presidio `PatternRecognizer`s for JWT Bearer tokens, AWS IAM keys,
-         PEM key headers, and inline API credentials.
-      2. Technical Entity Protection Guard (`_PROTECTED_TECHNICAL_PATTERNS`) so Presidio
-         NEVER corrupts Knowledge Graph identifiers like `CVE-2026-9981`, `PCI-DSS-4.0`,
-         `CC-209-Global`, `WAF-Shield-Rule-904`, or `us-east-1`.
-      3. Configurable transformation modes: `REPLACE_TAG` (`<US_SSN>`),
-         `HMAC_PSEUDONYMIZE` (`<EMAIL_ADDRESS_a91f3c2d>` for privacy-preserving entity linkage),
-         or `MASK`.
-      4. Seamless fallback to Presidio-compatible regex/Luhn recognizers when `presidio-analyzer`
-         or spaCy models are not installed in lightweight/offline test environments.
+    Finds and replaces personal data and secrets in a text or in an answer.
+
+    Values with a fixed form are found by the patterns above. Microsoft Presidio is used only when
+    `entities` asks for something without one, such as names of people (`PERSON`). By default names,
+    email addresses and phone numbers stay readable, because they say who owns or approved something.
     """
 
     DEFAULT_ENTITIES: list[str] = [
-        "PERSON",
-        "EMAIL_ADDRESS",
-        "PHONE_NUMBER",
         "US_SSN",
         "CREDIT_CARD",
         "IBAN_CODE",
-        "IP_ADDRESS",
+        "US_BANK_NUMBER",
         "BEARER_JWT_TOKEN",
         "AWS_ACCESS_KEY_ID",
-        "PRIVATE_KEY_HEADER",
+        "PRIVATE_KEY",
         "GENERIC_API_SECRET",
     ]
 
@@ -110,63 +158,22 @@ class PresidioPIIRedactor:
         hmac_secret_key: str | None = None,
         language: str = "en",
         custom_allow_list: list[str] | None = None,
-        prefer_presidio: bool = True,
     ):
+        if mode == PIIRedactionMode.HMAC_PSEUDONYMIZE and not hmac_secret_key:
+            raise ValueError("hmac_pseudonymize needs PII_HMAC_SECRET_KEY: with a known key, anyone can test who a pseudonym is")
         self.mode = mode
         self.entities = entities or list(self.DEFAULT_ENTITIES)
         self.score_threshold = score_threshold
-        resolved_key = hmac_secret_key or os.environ.get("PII_HMAC_KEY", "ephemeral-local-hmac-salt")
-        self.hmac_secret_key = resolved_key.encode("utf-8")
+        self.hmac_secret_key = (hmac_secret_key or "").encode("utf-8")
         self.language = language
         self.custom_allow_list = set(custom_allow_list or [])
-        self._presidio_analyzer: Any = None
-        self._presidio_anonymizer: Any = None
-        self._using_native_presidio = False
-
-        if prefer_presidio:
-            self._try_init_presidio()
-
-    def _try_init_presidio(self) -> None:
-        """
-        Initializes Microsoft Presidio `AnalyzerEngine` & `AnonymizerEngine` with custom
-        Enterprise Secret `PatternRecognizer`s if `presidio-analyzer` & `presidio-anonymizer`
-        are installed in the runtime environment (e.g., EKS production container).
-        """
-        try:
-            from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
-            from presidio_anonymizer import AnonymizerEngine
-
-            analyzer = AnalyzerEngine()
-            # Register custom enterprise recognizers for secrets Presidio does not ship natively
-            custom_defs = [
-                ("BEARER_JWT_TOKEN", r"\bBearer\s+[A-Za-z0-9\-_\.]{18,}\b", 0.95),
-                ("AWS_ACCESS_KEY_ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0.99),
-                ("PRIVATE_KEY_HEADER", _PEM_HEADER_REGEX, 0.99),
-                (
-                    "GENERIC_API_SECRET",
-                    r"\b(?:api[_-]?key|client[_-]?secret|db[_-]?password|password|secret[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9\-_\.\/\+]{10,}['\"]?",
-                    0.95,
-                ),
-            ]
-            for entity_name, regex_str, score in custom_defs:
-                recognizer = PatternRecognizer(
-                    supported_entity=entity_name,
-                    patterns=[Pattern(name=f"{entity_name.lower()}_pattern", regex=regex_str, score=score)],
-                )
-                analyzer.registry.add_recognizer(recognizer)
-
-            self._presidio_analyzer = analyzer
-            self._presidio_anonymizer = AnonymizerEngine()
-            self._using_native_presidio = True
-        except Exception:
-            # Presidio or spaCy model not installed locally -> fall back cleanly
-            self._presidio_analyzer = None
-            self._presidio_anonymizer = None
-            self._using_native_presidio = False
+        self.counts: Counter[str] = Counter()  # what was masked since the start, by kind
+        self._free_form = [e for e in self.entities if e not in _FIXED_FORM]
+        self._analyzer: Any = _presidio_analyzer() if self._free_form else None
 
     @property
     def engine_name(self) -> str:
-        return "microsoft_presidio" if self._using_native_presidio else "presidio_compatible_fallback"
+        return "patterns" if self._analyzer is None else "patterns+presidio"
 
     def _find_protected_spans(self, text: str) -> list[tuple[int, int]]:
         spans: list[tuple[int, int]] = []
@@ -186,21 +193,6 @@ class PresidioPIIRedactor:
             if start < p_end and end > p_start:
                 return True
         return False
-
-    @staticmethod
-    def _luhn_check(digits_only: str) -> bool:
-        if not digits_only.isdigit() or len(digits_only) < 13 or len(digits_only) > 19:
-            return False
-        total = 0
-        reverse_digits = digits_only[::-1]
-        for idx, ch in enumerate(reverse_digits):
-            n = int(ch)
-            if idx % 2 == 1:
-                n *= 2
-                if n > 9:
-                    n -= 9
-            total += n
-        return total % 10 == 0
 
     def _format_replacement(self, entity_type: str, raw_value: str) -> str:
         if self.mode == PIIRedactionMode.HMAC_PSEUDONYMIZE:
@@ -222,71 +214,44 @@ class PresidioPIIRedactor:
 
         protected_spans = self._find_protected_spans(text)
         detected: list[PIIDetectionSpan] = []
-
-        if self._using_native_presidio and self._presidio_analyzer is not None:
-            raw_results = self._presidio_analyzer.analyze(
-                text=text,
-                entities=self.entities,
-                language=self.language,
-                score_threshold=self.score_threshold,
-            )
-            for res in raw_results:
-                if self._overlaps_any(res.start, res.end, protected_spans):
+        for kind, pattern in _PATTERNS:
+            if kind not in self.entities:
+                continue
+            for start, end in _find(kind, pattern, text):
+                # Only a whole identifier is kept: `sla-team@bank.com` is an address, not an SLA
+                if any(a <= start and end <= b for a, b in protected_spans):
                     continue
-                detected.append(
-                    PIIDetectionSpan(
-                        entity_type=res.entity_type,
-                        start=res.start,
-                        end=res.end,
-                        score=float(res.score),
-                        engine="microsoft_presidio",
-                    )
-                )
-        else:
-            allowed_entity_set = set(self.entities)
-            for entity_type, pattern, score in _ENTERPRISE_PII_PATTERNS:
-                if entity_type not in allowed_entity_set or score < self.score_threshold:
-                    continue
-                for m in pattern.finditer(text):
-                    if self._overlaps_any(m.start(), m.end(), protected_spans):
-                        continue
-                    matched_str = m.group(0)
-                    if entity_type == "CREDIT_CARD":
-                        digits = re.sub(r"\D", "", matched_str)
-                        if not self._luhn_check(digits):
-                            continue
+                detected.append(PIIDetectionSpan(entity_type=kind, start=start, end=end, score=1.0))
+        if self._analyzer is not None:
+            for res in self._analyzer.analyze(
+                text=text, entities=self._free_form, language=self.language, score_threshold=self.score_threshold
+            ):
+                if not self._overlaps_any(res.start, res.end, protected_spans):
                     detected.append(
-                        PIIDetectionSpan(
-                            entity_type=entity_type,
-                            start=m.start(),
-                            end=m.end(),
-                            score=score,
-                            engine="presidio_compatible_fallback",
-                        )
+                        PIIDetectionSpan(entity_type=res.entity_type, start=res.start, end=res.end, score=float(res.score), engine="presidio")
                     )
 
-        # Deduplicate overlapping spans (keep highest score, then longest span)
-        detected.sort(key=lambda s: (s.start, -s.score, -(s.end - s.start)))
-        non_overlapping: list[PIIDetectionSpan] = []
-        last_end = -1
+        # Findings that overlap become one, so that no part of either stays in the text
+        detected.sort(key=lambda d: (d.start, -d.score, -d.end))
+        spans: list[PIIDetectionSpan] = []
         for span in detected:
-            if span.start >= last_end:
-                non_overlapping.append(span)
-                last_end = span.end
+            if not spans or span.start >= spans[-1].end:
+                spans.append(span)
+                continue
+            last = spans[-1]
+            best = span if span.score > last.score else last
+            spans[-1] = best.model_copy(update={"start": last.start, "end": max(last.end, span.end)})
 
-        # Apply replacements from right to left so character offsets remain exact
-        scrubbed = text
-        counts: dict[str, int] = {}
-        for span in reversed(non_overlapping):
-            raw_val = scrubbed[span.start : span.end]
-            replacement = self._format_replacement(span.entity_type, raw_val)
-            scrubbed = scrubbed[: span.start] + replacement + scrubbed[span.end :]
-            counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
-
+        out, at = [], 0
+        for span in spans:
+            out += [text[at : span.start], self._format_replacement(span.entity_type, text[span.start : span.end])]
+            at = span.end
+        counts = Counter(span.entity_type for span in spans)
+        self.counts.update(counts)
         return PIIRedactionResult(
-            scrubbed_text=scrubbed,
-            redaction_counts=counts,
-            total_redactions=sum(counts.values()),
+            scrubbed_text="".join([*out, text[at:]]),
+            redaction_counts=dict(counts),
+            total_redactions=len(spans),
             engine_used=self.engine_name,
             protected_technical_tokens_preserved=len(protected_spans),
         )
@@ -294,18 +259,29 @@ class PresidioPIIRedactor:
     def scrub(self, text: str) -> str:
         return self.analyze_and_redact(text).scrubbed_text
 
+    def mask(self, value: Any) -> Any:
+        """The same answer with every text in it masked, keys and ids included. JSON inside a text stays valid JSON."""
+        if isinstance(value, str):
+            if value[:1] in ("{", "["):
+                try:
+                    inside = json.loads(value)
+                except ValueError:
+                    return self.scrub(value)
+                masked = self.mask(inside)
+                return value if masked == inside else json.dumps(masked, ensure_ascii=False)
+            return self.scrub(value)
+        if isinstance(value, dict):
+            return {self.mask(k): self.mask(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.mask(v) for v in value]
+        return value
 
-# Default singleton instance + backward-compatible static wrapper
-_DEFAULT_REDACTOR = PresidioPIIRedactor(mode=PIIRedactionMode.REPLACE_TAG)
-
-
-class PIIRedactor:
-    """Backward-compatible facade delegating to `PresidioPIIRedactor`."""
-
-    @classmethod
-    def scrub(cls, text: str) -> str:
-        return _DEFAULT_REDACTOR.scrub(text)
-
-    @classmethod
-    def analyze_and_redact(cls, text: str) -> PIIRedactionResult:
-        return _DEFAULT_REDACTOR.analyze_and_redact(text)
+    def mask_file(self, content: str | bytes) -> str | bytes:
+        """An export: a text, or a zip archive of texts."""
+        if isinstance(content, str):
+            return self.mask(content)
+        masked = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(content)) as old, zipfile.ZipFile(masked, "w", zipfile.ZIP_DEFLATED) as new:
+            for item in old.infolist():
+                new.writestr(self.scrub(item.filename), self.mask(old.read(item).decode("utf-8")))
+        return masked.getvalue()

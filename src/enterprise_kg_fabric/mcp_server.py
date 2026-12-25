@@ -839,6 +839,10 @@ class KGFabricMcpServer:
         ]
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The one way out for tool results, over HTTP and stdio: personal data and secrets are masked here."""
+        return self.service.pii_redactor.mask(await self._run_tool(tool_name, arguments))
+
+    async def _run_tool(self, tool_name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         args = dict(arguments or {})
         principal = get_current_principal()
         if principal is not None:
@@ -1609,7 +1613,7 @@ def create_fastmcp_server(service: EnterpriseKGOntologyService | None = None) ->
         documents: list[dict[str, Any]],
         native_kb_dim: int = 768,
     ) -> dict[str, Any]:
-        """Ingests raw enterprise documents with PII scrubbing and hierarchical chunking."""
+        """Ingests raw enterprise documents with hierarchical chunking."""
         return await mcp_engine.call_tool(
             "ingest_raw_documents",
             {"documents": documents, "native_kb_dim": native_kb_dim},

@@ -211,21 +211,21 @@ class EnterpriseKGOntologyService:
         )
         self.model_router = model_router or FederatedEmbeddingModelRouter(self.embedding_provider)
         self.pii_redactor = pii_redactor or PresidioPIIRedactor(mode=PIIRedactionMode.REPLACE_TAG)
+        # Questions and notes that are kept for the gap list come from users, not from a source. They are
+        # stored without contact data too.
+        self.question_redactor = PresidioPIIRedactor(
+            entities=[*PresidioPIIRedactor.DEFAULT_ENTITIES, "EMAIL_ADDRESS", "PHONE_NUMBER"]
+        )
         self.vector_store = vector_store or InMemoryPgVectorStoreEmulator(
             embedding_provider=self.embedding_provider,
             canonical_dim=canonical_embedding_dim,
             model_router=self.model_router,
         )
-        if hasattr(self.vector_store, "reference_text_scrubber"):
-            self.vector_store.reference_text_scrubber = (
-                lambda text: self.pii_redactor.analyze_and_redact(text).scrubbed_text
-            )
         self.graph_store = graph_store or InMemoryOpenCypherGraphEmulator()
 
         self.node_parser = LlamaIndexHierarchicalNodeParser(
             embedding_provider=self.embedding_provider,
             canonical_embedding_dim=canonical_embedding_dim,
-            pii_redactor=self.pii_redactor,
         )
         self.kg_extractor = llm_extractor or StructuredLLMExtractorAdapter(
             use_live_llm=use_live_llm,
@@ -276,6 +276,7 @@ class EnterpriseKGOntologyService:
             embedding_provider=self.embedding_provider,
             model_router=self.model_router,
             pii_redactor=self.pii_redactor,
+            question_redactor=self.question_redactor,
             kg_extractor=self.kg_extractor,
             graph_analytics=self.graph_analytics,
             reranker=self.reranker,
@@ -290,7 +291,6 @@ class EnterpriseKGOntologyService:
             vector_store=self.vector_store,
             graph_store=self.graph_store,
             embedding_provider=self.embedding_provider,
-            pii_redactor=self.pii_redactor,
             node_parser=self.node_parser,
             kg_extractor=self.kg_extractor,
             entity_resolver=self.entity_resolver,
@@ -379,10 +379,6 @@ class EnterpriseKGOntologyService:
         return self.query.route_latency_budgets_ms
 
     @property
-    def _pii_redaction_audit_counts(self) -> dict[str, int]:
-        return self.ingestion.pii_redaction_audit_counts
-
-    @property
     def _active_job_tasks(self) -> dict[str, asyncio.Task[Any]]:
         return self.ingestion.active_job_tasks
 
@@ -427,6 +423,7 @@ class EnterpriseKGOntologyService:
         pii_redactor = PresidioPIIRedactor(
             mode=pii_mode,
             hmac_secret_key=os.getenv("PII_HMAC_SECRET_KEY") or None,
+            entities=[e.strip().upper() for e in os.getenv("PII_ENTITIES", "").split(",") if e.strip()] or None,
         )
 
         pg_dsn = (

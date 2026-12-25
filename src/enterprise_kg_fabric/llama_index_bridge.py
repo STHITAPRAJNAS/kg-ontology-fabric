@@ -17,9 +17,6 @@ from .models import (
     compute_sha256,
     utc_now_iso,
 )
-from .pii_redaction import (
-    PIIRedactor,
-)
 from .vector_clustering import EmbeddingProvider
 
 
@@ -65,7 +62,7 @@ class LlamaIndexHierarchicalNodeParser:
     """
     LlamaIndex-compatible Hierarchical & Markdown Section Node Parser.
     Splits raw enterprise documents into parent section nodes and child semantic chunks,
-    scrubs PII/credentials, computes native KB embeddings + canonical embeddings,
+    computes native KB embeddings + canonical embeddings,
     and emits `VectorChunkRecord`s ready for `PGVectorStore` and `PropertyGraphIndex`.
     """
 
@@ -75,44 +72,30 @@ class LlamaIndexHierarchicalNodeParser:
         max_chunk_chars: int | None = None,
         chunk_overlap_chars: int = 80,
         canonical_embedding_dim: int = 256,
-        pii_redactor: Any | None = None,
     ):
         self.embedding_provider = embedding_provider
         self.max_chunk_chars = max_chunk_chars or max(200, int(os.getenv("KG_FABRIC_CHUNK_CHARS", "650")))
         self.chunk_overlap_chars = chunk_overlap_chars
         self.canonical_embedding_dim = canonical_embedding_dim
-        self.pii_redactor = pii_redactor
 
     def _split_document_unembedded(
         self,
         doc: RawDocumentInput,
         native_kb_dim: int = 768,
-        audit_counts: dict[str, int] | None = None,
     ) -> list[VectorChunkRecord]:
         raw_text = doc.content.strip()
         if not raw_text:
             return []
-        if self.pii_redactor is not None:
-            redaction_res = self.pii_redactor.analyze_and_redact(raw_text)
-            scrubbed_content = redaction_res.scrubbed_text
-            if audit_counts is not None:
-                for k, v in redaction_res.redaction_counts.items():
-                    audit_counts[k] = audit_counts.get(k, 0) + v
-        else:
-            scrubbed_content = PIIRedactor.scrub(raw_text)
-        if not scrubbed_content:
-            return []
-
         raw_sections = re.split(
             r"\n(?=(?:#{1,3}\s+|={2,4}\s*[^=\n]+?\s*={2,4}\s*(?:\n|$)))",
-            scrubbed_content,
+            raw_text,
         )
         records: list[VectorChunkRecord] = []
         parent_id = f"{doc.doc_id}::root"
         search_cursor = 0
         doc_struct_ents = doc.metadata.get("structured_entities")
         doc_struct_triples = doc.metadata.get("structured_triples")
-        page_breaks = [m.start() for m in re.finditer(r"\f|<!--\s*page:\s*\d+\s*-->", scrubbed_content, re.I)]
+        page_breaks = [m.start() for m in re.finditer(r"\f|<!--\s*page:\s*\d+\s*-->", raw_text, re.I)]
 
         above: list[tuple[int, str]] = []  # headings with nothing of their own under them
         for sec_idx, section in enumerate(raw_sections):
@@ -172,16 +155,16 @@ class LlamaIndexHierarchicalNodeParser:
 
             for sub_idx, chunk_text in enumerate(sub_chunks):
                 chunk_id = f"{doc.tenant_id}::{doc.kb_id}::{doc.doc_id}::s{sec_idx}_c{sub_idx}"
-                # Compute exact character & 1-based line offsets inside the scrubbed source document
+                # Compute exact character & 1-based line offsets inside the source document
                 probe = chunk_text[: min(len(chunk_text), 80)].strip()
-                pos = scrubbed_content.find(probe, max(0, search_cursor - self.chunk_overlap_chars - 8)) if probe else -1
+                pos = raw_text.find(probe, max(0, search_cursor - self.chunk_overlap_chars - 8)) if probe else -1
                 if pos < 0 and probe:
-                    pos = scrubbed_content.find(probe)
+                    pos = raw_text.find(probe)
                 doc_char_start = max(0, pos) if pos >= 0 else search_cursor
-                doc_char_end = min(len(scrubbed_content), doc_char_start + len(chunk_text))
+                doc_char_end = min(len(raw_text), doc_char_start + len(chunk_text))
                 if pos >= 0:
                     search_cursor = max(search_cursor, doc_char_start + max(1, len(chunk_text) - self.chunk_overlap_chars))
-                doc_line_start = 1 + scrubbed_content[:doc_char_start].count("\n")
+                doc_line_start = 1 + raw_text[:doc_char_start].count("\n")
                 doc_line_end = doc_line_start + chunk_text.count("\n")
                 inferred_page = doc.metadata.get("page_number")
                 if inferred_page is None and page_breaks:
@@ -308,14 +291,13 @@ class LlamaIndexHierarchicalNodeParser:
         self,
         docs: list[RawDocumentInput],
         native_kb_dim: int = 768,
-        audit_counts: dict[str, int] | None = None,
     ) -> list[VectorChunkRecord]:
         """Splits a batch of documents and encodes all chunk vectors via batched neural embedding."""
         all_records: list[VectorChunkRecord] = []
         for doc in docs:
             all_records.extend(
                 self._split_document_unembedded(
-                    doc, native_kb_dim=native_kb_dim, audit_counts=audit_counts
+                    doc, native_kb_dim=native_kb_dim
                 )
             )
         if not all_records:
@@ -336,10 +318,9 @@ class LlamaIndexHierarchicalNodeParser:
         self,
         doc: RawDocumentInput,
         native_kb_dim: int = 768,
-        audit_counts: dict[str, int] | None = None,
     ) -> list[VectorChunkRecord]:
         return self.parse_documents_batch(
-            [doc], native_kb_dim=native_kb_dim, audit_counts=audit_counts
+            [doc], native_kb_dim=native_kb_dim
         )
 
 
@@ -471,7 +452,7 @@ class LlamaIndexSchemaAndDynamicExtractor:
         tbox: EnterpriseCompiledTBox,
         allow_dynamic_emergent: bool = True,
     ) -> ChunkExtractionResult:
-        text = PIIRedactor.scrub(chunk.text)
+        text = chunk.text
         entities_by_key: dict[str, ExtractedEntityMention] = {}
         triples: list[ExtractedRelationTriple] = []
 

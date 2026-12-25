@@ -281,7 +281,7 @@ class DataPlatformCatalogIngestor:
     ACCOUNT_USAGE, and dbt `manifest.json` into:
       1. Canonical Layer-0 anchored TBox classes & predicates (`DataCatalog`, `DataSchema`,
          `DataTable`, `DataColumn`, `MetricDefinition`, `BusinessTerm`, `JOINS_WITH`, `DERIVED_FROM`, ...)
-      2. Presidio-scrubbed, Contextual Retrieval `RawDocumentInput`s containing BOTH rich
+      2. Contextual Retrieval `RawDocumentInput`s containing BOTH rich
          natural-language descriptions (for semantic vector/BM25 search by Text-to-SQL & RAG agents)
          AND deterministic `confidence=1.0` `structured_triples` with N-ary qualifiers (join keys,
          data types, lineage, and cross-plane links to microservices & compliance standards).

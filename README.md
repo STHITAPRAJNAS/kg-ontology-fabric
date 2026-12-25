@@ -75,7 +75,7 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
   * Cross-store Postgres + Neo4j/Neptune builds execute as explicit **durable Sagas** (`kg_build_sagas`) with stage checkpoints, `idempotency_key` deduplication, and crash reconciliation (`POST /v1/graph/sagas/reconcile`).
   * Decouples `KBWatermarkState.extraction_version` from `OntologyCompatibilityReport` (`COMPATIBLE_NO_REBUILD` / `ADDITIVE_TARGETED` / `BREAKING_GLOBAL`) so routine vocabulary edits never trigger blanket corpus re-extraction.
   * First-class Kubernetes `GET /readyz`, `--warmup` / `POST /v1/warmup`, and per-route `p50`/`p95` latency budgets exported to `/v1/metrics` and Prometheus `/metrics`.
-* **Fail-Closed Multi-Tenant RLS, Shared Reference KBs (`__shared__`) & Hierarchical ABAC**: Enforces PostgreSQL 16 `NOBYPASSRLS` across all 11 tables, read-shared / write-protected corporate reference KBs (`SHARED_TENANT_ID = "__shared__"`), hierarchical `domain_path` prefix pushdown (`finance` → `finance/treasury`), Microsoft Presidio PII scrubbing, and zero-re-extraction ACL grant sync (`POST /v1/acls/sync`).
+* **Fail-Closed Multi-Tenant RLS, Shared Reference KBs (`__shared__`) & Hierarchical ABAC**: Enforces PostgreSQL 16 `NOBYPASSRLS` across all 11 tables, read-shared / write-protected corporate reference KBs (`SHARED_TENANT_ID = "__shared__"`), hierarchical `domain_path` prefix pushdown (`finance` → `finance/treasury`), masking of personal data and secrets in every answer and export, and zero-re-extraction ACL grant sync (`POST /v1/acls/sync`).
 
 ---
 
@@ -190,7 +190,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 * **[Writing the Ontology as OKF Files](./docs/ontology_as_files.md)** — Class and relation files, rules, the CI check, and drafts for new classes.
 * **[Scale, Failure and Accuracy Results](./docs/scale_results.md)** and **[Comparison With Other Tools](./docs/competitor_results.md)** — Targets, results, misses, and what is not proven yet.
 * **[Data Warehouses (`Databricks`), Bidirectional OKF Bundles & Verified Extraction Guide](./docs/databricks_okf_and_verified_extraction_guide.md)** — `WarehouseCatalogAdapterPort`, local Databricks Unity Catalog benchmark emulation, bidirectional `KBs/Docs/Warehouses <-> OKF` workflows, `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, and universal exports.
-* **[Usage, Readiness (`/readyz`), Per-Route Latency Budgets & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — Role-split EKS deployments (`--role query|ingestion|governance`), `--warmup`, environment variables, Presidio PII, and multi-model federation.
+* **[Usage, Readiness (`/readyz`), Per-Route Latency Budgets & AWS EKS Deployment Guide](./docs/usage_and_eks_deployment_guide.md)** — Role-split EKS deployments (`--role query|ingestion|governance`), `--warmup`, environment variables, masking, and multi-model federation.
 * **[`10.24 GB` / `2.12M`-Passage Black-Box `HotpotQA` Benchmark Report](./docs/multigb_hotpotqa_benchmark_results.md)** — Full methodology, throughput breakdown, statistical tests, and verbatim root-cause accounting of every answer loss.
 * **[Local Ollama (`qwen3:8b` + `nomic-embed-text`) Multi-Domain Report](./docs/ollama_large_corpus_test_setup_and_results.md)** — `CoNLL04` extraction scoring, 18-subdomain topology, and OKF round-trip verification.
 * **[Architecture & Algorithms Guide](./docs/architecture_and_explainer_guide.md)** & **[Interactive HTML Architecture Explorer](./docs/design_and_architecture.html)**.

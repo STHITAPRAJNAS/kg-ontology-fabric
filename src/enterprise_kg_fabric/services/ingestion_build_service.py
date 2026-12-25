@@ -65,7 +65,6 @@ from ..models import (
 )
 from ..multimodal_ingestor import MultimodalDocumentIngestor
 from ..ontology_inducer import OWLSHACLCompiler
-from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
 from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider, run_blocking
@@ -154,7 +153,6 @@ class GraphIngestionAndBuildService:
         vector_store: PgVectorStorePort | None = None,
         graph_store: PropertyGraphStorePort | None = None,
         embedding_provider: EmbeddingProvider | None = None,
-        pii_redactor: PresidioPIIRedactor | None = None,
         node_parser: LlamaIndexHierarchicalNodeParser | None = None,
         kg_extractor: StructuredLLMExtractorAdapter | None = None,
         entity_resolver: CrossKBEntityResolver | None = None,
@@ -194,7 +192,6 @@ class GraphIngestionAndBuildService:
         self.embedding_provider = embedding_provider or SemanticFeatureHashEmbeddingProvider(
             default_dim=canonical_embedding_dim
         )
-        self.pii_redactor = pii_redactor or PresidioPIIRedactor(mode=PIIRedactionMode.REPLACE_TAG)
         self.vector_store = vector_store or InMemoryPgVectorStoreEmulator(
             embedding_provider=self.embedding_provider,
             canonical_dim=canonical_embedding_dim,
@@ -203,7 +200,6 @@ class GraphIngestionAndBuildService:
         self.node_parser = node_parser or LlamaIndexHierarchicalNodeParser(
             embedding_provider=self.embedding_provider,
             canonical_embedding_dim=canonical_embedding_dim,
-            pii_redactor=self.pii_redactor,
         )
         self.kg_extractor = kg_extractor or StructuredLLMExtractorAdapter(
             use_live_llm=use_live_llm,
@@ -235,7 +231,6 @@ class GraphIngestionAndBuildService:
         self.sources = SourceService(self)
         self._cancelled_job_ids: set[str] = set()
         self._cumulative_sibling_collisions_prevented: dict[str, int] = {}
-        self.pii_redaction_audit_counts: dict[str, int] = {}
         self._sync_jobs: dict[str, SyncJobRecord] = {}
         self._running_budget: dict[str, Any] = {}  # tenant -> the LLM budget of its running build
         self.active_job_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -298,7 +293,6 @@ class GraphIngestionAndBuildService:
             "builds_total": self.builds_total,
             "sync_jobs_cached": len(self._sync_jobs),
             "dlq_records_cached": len(self._dlq_records),
-            "pii_redaction_audit_counts": dict(self.pii_redaction_audit_counts),
         }
 
     # -------------------------------------------------------------------------
@@ -647,22 +641,14 @@ class GraphIngestionAndBuildService:
         kb_id: str,
         chunks: Sequence[VectorChunkRecord],
     ) -> int:
-        scrubbed_chunks: list[VectorChunkRecord] = []
         for chk in chunks:
             safe_tenant, _ = self.security.enforce_principal(
                 chk.tenant_id, required_role="writer"
             )
             chk.tenant_id = safe_tenant
-            res = self.pii_redactor.analyze_and_redact(chk.text)
-            chk.text = res.scrubbed_text
             if "acl_groups" not in chk.metadata:
                 chk.metadata["acl_groups"] = list(chk.acl_groups)
-            for k, v in res.redaction_counts.items():
-                self.pii_redaction_audit_counts[k] = (
-                    self.pii_redaction_audit_counts.get(k, 0) + v
-                )
-            scrubbed_chunks.append(chk)
-        return await self.vector_store.upsert_kb_chunks(kb_id, scrubbed_chunks)
+        return await self.vector_store.upsert_kb_chunks(kb_id, list(chunks))
 
     async def hydrate_from_registered_legacy_kbs(
         self,
@@ -737,10 +723,7 @@ class GraphIngestionAndBuildService:
                             continue
                         matched_old = cand_list.pop(0)
                         rewritten = inc_c.model_copy(deep=True)
-                        if not reference_mode:
-                            res = self.pii_redactor.analyze_and_redact(rewritten.text)
-                            rewritten.text = res.scrubbed_text
-                        else:
+                        if reference_mode:
                             rewritten.metadata = {
                                 **rewritten.metadata,
                                 "storage": "reference",
@@ -1042,7 +1025,6 @@ class GraphIngestionAndBuildService:
             parsed = self.node_parser.parse_documents_batch(
                 kb_docs,
                 native_kb_dim=native_kb_dim,
-                audit_counts=self.pii_redaction_audit_counts,
             )
             place: dict[str, int] = {}
             for chk in parsed:

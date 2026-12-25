@@ -54,6 +54,12 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 
+### Changed: masking happens on the way out (2026-12-25)
+- **Documents and tables are no longer changed when they are loaded.** Social security numbers, card numbers, bank accounts and secrets are masked in every REST and MCP answer, in exports and on the command line. Names, email addresses and phone numbers stay readable by default (`PII_ENTITIES`). Load documents again that an earlier version changed.
+- **Fixed: with Presidio's language model installed, as in our Docker image, social security numbers and some email addresses were not redacted.** Values with a fixed form no longer depend on Presidio, and its model is no longer downloaded at the first start.
+- More forms are found: numbers with spaces, all common card types, IBANs with their check sum, and the whole private key instead of its first line.
+- `hmac_pseudonymize` refuses to start without a key. It used one that is public in this repository.
+
 ### Found by the OKF test build (2026-12-24)
 - **Concepts were lost when the LLM's answer was cut off** (120 of 573 pages with a local 8B model). Every later build asked the same question and was cut at the same place. The writer now asks a second time for a short version, and marks such a concept `short_version` for the steward.
 - A build with an LLM now saves its facts every 200 passages per parallel call (`KG_FABRIC_LLM_CONCURRENCY`), at most every 2,000. With a local model, a crash could lose more than three hours of work. `KG_FABRIC_BUILD_BATCH_CHUNKS` still sets it.

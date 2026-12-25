@@ -3111,8 +3111,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         ).strip().lower()
         if self.existing_kb_storage not in {"reference", "copy"}:
             raise ValueError("existing_kb_storage must be 'reference' or 'copy'.")
-        # Set by the service: source text is PII-scrubbed on every read in reference mode.
-        self.reference_text_scrubber: Any = None
         self.dsn = dsn
         self.embedding_provider = embedding_provider
         self.canonical_dim = canonical_dim
@@ -4468,9 +4466,6 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             for cid in synced_cids
         }
 
-    def _scrub(self, text: str) -> str:
-        return self.reference_text_scrubber(text) if self.reference_text_scrubber else text
-
     async def resolve_reference_text(
         self, chunks: Sequence[VectorChunkRecord], tenant_id: str | None = None
     ) -> None:
@@ -4545,7 +4540,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         src = by_row.get((k, rid))
                         if src is None:
                             continue  # deleted at the source since the last sync
-                        it.text = self._scrub(str(src["txt"]))
+                        it.text = str(src["txt"])
                         if with_vectors and src["emb"]:
                             it.native_embedding = [float(x) for x in self._parse_json_safe(src["emb"])]
 
@@ -6407,11 +6402,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             )
                 results = _spread_documents(list(fused_map.values()), top_k)
                 spread = True
-                # Text is read (and scrubbed) only for what is returned: with hundreds of KBs the
+                # Text is read only for what is returned: with hundreds of KBs the
                 # candidates outnumber the results by two orders of magnitude.
-                for res in results:
-                    if res.text:
-                        res.text = self._scrub(res.text)
                 await self._resolve_reference_text(results, tenant_id=tenant_id, kbs=kbs)
 
         return results if spread else _spread_documents(results, top_k)

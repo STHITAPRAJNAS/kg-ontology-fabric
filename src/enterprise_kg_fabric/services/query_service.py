@@ -109,6 +109,7 @@ class GraphQueryAndRetrievalService:
         embedding_provider: EmbeddingProvider | None = None,
         model_router: FederatedEmbeddingModelRouter | None = None,
         pii_redactor: PresidioPIIRedactor | None = None,
+        question_redactor: PresidioPIIRedactor | None = None,
         kg_extractor: StructuredLLMExtractorAdapter | None = None,
         graph_analytics: GraphAnalyticsEngine | None = None,
         reranker: PluggableCrossEncoderReranker | None = None,
@@ -145,6 +146,7 @@ class GraphQueryAndRetrievalService:
         )
         self.model_router = model_router or FederatedEmbeddingModelRouter(self.embedding_provider)
         self.pii_redactor = pii_redactor or PresidioPIIRedactor(mode=PIIRedactionMode.REPLACE_TAG)
+        self._question_redactor = question_redactor or self.pii_redactor
         self.vector_store = vector_store or InMemoryPgVectorStoreEmulator(
             embedding_provider=self.embedding_provider,
             canonical_dim=canonical_embedding_dim,
@@ -307,7 +309,7 @@ class GraphQueryAndRetrievalService:
             return
         try:
             await self.vector_store.record_query_miss(
-                build_query_miss(request, resp, caller=caller, scrub=self.pii_redactor.scrub)
+                build_query_miss(request, resp, caller=caller, scrub=self._question_redactor.scrub)
             )
         except Exception:
             self._metrics["query_miss_log_failures_total"] += 1
@@ -1441,7 +1443,6 @@ class GraphQueryAndRetrievalService:
                 "builds_total": 0,
                 "sync_jobs_cached": 0,
                 "dlq_records_cached": 0,
-                "pii_redaction_audit_counts": {},
             }
         )
         worker_status = (
@@ -1460,7 +1461,7 @@ class GraphQueryAndRetrievalService:
             "readiness": self.get_readiness_status(),
             "route_latency_stats": self.get_route_latency_stats(),
             "last_quality_scores": scores,
-            "pii_redaction_audit_counts": ing_counts["pii_redaction_audit_counts"],
+            "pii_redaction_audit_counts": dict(self.pii_redactor.counts),
         }
 
     def get_prometheus_metrics_text(self, tenant_id: str | None = None) -> str:
@@ -1558,10 +1559,7 @@ class GraphQueryAndRetrievalService:
         ing_counts = (
             self._ingestion.get_operational_counts()
             if self._ingestion is not None
-            else {
-                "sync_jobs_cached": 0,
-                "pii_redaction_audit_counts": {},
-            }
+            else {"sync_jobs_cached": 0}
         )
         dlq_count = (
             len(self._ingestion.list_dlq_records(tenant_id))
@@ -1597,7 +1595,7 @@ class GraphQueryAndRetrievalService:
             "active_graph_edges_count": len(active_edges),
             "historical_superseded_edges_count": len(all_edges) - len(active_edges),
             "pii_engine_used": self.pii_redactor.engine_name,
-            "pii_redaction_audit_counts": ing_counts["pii_redaction_audit_counts"],
+            "pii_redaction_audit_counts": dict(self.pii_redactor.counts),
             "llm_extractor_backend": self.kg_extractor.active_backend,
             "llm_circuit_breaker_state": self.kg_extractor.circuit_breaker.state,
             "reranker_engine": self.reranker.engine_name,

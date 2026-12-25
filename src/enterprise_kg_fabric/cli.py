@@ -504,7 +504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_held=True,
             )
             await svc.close()
-            return out_data, media_type
+            return svc.pii_redactor.mask_file(out_data), media_type
 
         try:
             asyncio.get_running_loop()
