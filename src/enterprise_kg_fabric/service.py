@@ -84,6 +84,7 @@ from .ontology_governance import (
     OntologyProposalRecord,
     OntologyTBoxDiff,
 )
+from .ontology_anything import OntologyAnythingClient
 from .ontology_inducer import AutomatedOntologyInducer
 from .pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from .rag_engine import EnterpriseHybridGraphRAGEngine
@@ -503,6 +504,7 @@ class EnterpriseKGOntologyService:
             model_name=llm_model,
             use_live_llm=use_live_llm,
             fallback_extractor=LlamaIndexSchemaAndDynamicExtractor(),
+            extraction_service=OntologyAnythingClient.from_env(use_live_llm),
         )
 
         domain_pack_name = os.getenv("KG_FABRIC_DOMAIN_PACK", "cloud_sre").strip().lower()

@@ -1598,7 +1598,7 @@ class GraphQueryAndRetrievalService:
             "historical_superseded_edges_count": len(all_edges) - len(active_edges),
             "pii_engine_used": self.pii_redactor.engine_name,
             "pii_redaction_audit_counts": ing_counts["pii_redaction_audit_counts"],
-            "llm_extractor_backend": self.kg_extractor.active_backend,
+            "llm_extractor_backend": self.kg_extractor.extraction_backend,
             "llm_circuit_breaker_state": self.kg_extractor.circuit_breaker.state,
             "reranker_engine": self.reranker.engine_name,
             "docling_multimodal_available": MultimodalDocumentIngestor.docling_available(),
