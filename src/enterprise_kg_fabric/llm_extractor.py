@@ -19,6 +19,7 @@ from .claim_checker import (
 )
 from .llama_index_bridge import LlamaIndexSchemaAndDynamicExtractor
 from .llm_budget import LLMBudget, LLMStage
+from .llm_claude import DEFAULT_BEDROCK_MODEL, ClaudeAnswerError, ClaudeCaller, ClaudeError
 from .models import (
     ChunkExtractionResult,
     EnterpriseCompiledTBox,
@@ -129,8 +130,8 @@ def _classes_when_turned(
 
 class StructuredLLMExtractorAdapter:
     """
-    Reuses best-in-class Structured-Output LLM SDKs (`google-genai`, `boto3` Bedrock Converse,
-    `openai`) with constrained Pydantic JSON schemas + `AsyncCircuitBreaker` protection,
+    Reuses best-in-class Structured-Output LLM SDKs (`google-genai`, `openai`,
+    `anthropic` for the Claude API and Bedrock) with constrained Pydantic JSON schemas + `AsyncCircuitBreaker` protection,
     and automatically enriches extracted triples with N-ary reified claim qualifiers
     (`condition`, `approved_by`, `negated`).
 
@@ -167,6 +168,8 @@ class StructuredLLMExtractorAdapter:
         ).strip().lower() or "exact"
         if provider == "anthropic":
             default_model = "claude-haiku-5-5"
+        elif provider == "bedrock":
+            default_model = DEFAULT_BEDROCK_MODEL
         elif provider == "ollama":
             default_model = "qwen3:8b"
         else:
@@ -188,9 +191,11 @@ class StructuredLLMExtractorAdapter:
         # Anthropic is used only when asked for by name, so an ANTHROPIC_API_KEY that happens to be
         # in the environment never silently changes which model an "auto" deployment calls.
         self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
-        self._anthropic: Any = None
+        self._claude: ClaudeCaller | None = None
         self.llm_usage: dict[str, int] = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
         self.use_live_llm = use_live_llm
+        if use_live_llm and (provider == "bedrock" or (provider == "anthropic" and self.anthropic_key)):
+            self._claude_caller()  # wrong settings are reported at the start, not once per passage
         self.fallback = fallback_extractor or LlamaIndexSchemaAndDynamicExtractor()
         self.circuit_breaker = AsyncCircuitBreaker(failure_threshold=4, recovery_timeout_sec=30.0)
 
@@ -472,67 +477,23 @@ class StructuredLLMExtractorAdapter:
         raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.S).strip()
         return _LLMStructuredExtractionPayload.model_validate_json(raw)
 
-    def _anthropic_client(self) -> Any:
-        if self._anthropic is None:
-            import anthropic
+    def _claude_caller(self) -> ClaudeCaller:
+        if self._claude is None:
+            self._claude = ClaudeCaller(self.provider, self.model_name, usage=self.llm_usage)
+        return self._claude
 
-            # A key that is not scoped to one workspace must name the workspace on every request.
-            workspace = os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip()
-            self._anthropic = anthropic.Anthropic(
-                default_headers={"anthropic-workspace-id": workspace} if workspace else None
-            )
-        return self._anthropic
-
-    def _record_anthropic_usage(self, response: Any) -> None:
-        self.llm_usage["calls"] += 1
-        self.llm_usage["input_tokens"] += int(response.usage.input_tokens or 0)
-        self.llm_usage["output_tokens"] += int(response.usage.output_tokens or 0)
-
-    def _call_anthropic_structured(
+    def _call_claude_structured(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
     ) -> _LLMStructuredExtractionPayload:
-        # The ontology (stable across chunks) goes in the system prompt, the chunk in the user turn.
-        response = self._anthropic_client().messages.parse(
-            model=self.model_name,
-            max_tokens=4096,
-            system=(
-                "Extract factual knowledge graph triples with optional N-ary qualifiers "
-                "(condition, approved_by) strictly using these ontology classes and predicates. "
-                "Return no triples when the text states no such fact.\n"
-                f"{self._ontology_brief(tbox)}"
-            ),
-            output_config={"effort": "low"},
-            messages=[{"role": "user", "content": f"Text:\n{chunk.text}"}],
-            output_format=_LLMStructuredExtractionPayload,
-        )
-        self._record_anthropic_usage(response)
-        if response.stop_reason in ("refusal", "max_tokens") or response.parsed_output is None:
-            raise RuntimeError(f"Anthropic extraction did not complete (stop_reason={response.stop_reason}).")
-        return response.parsed_output
-
-    def _call_bedrock_structured(
-        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
-    ) -> _LLMStructuredExtractionPayload:
-        import boto3
-
-        client = boto3.client(
-            "bedrock-runtime",
-            region_name=os.environ.get("AWS_REGION", "us-east-1"),
-        )
-        resp = client.converse(
-            modelId=self.model_name,
-            inferenceConfig={"temperature": 0.0, "maxTokens": 2048},
-            messages=[
-                {
-                    "role": "user",
-                    "content": [{"text": self._build_extraction_prompt(chunk, tbox)}],
-                }
-            ],
-        )
-        content_blocks = resp.get("output", {}).get("message", {}).get("content", [])
-        text = "".join(b.get("text", "") for b in content_blocks if isinstance(b, dict)).strip()
-        m = re.search(r"\{.*\}", text, re.S)
-        return _LLMStructuredExtractionPayload.model_validate_json(m.group(0) if m else "{}")
+        """Bedrock and the Claude API. The instructions go into the system prompt, which can be cached."""
+        prompt = self._build_extraction_prompt(chunk, tbox)
+        head = prompt[: -len(chunk.text)] if chunk.text and prompt.endswith(chunk.text) else ""
+        head = head.removesuffix("Text:\n")
+        raw = self._claude_caller().ask(prompt[len(head) :], head.strip(), self._OLLAMA_EXTRACTION_SCHEMA)
+        try:
+            return _LLMStructuredExtractionPayload.model_validate_json(raw)
+        except ValueError:  # pydantic's message would quote the answer
+            raise ClaudeAnswerError("The answer does not have the expected fields.") from None
 
     def extract_from_chunk(
         self,
@@ -569,9 +530,9 @@ class StructuredLLMExtractorAdapter:
             elif self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
                 live_caller = self._call_openai_structured
             elif self.provider == "anthropic" and self.anthropic_key:
-                live_caller = self._call_anthropic_structured
+                live_caller = self._call_claude_structured
             elif self.provider == "bedrock":
-                live_caller = self._call_bedrock_structured
+                live_caller = self._call_claude_structured
 
             if live_caller is None and self.provider != "auto":
                 raise ExtractionUnavailableError(
@@ -591,7 +552,8 @@ class StructuredLLMExtractorAdapter:
                 payload = live_caller(chunk, tbox)
                 breaker.record_success()
             except Exception as exc:
-                breaker.record_failure()
+                if not getattr(exc, "service_is_up", False):
+                    breaker.record_failure()
                 raise ExtractionUnavailableError(
                     f"Live LLM extraction failed for chunk '{chunk.chunk_id}' ({self.extraction_backend}): {exc}"
                 ) from exc
@@ -874,37 +836,16 @@ class StructuredLLMExtractorAdapter:
                 out = (resp.choices[0].message.content or "").strip()
                 out = re.sub(r"<think>.*?</think>\s*", "", out, flags=re.S).strip()
                 return out or None
-            if self.provider == "anthropic" and self.anthropic_key:
-                kwargs: dict[str, Any] = {"system": system_prompt} if system_prompt else {}
-                response = self._anthropic_client().messages.create(
-                    model=self.model_name,
-                    max_tokens=8000,
-                    messages=[{"role": "user", "content": prompt}],
-                    **kwargs,
-                )
-                self._record_anthropic_usage(response)
+            if self.provider == "bedrock" or (self.provider == "anthropic" and self.anthropic_key):
+                schema = json_format if isinstance(json_format, dict) and json_format else None
+                answer = self._claude_caller().ask(prompt, system_prompt, schema)
                 self.circuit_breaker.record_success()
-                if response.stop_reason == "refusal":
-                    return None
-                return "".join(b.text for b in response.content if b.type == "text").strip() or None
-            if self.provider == "bedrock":
-                import boto3
-
-                client = boto3.client(
-                    "bedrock-runtime",
-                    region_name=os.environ.get("AWS_REGION", "us-east-1"),
-                )
-                full_prompt = f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt
-                resp = client.converse(
-                    modelId=self.model_name,
-                    inferenceConfig={"temperature": 0.0, "maxTokens": 1024},
-                    messages=[{"role": "user", "content": [{"text": full_prompt}]}],
-                )
-                blocks = resp.get("output", {}).get("message", {}).get("content", [])
-                self.circuit_breaker.record_success()
-                return "".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip() or None
-        except Exception:
-            self.circuit_breaker.record_failure()
+                return answer
+        except Exception as exc:
+            if not getattr(exc, "service_is_up", False):
+                self.circuit_breaker.record_failure()
+            # Only our own messages are known to hold no document text
+            logger.warning("LLM call failed (%s): %s", self.active_backend, exc if isinstance(exc, ClaudeError) else type(exc).__name__)
         return None
 
     async def generate_text_async(
