@@ -5,6 +5,9 @@ Documents, labels, schema and scoring rules come from ontology-anything. Both sy
 text with the same local model and the same three entity types and nine relations. The labels were
 made by people for Re-DocRED, CrossRE, RED-FM and KLUE-NER, not by us.
 
+The default model, qwen3:8b on Ollama, is a model for development. Production uses Claude Sonnet on
+Amazon Bedrock, so a result with qwen3:8b is not a production result. See "A hosted model" below.
+
     python examples/competitors/public_bench.py ours   --data OA/datasets/open --split dev --out runs/dev
     python examples/competitors/public_bench.py theirs --data OA/datasets/open --split dev --out runs/dev
     python examples/competitors/public_bench.py score  --data OA/datasets/open --split dev --out runs/dev
@@ -25,6 +28,18 @@ OA is a clone of ontology-anything. Its data stays there: some labels are GPL. T
 goes on where it was. A run with other settings needs another `--out`. What a system could not read
 counts as not found; what it did read counts. `--retry-errors` runs documents with an error again, for
 either system.
+
+A hosted model. ontology-anything talks to OpenRouter or to any OpenAI-compatible address. Bedrock has no
+such address for Claude, so both systems go through one gateway to one Bedrock model, for example LiteLLM
+with `model: bedrock/converse/us.anthropic.claude-sonnet-5-5`. This costs money. It stops before the
+next document when the tokens are used up, and `--limit 20` keeps it small:
+
+    BENCH_KEY=... python examples/competitors/public_bench.py ours --provider gateway --model claude-sonnet \
+        --llm-url https://GATEWAY/v1 --key-env BENCH_KEY --token-budget 500000 \
+        --categories redocred --limit 20 --data OA/datasets/open --split dev --out runs/sonnet
+
+and the same with `theirs`. Their decision model (TypeSafe Jev) is only on OpenRouter, so theirs runs
+without it here, as with every other server. Their recorded hosted run has it; see `hosted`.
 """
 from __future__ import annotations
 
@@ -44,9 +59,9 @@ from typing import Any
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import metered_gateway  # noqa: E402
 from open_bench_scoring import paired_bootstrap, score_document, summary  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[2]
 Doc = dict[str, Any]
 
 
@@ -147,8 +162,8 @@ def our_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[Do
     def run(doc: Doc) -> dict[str, Any]:
         # A new adapter per document: its circuit breaker must not carry failures to the next one
         llm = StructuredLLMExtractorAdapter(
-            provider="ollama", model_name=args.model, use_live_llm=True, ollama_base_url=args.ollama_url,
-            ollama_timeout_sec=args.call_timeout,
+            provider="openai" if args.provider == "gateway" else "ollama", model_name=args.model, use_live_llm=True,
+            ollama_base_url=args.ollama_url, ollama_timeout_sec=args.call_timeout,
         )
         chunks = parser.parse_document(
             RawDocumentInput(doc_id=doc["id"], kb_id="bench", tenant_id="bench", title=doc["id"], content=doc["text"]),
@@ -201,14 +216,15 @@ def their_config(args: argparse.Namespace) -> str:
     five came back empty, and the `openai_compatible` kind did no better. One call at a time, as for ours, so no call waits behind another until it
     times out. They have no decision model for this server, so their tool takes its LLM-only path.
     """
-    url = args.ollama_url.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
+    kind = "openai_compatible" if args.provider == "gateway" else args.oa_kind
+    url = (args.relay_url if args.provider == "gateway" else args.ollama_url).replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
     lines = [
         "[limits]", "max_concurrent_ai_calls = 1", "",
-        "[[providers]]", 'name = "local"', f'kind = "{args.oa_kind}"',
-        f'base_url = "{url}{"/v1" if args.oa_kind == "openai_compatible" else ""}"',
+        "[[providers]]", 'name = "local"', f'kind = "{kind}"',
+        f'base_url = "{url}{"/v1" if args.provider == "ollama" and kind == "openai_compatible" else ""}"',
         f'text_model = "{args.model}"', f"timeout_secs = {args.call_timeout}",
     ]
-    if args.oa_kind == "ollama":
+    if kind == "ollama":
         lines += ["num_ctx = 16384", *([] if args.oa_think == "default" else [f"think = {args.oa_think}"])]
     return "\n".join(lines) + "\n"
 
@@ -289,19 +305,20 @@ def said(*cmd: str) -> str:
 
 
 def settings(system: str, dataset: str, args: argparse.Namespace) -> dict[str, Any]:
-    tags = httpx.get(f"{args.ollama_url}/api/tags", timeout=30).json()["models"]
-    out = {
-        "system": system,
-        "data": dataset,
-        "model": args.model,
-        "model_digest": next((m["digest"] for m in tags if m["name"] == args.model), None),
-        "ollama": httpx.get(f"{args.ollama_url}/api/version", timeout=30).json()["version"],
-        "call_timeout": args.call_timeout,
-    }
+    out = {"system": system, "data": dataset, "provider": args.provider, "model": args.model, "call_timeout": args.call_timeout}
+    if args.provider == "ollama":
+        tags = httpx.get(f"{args.ollama_url}/api/tags", timeout=30).json()["models"]
+        out["model_digest"] = next((m["digest"] for m in tags if m["name"] == args.model), None)
+        out["ollama"] = httpx.get(f"{args.ollama_url}/api/version", timeout=30).json()["version"]
+    else:
+        out |= {"llm_url": args.llm_url, "least_output_tokens": args.least_output_tokens}
     if system == "ours":
+        import enterprise_kg_fabric
+
+        app = str(Path(enterprise_kg_fabric.__file__).resolve().parents[2])  # the checkout that really runs
         return out | {
-            "src_tree": said("git", "-C", str(ROOT), "rev-parse", "HEAD:src"),  # changes only when the app does
-            "changed_files": said("git", "-C", str(ROOT), "status", "--porcelain", "--", "src").splitlines(),
+            "src_tree": said("git", "-C", app, "rev-parse", "HEAD:src"),  # changes only when the app does
+            "changed_files": said("git", "-C", app, "status", "--porcelain", "--", "src").splitlines(),
             "chunk_chars": args.chunk_chars,
             "names_of_people_redacted": False,
             "env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("KG_FABRIC_") and "KEY" not in k and "PASS" not in k and "DSN" not in k},
@@ -309,7 +326,8 @@ def settings(system: str, dataset: str, args: argparse.Namespace) -> dict[str, A
     return out | {
         "image": said("docker", "image", "inspect", args.oa_image, "--format", "{{.Id}}"),
         "version": said("docker", "run", "--rm", args.oa_image, "--version"),
-        "config": their_config(args),
+        # The port of the relay is new in every run
+        "config": their_config(args).replace(args.relay_url.rpartition(":")[2] or "-", "RELAY"),
         "doc_timeout": args.doc_timeout,
         "mode": "strict",
     }
@@ -386,16 +404,31 @@ def run_system(system: str, args: argparse.Namespace) -> int:
     print(f"{system}: {len(docs)} documents, {len(todo)} to do", flush=True)
     if not todo:
         return 0
+    meter = None
+    if args.provider == "gateway":
+        args.relay_url, meter, _ = metered_gateway.start(
+            args.llm_url, os.environ[args.key_env], args.model, args.least_output_tokens, args.call_timeout
+        )
+        # Our adapter reads these. The real key stays in the relay
+        os.environ |= {"OPENAI_BASE_URL": args.relay_url, "OPENAI_API_KEY": "not-needed"}
     run = (our_runner if system == "ours" else their_runner)(schema, args)
+    spent = sum((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0) for r in done.values())
     with gpu(args) as turn, lines.open("a", encoding="utf-8") as f:
         if f.tell():
             f.write("\n")  # ends a line that a crash cut; empty lines are skipped
         for d in todo:
+            if args.token_budget and spent >= args.token_budget:
+                print(f"stopped: {spent} tokens used of {args.token_budget}", flush=True)
+                return 3
             turn.take()
+            before = meter.read() if meter else {}
             # The runner gets the text only. The labels stay here.
             t0 = time.perf_counter()
             row = {"doc_id": d["id"], **run({"id": d["id"], "text": d["text"]})}
             row["seconds"] = round(time.perf_counter() - t0, 1)
+            if meter:  # counted in one place for both systems
+                row |= {k: v - before[k] for k, v in meter.read().items()}
+            spent += (row.get("tokens_in") or 0) + (row.get("tokens_out") or 0)
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
             print(
@@ -433,6 +466,14 @@ def effort(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def score_runs(args: argparse.Namespace) -> int:
     docs, _, dataset = load(args.data, args.split)
+    made = {s: json.loads((args.out / f"{s}.settings.json").read_text(encoding="utf-8")) for s in ("ours", "theirs")}
+    model = made["ours"].get("model")
+    if any(made["ours"].get(k) != made["theirs"].get(k) for k in ("data", "provider", "model", "model_digest", "llm_url")):
+        print("The two runs differ in data or model. That is no fair comparison.", file=sys.stderr)
+        return 2
+    note = f"model: {model}"
+    if made["ours"].get("provider") != "gateway":
+        note += " on Ollama, a development model. This is NOT the production result (Claude Sonnet on Amazon Bedrock)."
     rows = {s: read_lines(args.out / f"{s}.jsonl") for s in ("ours", "theirs")}
     both = [d for d in docs if all(d["id"] in r for r in rows.values())]
     left_out = {s: len(r) - len(both) for s, r in rows.items()}
@@ -440,7 +481,7 @@ def score_runs(args: argparse.Namespace) -> int:
         print("No document was read by both systems yet.", file=sys.stderr)
         return 1
     counts = {s: {d["id"]: score_document(d, d["text"], r[d["id"]]) for d in both} for s, r in rows.items()}
-    report: dict[str, Any] = {"data": dataset, "documents_in_split": len(docs), "scored": len(both), "only_one_system": left_out, "groups": {}}
+    report: dict[str, Any] = {"data": dataset, "note": note, "documents_in_split": len(docs), "scored": len(both), "only_one_system": left_out, "groups": {}}
     for name, belongs in GROUPS.items():
         ids = [d["id"] for d in both if belongs(d)]
         if not ids:
@@ -458,7 +499,7 @@ def score_runs(args: argparse.Namespace) -> int:
     report["per_document"] = {s: {i: vars(c) for i, c in x.items()} for s, x in counts.items()}
     (args.out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
 
-    print(f"{dataset}: {len(both)} of {len(docs)} documents read by both systems")
+    print(f"{dataset}: {len(both)} of {len(docs)} documents read by both systems\n{note}")
     for name, g in report["groups"].items():
         print(f"\n{name} ({g['ours']['documents']} of {g['of_documents']} documents)")
         for m, label in (("entity_f1", "entity F1"), ("relation_f1", "relation F1"), ("unsupported_share", "unsupported")):
@@ -534,7 +575,12 @@ def main() -> int:
     ap.add_argument("--categories", nargs="+", default=["redocred", "crossre", "redfm"], help="klue_ner is Korean and has entities only")
     ap.add_argument("--limit", type=int, default=0, help="documents per category and language; 0 is all")
     ap.add_argument("--retry-errors", action="store_true")
+    ap.add_argument("--provider", default="ollama", choices=["ollama", "gateway"], help="gateway: a hosted model, costs money")
     ap.add_argument("--model", default="qwen3:8b")
+    ap.add_argument("--llm-url", help="gateway: OpenAI-compatible address, ending in /v1")
+    ap.add_argument("--key-env", help="gateway: NAME of the environment variable that holds the key")
+    ap.add_argument("--token-budget", type=int, default=0, help="stop before the next document when a system has used this many tokens")
+    ap.add_argument("--least-output-tokens", type=int, default=8000, help="gateway: raise lower answer limits to this, for both")
     ap.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     ap.add_argument("--call-timeout", type=int, default=600, help="seconds for one LLM call, the same for both")
     ap.add_argument("--gpu-lock", type=Path, help="a directory that jobs create while they use the GPU")
@@ -554,6 +600,12 @@ def main() -> int:
     ap.add_argument("--published", type=Path)
     ap.add_argument("--strategy", default="grounded_v17")
     args = ap.parse_args()
+    args.relay_url = ""
+    if args.provider == "gateway" and args.step in ("ours", "theirs"):
+        if not (args.llm_url and args.key_env and args.token_budget):
+            ap.error("--provider gateway needs --llm-url, --key-env and --token-budget")
+        if not os.environ.get(args.key_env):
+            ap.error(f"the environment variable {args.key_env} is empty")
     if args.step == "score":
         return score_runs(args)
     if args.step in ("check", "hosted"):

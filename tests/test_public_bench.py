@@ -2,9 +2,12 @@
 import argparse
 import json
 import sys
+import threading
 import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 pytest.importorskip("numpy")
@@ -157,7 +160,7 @@ def _run(monkeypatch, data, out, *more, answer=None, config="a"):
 
     monkeypatch.setattr(public_bench, "our_runner", runner)
     monkeypatch.setattr(public_bench, "their_runner", runner)
-    monkeypatch.setattr(public_bench, "settings", lambda *a: {"config": config, "changed_files": []})
+    monkeypatch.setattr(public_bench, "settings", lambda system, dataset, args: {"config": config, "changed_files": [], "model": args.model})
     monkeypatch.setattr(sys, "argv", ["x", more[0], "--data", str(data), "--out", str(out), *more[1:]])
     return public_bench.main(), seen
 
@@ -216,10 +219,69 @@ def test_their_partial_answer_counts_and_their_failure_is_kept(tmp_path, monkeyp
 
     monkeypatch.setattr(public_bench.subprocess, "run", lambda *a, **k: Done)
     args = argparse.Namespace(
-        out=tmp_path, model="m", ollama_url="http://127.0.0.1:1", call_timeout=5, doc_timeout=5, oa_kind="ollama", oa_think="false", oa_image="x"
+        out=tmp_path, model="m", ollama_url="http://127.0.0.1:1", call_timeout=5, doc_timeout=5, oa_kind="ollama", oa_think="false", oa_image="x",
+        provider="ollama", relay_url="",
     )
     row = public_bench.their_runner({}, args)({"id": "d", "text": "Mina Park\n"})
     assert (len(row["entities"]), row.get("partial")) == (found, partial)
     assert (row["error"] is None) == (status != 1)
     config = (tmp_path / "theirs_work" / "config.toml").read_text(encoding="utf-8")
     assert "host.docker.internal:1\"" in config and "think = false" in config
+
+
+def test_two_models_are_not_compared(tmp_path, monkeypatch):
+    data, out = _data(tmp_path / "d", "ontology-open"), tmp_path / "out"
+    _run(monkeypatch, data, out, "ours")
+    _run(monkeypatch, data, out, "theirs", "--model", "another")
+    assert _run(monkeypatch, data, out, "score")[0] == 2
+
+
+@pytest.fixture
+def hosted_model():
+    """Stands in for a gateway in front of a hosted model."""
+    seen = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.headers["Authorization"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            out = json.dumps({"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 70, "completion_tokens": 30}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/v1", seen
+    server.shutdown()
+
+
+def test_a_hosted_run_is_counted_and_stops_at_its_budget(tmp_path, monkeypatch, hosted_model):
+    url, seen = hosted_model
+    data, out = _data(tmp_path / "d", "ontology-open"), tmp_path / "out"
+    monkeypatch.setenv("BENCH_KEY", "secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+
+    def answer(_):
+        body = {"model": "x", "temperature": 0, "max_tokens": 2048, "messages": []}
+        r = httpx.post(public_bench.os.environ["OPENAI_BASE_URL"] + "/chat/completions", json=body)
+        assert r.status_code == 200
+        return {"entities": [], "relations": [], "error": None, "calls": 0}
+
+    more = ["ours", "--provider", "gateway", "--model", "sonnet", "--llm-url", url, "--key-env", "BENCH_KEY", "--token-budget", "150"]
+    assert _run(monkeypatch, data, out, *more, answer=answer) == (3, ["dev_redocred_000", "dev_redocred_001"])
+    assert seen == [("Bearer secret", {"model": "sonnet", "max_tokens": 8000, "messages": []})] * 2
+    row = public_bench.read_lines(out / "ours.jsonl")["dev_redocred_000"]
+    assert (row["calls"], row["tokens_in"], row["tokens_out"]) == (1, 70, 30)
+    assert _run(monkeypatch, data, out, *more, answer=answer) == (3, [])
+    assert "secret" not in "".join(p.read_text(encoding="utf-8") for p in out.iterdir())
+
+
+def test_a_hosted_run_needs_a_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["x", "ours", "--data", str(tmp_path), "--provider", "gateway", "--llm-url", "u", "--key-env", "K"])
+    with pytest.raises(SystemExit):
+        public_bench.main()
