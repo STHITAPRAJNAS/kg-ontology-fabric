@@ -8,7 +8,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +66,7 @@ from ..models import (
 )
 from ..multimodal_ingestor import MultimodalDocumentIngestor
 from ..ontology_inducer import OWLSHACLCompiler
+from ..page_reader import KeptPages
 from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
@@ -238,6 +240,7 @@ class GraphIngestionAndBuildService:
         self.pii_redaction_audit_counts: dict[str, int] = {}
         self._sync_jobs: dict[str, SyncJobRecord] = {}
         self._running_budget: dict[str, Any] = {}  # tenant -> the LLM budget of its running build
+        self._kept_pages: dict[str, KeptPages] = {}  # tenant -> what its running job knows about the pages
         self.active_job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._dlq_records: list[DLQFailedChunkRecord] = []
         self._sync_worker_task: asyncio.Task[Any] | None = None
@@ -260,6 +263,15 @@ class GraphIngestionAndBuildService:
         self.governance = contract
         if schema_induce_fn is not None:
             self._schema_induce_fn = schema_induce_fn
+
+    @contextmanager
+    def keep_pages(self, tenant_id: str) -> Iterator[None]:
+        """Builds of this tenant inside the block read and compare again only what changed since the last one."""
+        self._kept_pages[tenant_id] = KeptPages()
+        try:
+            yield
+        finally:
+            self._kept_pages.pop(tenant_id, None)
 
     def _say(self, tenant_id: str, what: str) -> None:
         if self._concepts_service is not None:
@@ -1685,7 +1697,8 @@ class GraphIngestionAndBuildService:
             selected_page_sigs: list[str] = []
 
             if eff_page_selection == "scored":
-                from ..page_assembler import PageRecord, assemble_pages, page_text
+                from ..page_assembler import PageRecord
+                from ..page_reader import PageReader
                 from ..call_watch import MAX_FAILED_TRIES, NO_ANSWER
                 from ..page_kind_resolver import ResolvedKind
                 from ..page_scorer import PageKind, score_pages
@@ -1697,42 +1710,24 @@ class GraphIngestionAndBuildService:
                     for kb in registered_kbs
                     if target_kb_filter is None or kb.kb_id in target_kb_filter
                 }
-                prose_chunks_by_id: dict[str, VectorChunkRecord] = {}
-                zero_model_kb_doc_ids: dict[str, set[str]] = {}
-                watermarks_by_kb: dict[str, dict[str, KBWatermarkState]] = {}
-
-                for kb in regs_by_id.values():
-                    kb_all = await self.vector_store.fetch_kb_chunks(
-                        kb.kb_id,
-                        only_unindexed_or_changed=False,
-                        tenant_id=safe_tenant,
-                        resolve_reference_text=True,
-                    )
-                    total_chunks_inspected += len(kb_all)
-                    watermarks_by_kb[kb.kb_id] = await self.vector_store.fetch_watermarks_for_kb(
-                        kb.kb_id
-                    )
-                    for chk in kb_all:
-                        if chk.metadata.get("zero_model_parsed") is True:
-                            zero_model_kb_doc_ids.setdefault(kb.kb_id, set()).add(chk.doc_id)
-                        else:
-                            prose_chunks_by_id[chk.chunk_id] = chk
-
-                # In a thread: on thousands of pages this takes minutes, and the job's heartbeat has to go on
-                pages, _ = await run_blocking(assemble_pages, list(prose_chunks_by_id.values()), regs_by_id)
+                reader = PageReader(
+                    self.vector_store, safe_tenant, regs_by_id, kept=self._kept_pages.get(safe_tenant)
+                )
+                read = await reader.read_all(lambda what: self._say(safe_tenant, what))
+                pages = read.pages
+                total_chunks_inspected = read.passages
+                zero_model_kb_doc_ids = read.zero_model_docs
                 pages_by_key: dict[tuple[str, str], PageRecord] = {
                     (p.kb_id, p.page_id): p for p in pages
                 }
-                texts = await run_blocking(
-                    lambda: {f"{p.kb_id}::{p.page_id}": page_text(p, prose_chunks_by_id) for p in pages}
-                )
                 await self.vector_store.prune_query_misses(
                     safe_tenant, max_age_days=miss_retention_days()
                 )
                 demand_pages = await demanded_pages(self.vector_store, safe_tenant, pages)
                 self._say(safe_tenant, f"scoring {len(pages)} pages")
+                # In a thread: on many pages this takes minutes, and the job's heartbeat has to go on
                 scores = await run_blocking(
-                    lambda: score_pages(pages, texts, demand_pages=demand_pages, embedding_provider=self.embedding_provider)
+                    lambda: score_pages(pages, facts=read.facts, copies=read.copies, demand_pages=demand_pages)
                 )
                 # Bound max_pages by 50% extraction share when an explicit integer/budget ceiling was provided
                 explicit_max_pages: int | None = None
@@ -1740,31 +1735,27 @@ class GraphIngestionAndBuildService:
                     ext_quota = active_budget.snapshot()["allocated_by_stage"].get("EXTRACTION", 0)
                     if ext_quota < 10**8:
                         explicit_max_pages = max(1, ext_quota)
-                prior_selections = await self.vector_store.list_page_selections(
-                    safe_tenant, caller_acl_groups=None
-                )
+                prior_by_key = await self.vector_store.list_page_states(safe_tenant)
                 prior_selected_sigs: dict[tuple[str, str], tuple[str, str]] = {
-                    (ps.kb_id, ps.page_id): (ps.page_version, ps.content_sha256)
-                    for ps in prior_selections
-                    if (
-                        ps.status.value if hasattr(ps.status, "value") else str(ps.status)
-                    ).upper()
-                    in {"SELECTED", "EXPLORATION"}
+                    key: (ps.page_version, ps.content_sha256)
+                    for key, ps in prior_by_key.items()
+                    if ps.status in {"SELECTED", "EXPLORATION"}
                 }
-
-                selections = select_pages(
-                    scores,
-                    pages=pages_by_key,
-                    max_pages=explicit_max_pages,
-                    fraction=page_share(),
-                    already_read={
-                        (ps.kb_id, ps.page_id)
-                        for ps in prior_selections
-                        if (ps.kb_id, ps.page_id) in prior_selected_sigs
-                        and "concept_open" not in ps.score_json
-                        and (now := pages_by_key.get((ps.kb_id, ps.page_id))) is not None
-                        and (now.version, now.content_sha256) == prior_selected_sigs[(ps.kb_id, ps.page_id)]
-                    },
+                already_read = {
+                    key
+                    for key, sig in prior_selected_sigs.items()
+                    if "concept_open" not in prior_by_key[key].notes
+                    and (now := pages_by_key.get(key)) is not None
+                    and (now.version, now.content_sha256) == sig
+                }
+                selections = await run_blocking(
+                    lambda: select_pages(
+                        scores,
+                        pages=pages_by_key,
+                        max_pages=explicit_max_pages,
+                        fraction=page_share(),
+                        already_read=already_read,
+                    )
                 )
 
                 # Tiny-corpus quickstart guard: if a 1..3 page tenant had 0 selected pages solely
@@ -1793,10 +1784,9 @@ class GraphIngestionAndBuildService:
 
                 # Answers about unclear pages stay valid until the page text changes
                 known_kinds: dict[tuple[str, str], ResolvedKind] = {}
-                prior_by_key = {(ps.kb_id, ps.page_id): ps for ps in prior_selections}
                 for sel in selections:
                     before = prior_by_key.get((sel.kb_id, sel.page_id))
-                    saved = before.score_json.get("resolved") if before is not None else None
+                    saved = before.notes.get("resolved") if before is not None else None
                     if saved and before is not None and before.content_sha256 == sel.content_sha256:
                         sel.score_json["resolved"] = saved
                         known_kinds[(sel.kb_id, sel.page_id)] = ResolvedKind.model_validate(saved)
@@ -1810,8 +1800,8 @@ class GraphIngestionAndBuildService:
                     before = prior_by_key.get(key)
                     if prior_selected_sigs.get(key) != (sel.page_version, sel.content_sha256):
                         open_tries[key] = 0
-                    elif before is not None and "concept_open" in before.score_json:
-                        open_tries[key] = int(before.score_json["concept_open"])
+                    elif before is not None and "concept_open" in before.notes:
+                        open_tries[key] = int(before.notes["concept_open"])
                     if key in open_tries:
                         sel.score_json["concept_open"] = open_tries[key]
                 if selections:
@@ -1829,9 +1819,29 @@ class GraphIngestionAndBuildService:
                     elif sel.status == SelectionStatus.DEFERRED:
                         pages_deferred += 1
 
+                # Concepts waiting for a rewrite need their pages even if those are no longer selected
+                concept_page_keys = set(selected_keys)
+                if self._concepts_service is not None:
+                    concept_page_keys |= await self._concepts_service.pages_awaiting_rewrite(
+                        safe_tenant
+                    )
+                concept_page_keys &= pages_by_key.keys()
+                # From here on only these pages count. The others would fill the memory for hours.
+                selections = [s for s in selections if (s.kb_id, s.page_id) in concept_page_keys]
+                scores = [s for s in scores if (s.kb_id, s.page_id) in concept_page_keys]
+                loaded = await reader.load_picked(pages_by_key[key] for key in sorted(concept_page_keys))
+                texts = loaded.texts
+                just_changed = concept_page_keys - loaded.passages.keys()
+                if just_changed:
+                    logger.warning(
+                        "%d pages of tenant %s changed while they were scored. The next build reads them.",
+                        len(just_changed),
+                        safe_tenant,
+                    )
+
                 # Induce ontology per cluster for any KB with selected pages not yet in `tbox.covered_kb_ids`
                 uncovered_selected_kbs = sorted(
-                    {kid for kid, _ in selected_keys if kid not in set(tbox.covered_kb_ids)}
+                    {kid for kid, _ in selected_keys - just_changed if kid not in set(tbox.covered_kb_ids)}
                 )
                 induce_pages_fn = getattr(self.governance, "induce_ontology_from_pages", None)
                 if scope == "okf":
@@ -1839,7 +1849,7 @@ class GraphIngestionAndBuildService:
                 elif uncovered_selected_kbs and callable(induce_pages_fn):
                     uncovered_pages = [
                         pages_by_key[(kid, pid)]
-                        for kid, pid in sorted(selected_keys)
+                        for kid, pid in sorted(selected_keys - just_changed)
                         if kid in set(uncovered_selected_kbs)
                     ]
                     tbox, _ = await induce_pages_fn(
@@ -1850,10 +1860,6 @@ class GraphIngestionAndBuildService:
                         tbox_version=tbox.version or "1.0.0",
                     )
                     schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
-                    for r_kid in regs_by_id:
-                        watermarks_by_kb[r_kid] = await self.vector_store.fetch_watermarks_for_kb(
-                            r_kid
-                        )
                 elif not tbox.classes and not tbox.relations:
                     tbox, _ = await self.governance.induce_and_align_ontology(
                         tenant_id=safe_tenant, kb_ids=kb_ids
@@ -1861,17 +1867,7 @@ class GraphIngestionAndBuildService:
                     schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
 
                 # Synthesize cited OKF concepts & conflicts from selected pages within `active_budget`
-                # Concepts waiting for a rewrite need their pages even if those are no longer selected
-                concept_page_keys = set(selected_keys)
-                if self._concepts_service is not None:
-                    concept_page_keys |= await self._concepts_service.pages_awaiting_rewrite(
-                        safe_tenant
-                    )
-                selected_page_records = [
-                    pages_by_key[(kid, pid)]
-                    for kid, pid in sorted(concept_page_keys)
-                    if (kid, pid) in pages_by_key
-                ]
+                selected_page_records = [pages_by_key[key] for key in sorted(concept_page_keys - just_changed)]
                 if selected_page_records and self._concepts_service is not None and scope != "graph":
                     self._say(safe_tenant, f"reading {len(selected_page_records)} pages for concepts")
                     concept_result = await self._concepts_service.build_concepts_from_pages(
@@ -1887,7 +1883,7 @@ class GraphIngestionAndBuildService:
                         unfinished_pages=[k for k, n in open_tries.items() if n < MAX_FAILED_TRIES],
                     )
                     newly_resolved = concept_result.get("resolved_kinds") or {}
-                    still_open = concept_result.get("open_pages") or {}
+                    still_open = {**dict.fromkeys(just_changed, "changed"), **(concept_result.get("open_pages") or {})}
                     updated_sels = []
                     for sel in selections:
                         key = (sel.kb_id, sel.page_id)
@@ -1921,6 +1917,7 @@ class GraphIngestionAndBuildService:
                         resolve_reference_text=True,
                         target_extraction_version=eff_ext_ver if incremental else None,
                         doc_ids=sorted(zm_docs),
+                        with_vectors=False,
                     )
                     for chk in zm_chunks:
                         if chk.metadata.get("zero_model_parsed") is True:
@@ -1929,18 +1926,11 @@ class GraphIngestionAndBuildService:
 
                 # 2. Selected prose pages: prioritize headings, tables & named-entity chunks up to `max_chunks_per_page`.
                 #    Unselected pages keep existing facts unless their content hash changed since last watermark!
-                for (kid, pid), prec in sorted(pages_by_key.items() if scope != "okf" else ()):
-                    wm_map = watermarks_by_kb.get(kid, {})
-                    ordered_p_chunks = [
-                        prose_chunks_by_id[cid]
-                        for cid in prec.chunk_ids
-                        if cid in prose_chunks_by_id
-                    ]
-                    if (kid, pid) in selected_keys:
-                        prioritized = self._prioritize_page_chunks(
-                            ordered_p_chunks, max_chunks_per_page
-                        )
-                        for chk in prioritized:
+                for kid in sorted(regs_by_id) if scope != "okf" else ():
+                    here = sorted(key for key in selected_keys - just_changed if key[0] == kid)
+                    wm_map = await self.vector_store.fetch_watermarks_for_kb(kid) if here else {}
+                    for key in here:
+                        for chk in self._prioritize_page_chunks(loaded.passages[key], max_chunks_per_page):
                             wm = wm_map.get(chk.chunk_id)
                             needs_extract = (
                                 not incremental
@@ -1952,11 +1942,15 @@ class GraphIngestionAndBuildService:
                             if needs_extract:
                                 delta_chunks_to_extract.append(chk)
                                 modified_chunk_ids.append(chk.chunk_id)
-                    else:
-                        for chk in ordered_p_chunks:
-                            wm = wm_map.get(chk.chunk_id)
-                            if wm is not None and wm.content_sha256 != chk.content_sha256:
-                                stale_unselected_chunk_ids.append((kid, chk.chunk_id))
+                    outdated = set(await self.vector_store.list_outdated_chunk_ids(kid, safe_tenant))
+                    if outdated:
+                        stale_unselected_chunk_ids.extend(
+                            (kid, cid)
+                            for key, page in pages_by_key.items()
+                            if key[0] == kid and key not in selected_keys
+                            for cid in page.chunk_ids
+                            if cid in outdated
+                        )
 
                 if max_chunks and max_chunks > 0:
                     delta_chunks_to_extract = delta_chunks_to_extract[:max_chunks]

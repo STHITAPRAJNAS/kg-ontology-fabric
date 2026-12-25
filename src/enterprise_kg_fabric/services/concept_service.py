@@ -27,8 +27,9 @@ from ..concept_writer import ConceptWriter, _has_polarity_flip, missing_runbook_
 from ..llm_budget import LLMBudget
 from ..models import OntologyAuditEntry, RawDocumentInput, normalize_domain_path, utc_now_iso
 from ..okf_bundles import _is_acl_visible
-from ..page_assembler import PageRecord, assemble_pages, page_text
+from ..page_assembler import PageRecord
 from ..page_kind_resolver import ResolvedKind, resolve_unclear_kinds
+from ..page_reader import PageReader
 from ..page_scorer import PageKind, PageScore
 from ..promotion_policy import PromotionPolicy
 from ..provenance_verifier import _locate_verbatim_or_ws_normalized
@@ -157,22 +158,11 @@ class ConceptService:
         """
         if current_pages is None:
             regs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
-            regs_by_id = {kb.kb_id: kb for kb in regs}
-            all_chunks = []
+            reader = PageReader(self.vector_store, tenant_id, {kb.kb_id: kb for kb in regs})
+            pages_map: dict[tuple[str, str], PageRecord] = {}
             for kb in regs:
-                kb_chks = await self.vector_store.fetch_kb_chunks(
-                    kb.kb_id,
-                    only_unindexed_or_changed=False,
-                    tenant_id=tenant_id,
-                    resolve_reference_text=False,
-                )
-                for chk in kb_chks:
-                    if chk.metadata.get("zero_model_parsed") is not True:
-                        all_chunks.append(chk)
-            assembled, _ = assemble_pages(all_chunks, regs_by_id)
-            pages_map: dict[tuple[str, str], PageRecord] = {
-                (p.kb_id, p.page_id): p for p in assembled
-            }
+                for p in await reader.read_records(kb.kb_id, resolve_reference_text=False):
+                    pages_map[(p.kb_id, p.page_id)] = p
         else:
             pages_map = dict(current_pages)
 
@@ -895,20 +885,8 @@ class ConceptService:
             for kb in await self.vector_store.list_registered_kbs(tenant_id=concept.tenant_id)
         }
         wanted = {(s.kb_id, s.page_id): s.source_id for s in concept.sources}
-        bodies: dict[str, str] = {}
-        for kb_id in sorted({kid for kid, _ in wanted if kid in regs}):
-            chunks = await self.vector_store.fetch_kb_chunks(
-                kb_id,
-                only_unindexed_or_changed=False,
-                tenant_id=concept.tenant_id,
-                resolve_reference_text=True,
-            )
-            by_id = {c.chunk_id: c for c in chunks}
-            for page in assemble_pages(chunks, {kb_id: regs[kb_id]})[0]:
-                sid = wanted.get((page.kb_id, page.page_id))
-                if sid is not None:
-                    bodies[sid] = page_text(page, by_id)
-        return bodies
+        texts = await PageReader(self.vector_store, concept.tenant_id, regs).find(wanted)
+        return {wanted[key]: text for key, text in texts.items()}
 
     async def _validated_edit(
         self, concept: ConceptRecord, sections: Sequence[ConceptSection]
