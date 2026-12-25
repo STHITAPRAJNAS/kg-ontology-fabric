@@ -235,7 +235,7 @@ A concept can be seen only by people who can see **all** of its sources. If two 
 
 - The evidence threshold was set on generated questions. Set it again on about 30 real ones (`examples/scale/calibrate_threshold.py`, `policies/retrieval.yaml`).
 - Tables in reference mode have vector search only, no keyword search.
-- The concept step loads all page text of a tenant into memory. See [`scale_results.md`](./scale_results.md) for the largest size tested.
+- A build keeps about 5 KB for each page of the tenant, and the full text of the picked ones. See [`scale_results.md`](./scale_results.md#memory-with-200000-pages) for the largest size tested.
 
 ---
 
