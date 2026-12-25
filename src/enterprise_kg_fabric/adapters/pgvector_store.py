@@ -1609,9 +1609,10 @@ class PgVectorStorePort(ABC):
         """These passages of one KB with their text and without vectors, in the order asked for."""
         raise NotImplementedError
 
-    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
-        """Changes when any text, metadata or permission of the KB changes. None if the store cannot tell."""
-        return None
+    @abstractmethod
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str:
+        """Changes when any text, metadata or permission of the KB changes."""
+        raise NotImplementedError
 
     @abstractmethod
     async def list_outdated_chunk_ids(self, kb_id: str, tenant_id: str) -> list[str]:
@@ -2955,7 +2956,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         table = self._kb_tables.get(kb_id, {})
         return [c for cid in chunk_ids if (c := table.get(cid)) is not None and c.tenant_id == tenant_id]
 
-    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str:
         seen = hashlib.sha256()
         for c in await self.fetch_kb_chunks(kb_id, tenant_id=tenant_id):
             row = [c.chunk_id, c.doc_id, c.domain_tag, c.content_sha256, c.acl_groups, c.metadata]
@@ -4933,7 +4934,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             await self._resolve_reference_text(out, tenant_id=tenant_id)
         return out
 
-    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str | None:
+    async def kb_fingerprint(self, kb_id: str, tenant_id: str) -> str:
         async with self._scoped_conn(tenant_id) as conn:
             return str(
                 await conn.fetchval(

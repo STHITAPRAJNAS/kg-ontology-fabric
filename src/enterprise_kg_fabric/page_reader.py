@@ -55,7 +55,7 @@ class KeptPages:
     """What a job keeps between its batches. Only knowledge bases that changed are read again."""
 
     kbs: dict[str, tuple[str, KBPages]] = field(default_factory=dict)
-    copies: tuple[list[str], dict[int, int]] | None = None
+    copies: tuple[list[str], dict[int, int]] = ([], {})  # for these states of the knowledge bases
     picked: LoadedPages = field(default_factory=LoadedPages)
 
 
@@ -97,7 +97,7 @@ class PageReader:
         self._store = store
         self._tenant = tenant_id
         self._regs = registrations
-        self._kept = kept
+        self._kept = kept if kept is not None else KeptPages()
         # Of the first pages, so that small tenants need not read a text twice to compare copies
         self._shingles: dict[PageKey, np.ndarray] = {}
         self._shingles_left = SHINGLES_KEPT
@@ -135,9 +135,9 @@ class PageReader:
         out = KBPages()
 
         def take(page: PageRecord, text: str) -> None:
-            shingles = page_shingles(page, text)
+            facts, shingles = read_page(page, text)
             out.pages.append(page)
-            out.facts.append(read_page(page, text, shingles))
+            out.facts.append(facts)
             if len(shingles) <= self._shingles_left:
                 self._shingles_left -= len(shingles)
                 self._shingles[(page.kb_id, page.page_id)] = shingles
@@ -152,39 +152,26 @@ class PageReader:
         return pages
 
     async def read_all(self, say: Callable[[str], None] = lambda _: None) -> TenantPages:
-        kbs: list[KBPages] = []
-        marks: list[str] = []
         for n, (kb_id, reg) in enumerate(self._regs.items(), start=1):
             say(f"reading the pages of knowledge base {n} of {len(self._regs)}")
-            mark = None
-            if self._kept is not None:
-                # Taken before reading: a change during the reading makes the next batch read again
-                mark = await self._store.kb_fingerprint(kb_id, self._tenant)
-            if mark is None:
-                kbs.append(await self.read_kb(kb_id))
-                continue
-            assert self._kept is not None
-            mark = f"{mark}|{reg.page_mapping.model_dump_json()}|{reg.domain_tag}"
-            before = self._kept.kbs.get(kb_id)
-            if before is None or before[0] != mark:
-                self._kept.picked.passages = {k: v for k, v in self._kept.picked.passages.items() if k[0] != kb_id}
-                self._kept.kbs[kb_id] = before = (mark, await self.read_kb(kb_id))
-            kbs.append(before[1])
-            marks.append(f"{kb_id}|{mark}")
-
+            # Taken before reading: a change during the reading makes the next batch read again
+            state = await self._store.kb_fingerprint(kb_id, self._tenant)
+            mark = f"{kb_id}|{state}|{reg.page_mapping.model_dump_json()}|{reg.domain_tag}"
+            if kb_id not in self._kept.kbs or self._kept.kbs[kb_id][0] != mark:
+                picked = self._kept.picked.passages
+                self._kept.picked.passages = {key: v for key, v in picked.items() if key[0] != kb_id}
+                self._kept.kbs[kb_id] = (mark, await self.read_kb(kb_id))
+        marks = [self._kept.kbs[kb_id][0] for kb_id in self._regs]
+        kbs = [self._kept.kbs[kb_id][1] for kb_id in self._regs]
         pages = [p for kb in kbs for p in kb.pages]
         facts = [f for kb in kbs for f in kb.facts]
-        if self._kept is not None and self._kept.copies is not None and marks and self._kept.copies[0] == marks:
-            copies = self._kept.copies[1]
-        else:
+        if self._kept.copies[0] != marks:
             say(f"comparing {len(pages)} pages")
-            copies = await self._near_copies(pages, facts)
-            if self._kept is not None and len(marks) == len(kbs):
-                self._kept.copies = (marks, copies)
+            self._kept.copies = (marks, await self._near_copies(pages, facts))
         return TenantPages(
             pages=pages,
             facts=facts,
-            copies=copies,
+            copies=self._kept.copies[1],
             passages=sum(kb.passages for kb in kbs),
             zero_model_docs={kid: kb.zero_model_docs for kid, kb in zip(self._regs, kbs) if kb.zero_model_docs},
         )
@@ -208,16 +195,13 @@ class PageReader:
         return near.found
 
     async def load_picked(self, pages: Iterable[PageRecord]) -> LoadedPages:
-        """`load` for the pages the LLM will read. A job that keeps pages keeps these too, and no others."""
-        wanted = list(pages)
-        if self._kept is None:
-            return await self.load(wanted)
+        """`load` for the pages the LLM will read. They are kept for the next batch of the job, and no others."""
+        wanted = {(p.kb_id, p.page_id): p for p in pages}
         old = self._kept.picked
-        out = await self.load(p for p in wanted if (p.kb_id, p.page_id) not in old.passages)
-        for p in wanted:
-            if (p.kb_id, p.page_id) in old.passages:
-                out.passages[(p.kb_id, p.page_id)] = old.passages[(p.kb_id, p.page_id)]
-                out.texts[f"{p.kb_id}::{p.page_id}"] = old.texts[f"{p.kb_id}::{p.page_id}"]
+        out = await self.load(p for key, p in wanted.items() if key not in old.passages)
+        for key in wanted.keys() & old.passages.keys():
+            text_key = f"{key[0]}::{key[1]}"
+            out.passages[key], out.texts[text_key] = old.passages[key], old.texts[text_key]
         self._kept.picked = out
         return out
 

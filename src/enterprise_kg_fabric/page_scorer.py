@@ -487,15 +487,15 @@ def page_shingles(page: PageRecord, text: str) -> np.ndarray:
     return np.array(sorted(_shingle_hashes(_body_words(page, text))), dtype=np.uint64)
 
 
-def read_page(page: PageRecord, text: str, shingles: np.ndarray | None = None) -> PageFacts:
-    """`shingles` saves work if the caller has them already."""
+def read_page(page: PageRecord, text: str) -> tuple[PageFacts, np.ndarray]:
+    """The facts to keep, and the shingles, which are as long as the text."""
     kind, kind_reason = _classify_page(page, text, _WORD_RE.findall(f"{page.title} {text}".lower()))
     concept, concept_reason = _compute_concept_signal(page, text)
     words = _body_words(page, text)
     numbers, polarity = _conflict_fingerprint(words, text)
-    found = (page_shingles(page, text) if shingles is None else shingles).tolist()
-    signature = np.array(_minhash_signature(found), dtype=np.uint32).tobytes() if words else b""
-    return PageFacts(
+    shingles = page_shingles(page, text)
+    signature = np.array(_minhash_signature(shingles.tolist()), dtype=np.uint32).tobytes() if words else b""
+    facts = PageFacts(
         kind=kind,
         kind_reason=kind_reason,
         concept=concept,
@@ -504,6 +504,7 @@ def read_page(page: PageRecord, text: str, shingles: np.ndarray | None = None) -
         signature=signature,
         conflict=hashlib.sha256(repr((sorted(numbers), sorted(polarity))).encode("utf-8")).digest()[:16],
     )
+    return facts, shingles
 
 
 def _codes(keys: Iterable[Any]) -> np.ndarray:
@@ -637,7 +638,7 @@ def score_pages(
     `demand_pages` holds pages whose raw text answered real questions that no concept could, with
     the number of distinct callers. Such a page gets full demand.
 
-    Too many pages to hold their texts? Give the `facts` of each page (`read_page`) and the `copies`
+    Too many pages to hold their texts? Give both the `facts` of each page (`read_page`) and the `copies`
     found by `NearCopies` instead.
     """
     if not pages:
@@ -649,21 +650,21 @@ def score_pages(
     clean_questions = [str(q).strip() for q in demand_questions if str(q).strip()]
     q_vecs = embedder.embed_batch(clean_questions) if clean_questions else []
     p_vecs: list[list[float]] = []
-    if facts is None or copies is None or q_vecs or page_embeddings is not None:
-        raw_texts = [_lookup_page_text(i, p, texts) for i, p in enumerate(pages)]
-        if q_vecs or page_embeddings is not None:
-            # Embed every page once as `title + first 500 characters` in the unified service vector space
-            p_vecs = embedder.embed_batch([f"{p.title}\n{txt[:500]}".strip() for p, txt in zip(pages, raw_texts)])
-            if page_embeddings is not None:
-                for p, vec in zip(pages, p_vecs):
-                    page_embeddings[(p.kb_id, p.page_id)] = vec
-        if facts is None:
-            facts = [read_page(p, txt) for p, txt in zip(pages, raw_texts)]
-        if copies is None:
-            near = NearCopies(pages, facts)
-            for batch in near.batches():
-                near.decide(batch, {i: page_shingles(pages[i], raw_texts[i]) for i in near.pages_needed(batch)})
-            copies = near.found
+    if q_vecs or page_embeddings is not None:
+        # Embed every page once as `title + first 500 characters` in the unified service vector space
+        p_vecs = embedder.embed_batch(
+            [f"{p.title}\n{_lookup_page_text(i, p, texts)[:500]}".strip() for i, p in enumerate(pages)]
+        )
+        if page_embeddings is not None:
+            for p, vec in zip(pages, p_vecs):
+                page_embeddings[(p.kb_id, p.page_id)] = vec
+    if facts is None or copies is None:
+        read = [read_page(p, _lookup_page_text(i, p, texts)) for i, p in enumerate(pages)]
+        facts = [f for f, _ in read]
+        near = NearCopies(pages, facts)
+        for batch in near.batches():
+            near.decide(batch, {i: read[i][1] for i in near.pages_needed(batch)})
+        copies = near.found
 
     # Domain-scoped p95 denominators for `links` and `usage`
     links_by_dom: dict[str, list[int]] = {}

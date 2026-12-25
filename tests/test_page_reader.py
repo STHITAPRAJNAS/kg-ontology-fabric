@@ -79,7 +79,7 @@ def _memory_store() -> InMemoryPgVectorStoreEmulator:
 
 def _copies_step_by_step(pages: Sequence[PageRecord], texts: Sequence[str]) -> dict[int, int]:
     """The way copies were found when all shingles were in memory. Slow, and easy to check by eye."""
-    facts = [read_page(p, t) for p, t in zip(pages, texts)]
+    facts = [read_page(p, t)[0] for p, t in zip(pages, texts)]
     shingles = [page_scorer._shingle_hashes(page_scorer._body_words(p, t)) for p, t in zip(pages, texts)]
     readers = [tuple(sorted(p.acl_groups)) for p in pages]
 
@@ -144,21 +144,23 @@ def test_copies_do_not_depend_on_how_many_texts_are_read_at_once(at_once: int) -
     prose = [c for kb in _corpus(400, seed=8).values() for c in kb]
     pages, _ = assemble_pages(prose)
     texts = [page_text(p, prose) for p in pages]
-    near = page_scorer.NearCopies(pages, [read_page(p, t) for p, t in zip(pages, texts)])
+    read = [read_page(p, t) for p, t in zip(pages, texts)]
+    near = page_scorer.NearCopies(pages, [facts for facts, _ in read])
     for batch in near.batches(at_once):
         need = near.pages_needed(batch)
         assert len(need) <= at_once + 1
-        near.decide(batch, {i: page_scorer.page_shingles(pages[i], texts[i]) for i in need})
+        near.decide(batch, {i: read[i][1] for i in need})
     assert near.found == _copies_step_by_step(pages, texts)
 
 
 def test_what_is_kept_of_a_page_does_not_grow_with_its_text() -> None:
     page = assemble_pages(_corpus(1)["k1"] or _corpus(1)["k2"])[0][0]
 
-    def size(f: PageFacts) -> int:
+    def size(text: str) -> int:
+        f: PageFacts = read_page(page, text)[0]
         return len(f.text_hash) + len(f.signature) + len(f.conflict) + len(f.kind_reason) + len(f.concept_reason)
 
-    assert size(read_page(page, "word 1 not " * 50_000)) == size(read_page(page, "word 1 not " * 50)) < 1000
+    assert size("word 1 not " * 50_000) == size("word 1 not " * 50) < 1000
 
 
 @pytest.mark.asyncio
@@ -248,6 +250,20 @@ async def test_a_page_that_changes_during_a_build_waits_for_the_next_one(monkeyp
     assert await _titles(svc) == sorted(TITLES)
     (late,) = [c for c in await store.list_concepts(T, caller_acl_groups=None) if c.title == TITLES[0]]
     assert late.acl_groups == ["board"]
+
+
+def test_all_redactors_share_one_language_model_and_threads_do_not_disturb_each_other() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from enterprise_kg_fabric.pii_redaction import PIIRedactionMode, PresidioPIIRedactor
+
+    tags, hashes = PresidioPIIRedactor(), PresidioPIIRedactor(mode=PIIRedactionMode.HMAC_PSEUDONYMIZE, hmac_secret_key="k")
+    assert tags._presidio_analyzer is hashes._presidio_analyzer
+    texts = [f"Use Bearer abcdefghijklmnopqrst{i} or call Maria Lopez about router-{i}. {'Fees are paid. ' * (i % 7)}" for i in range(60)]
+    expected = [(tags.scrub(t), hashes.scrub(t)) for t in texts]
+    assert "abcdefghijklmnopqrst1" not in expected[1][0] and expected[1][0] != expected[1][1]
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(lambda t: (tags.scrub(t), hashes.scrub(t)), texts)) == expected
 
 
 @pytest.mark.asyncio
