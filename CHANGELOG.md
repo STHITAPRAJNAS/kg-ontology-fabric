@@ -14,6 +14,9 @@ How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 
 - Ontology and OKF concepts can be built apart: `scope` is `graph`, `okf` or `all` in `POST /v1/graph/build` and the MCP build tool.
 - An exported concept links to the catalog tables that its source pages name (`resource` and `describes_asset`).
 
+### Added: ontology-anything as an optional extractor (2026-12-24)
+`KG_FABRIC_EXTRACTOR=ontology_anything` lets this open source service read the passages. Off by default. All checks stay in this app. [How to switch it on, and its limits](docs/usage_and_eks_deployment_guide.md#d-optional-extractor-ontology-anything).
+
 ### Added: the ontology as reviewed files (2026-12-23)
 Guide: [`docs/ontology_as_files.md`](docs/ontology_as_files.md).
 

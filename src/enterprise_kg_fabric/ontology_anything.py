@@ -3,7 +3,8 @@ Optional extractor: the open source tool ontology-anything (Apache-2.0,
 https://github.com/gogoymh/ontology-anything), run by the operator as a private HTTP service.
 
 It only takes the place of the LLM call that reads a passage. What it finds goes through the same
-checks as facts from the built-in extractor. Guide: docs/ontology_anything_extractor.md.
+checks as facts from the built-in extractor. Guide:
+docs/usage_and_eks_deployment_guide.md, section 5D.
 """
 from __future__ import annotations
 
