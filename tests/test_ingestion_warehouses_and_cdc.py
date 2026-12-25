@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import json
 from typing import Any
 
 import pytest
@@ -1218,11 +1219,9 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     """The Anthropic provider path, against a stub client (no network, no key)."""
     from types import SimpleNamespace
 
-    from enterprise_kg_fabric.llm_extractor import (
-        StructuredLLMExtractorAdapter,
-        _LLMStructuredExtractionPayload,
-        _LLMStructuredTriple,
-    )
+    pytest.importorskip("anthropic")
+    from enterprise_kg_fabric.llm_claude import ClaudeCaller
+    from enterprise_kg_fabric.llm_extractor import StructuredLLMExtractorAdapter
     from enterprise_kg_fabric.models import (
         EnterpriseCompiledTBox,
         OntologyClassDef,
@@ -1238,40 +1237,27 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     seen: dict[str, Any] = {}
 
     class _Messages:
-        def parse(self, **kwargs: Any) -> Any:
-            seen.update(kwargs)
-            return SimpleNamespace(
-                stop_reason="end_turn",
-                usage=SimpleNamespace(input_tokens=700, output_tokens=150),
-                parsed_output=_LLMStructuredExtractionPayload(
-                    triples=[
-                        _LLMStructuredTriple(
-                            subject="payment-router-01",
-                            subject_class="Service",
-                            predicate="DEPENDS_ON",
-                            object="ledger-db-01",
-                            object_class="Database",
-                            evidence_quote="payment-router-01 depends on ledger-db-01.",
-                        )
-                    ]
-                ),
-            )
-
         def create(self, **kwargs: Any) -> Any:
+            content = str(kwargs["messages"][0]["content"])
+            extraction = content.startswith("Text:")
+            if extraction:
+                seen.update(kwargs)
+                fact = {
+                    "subject": "payment-router-01", "subject_class": "Service", "predicate": "DEPENDS_ON",
+                    "object": "ledger-db-01", "object_class": "Database",
+                    "evidence_quote": "payment-router-01 depends on ledger-db-01.",
+                }  # fmt: skip
+                text = json.dumps({"triples": [fact]})
+            else:
+                text = direction_answers(content) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
             return SimpleNamespace(
                 stop_reason="end_turn",
-                usage=SimpleNamespace(input_tokens=0, output_tokens=0),
-                content=[
-                    SimpleNamespace(
-                        type="text",
-                        text=direction_answers(str(kwargs["messages"][0]["content"]))
-                        or '{"verdicts": [{"index": 0, "verdict": "supports"}]}',
-                    )
-                ],
+                usage=SimpleNamespace(input_tokens=700 * extraction, output_tokens=150 * extraction),
+                content=[SimpleNamespace(type="text", text=text)],
             )
 
     llm = StructuredLLMExtractorAdapter(provider="anthropic", use_live_llm=True)
-    llm._anthropic = SimpleNamespace(messages=_Messages())
+    llm._claude = ClaudeCaller("anthropic", llm.model_name, usage=llm.llm_usage, client=SimpleNamespace(messages=_Messages()))
     assert llm.active_backend == "anthropic:claude-haiku-5-5"
 
     tbox = EnterpriseCompiledTBox(
@@ -1290,7 +1276,7 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
         ("payment-router-01", "DEPENDS_ON", "ledger-db-01")
     ]
     assert seen["model"] == "claude-haiku-5-5" and "temperature" not in seen
-    assert "Allowed Classes" in seen["system"] and seen["messages"][0]["content"].startswith("Text:")
+    assert "Allowed Classes" in seen["system"][0]["text"] and seen["messages"][0]["content"].startswith("Text:")
     assert llm.llm_usage == {"calls": 3, "input_tokens": 700, "output_tokens": 150}
 
     # "auto" must never pick Anthropic just because a key is present in the environment

@@ -137,6 +137,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS_PER_DOMAIN` / `KG_FABRIC_LLM_STAGE_SHARES` | Integer / JSON map | Limits per domain, and how the budget is divided between steps |
 | `KG_FABRIC_BUILD_LOCK_WAIT_SEC` | Seconds (`600` default) | How long a build waits for another build of the same tenant before it stops with an error. The lock is a PostgreSQL session lock, so do not put a transaction-mode connection pooler in front of the build pods |
 | `KG_FABRIC_OLLAMA_NUM_CTX` | Tokens (`8192` default) | Context window for Ollama. Raise it if the log says that a request was cut |
+| `KG_FABRIC_CLAUDE_EFFORT` / `KG_FABRIC_CLAUDE_MAX_TOKENS` | `low` / `8000` | For the providers `bedrock` and `anthropic`. See [Production with Claude on Amazon Bedrock](./bedrock_production.md) |
 | `KG_FABRIC_LOG_QUERY_MISSES` / `KG_FABRIC_QUERY_MISS_RETENTION_DAYS` | `true` / `90` | Stores questions no concept could answer, and for how long |
 | `KG_FABRIC_ONTOLOGY_SOURCE` | `builds` (default) or `files` | With `files`, a class or relation that a build finds waits until its ontology file is approved. See [Writing the ontology as OKF files](./ontology_as_files.md) |
 | `KG_FABRIC_PROMOTION_POLICY` / `KG_FABRIC_RETRIEVAL_POLICY` | Paths to YAML files | Rules for what enters the graph and OKF, and the evidence thresholds |

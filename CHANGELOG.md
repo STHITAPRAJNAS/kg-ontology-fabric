@@ -3,6 +3,16 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Changed: Claude on Amazon Bedrock for production (2026-12-25)
+Guide: [`docs/bedrock_production.md`](docs/bedrock_production.md). Tested against a fake server only, not against AWS.
+
+- Bedrock and the Claude API share one path through the official `anthropic` SDK: structured outputs, effort, prompt caching, usage.
+- **Fixed:** an answer without JSON counted as "no facts", so a passage was lost without a trace. A cut, refused or empty answer now fails the passage, and a later build reads it.
+- **Fixed:** every request sent `temperature: 0`, which Sonnet 5.6 does not allow, and left at most 2,048 tokens for thinking and answer.
+- Throttling delays a passage. It no longer opens the circuit breaker for the whole build.
+- **Changed:** `KG_FABRIC_LLM_PROVIDER=bedrock` takes Claude models only and needs `AWS_REGION`. The default model is `us.anthropic.claude-sonnet-5-6`.
+- Concepts are written in parallel, up to `KG_FABRIC_LLM_CONCURRENCY`. On machines with few CPUs that setting is no longer cut to the number of CPUs plus four.
+
 ### Added: selective OKF pipeline and concept-first retrieval (2026-12-23)
 How it works: [`docs/how_the_app_works.md`](docs/how_the_app_works.md), section 4. Measured results, including misses: [`docs/scale_results.md`](docs/scale_results.md).
 
