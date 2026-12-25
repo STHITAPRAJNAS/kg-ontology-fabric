@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,8 +138,10 @@ def how_it_reads(tbox: EnterpriseCompiledTBox, name: str) -> str:
     return f"- {name} ({ends})" + (f": {meaning}" if meaning else "")
 
 
-def _relation_lines(tbox: EnterpriseCompiledTBox, names: Iterable[str]) -> str:
-    return "\n".join(how_it_reads(tbox, n) for n in names)
+def _as_sentence(tbox: EnterpriseCompiledTBox, name: str) -> str:
+    """'- REPLACED_BY: X replaced by Y (System -> System): ...', so that a small model sees which end is which."""
+    line = how_it_reads(tbox, name)
+    return line if is_core(name) else line.replace(f"- {name} ", f"- {name}: X {name.lower().replace('_', ' ')} Y ", 1)
 
 
 def ontology_brief(tbox: EnterpriseCompiledTBox, chunk: VectorChunkRecord | None = None) -> str:
@@ -153,7 +154,7 @@ def ontology_brief(tbox: EnterpriseCompiledTBox, chunk: VectorChunkRecord | None
         lines.append(f"- {name}" + (f" (a kind of {c.parent_class})" if c.parent_class else "") + (f": {meaning}" if meaning else ""))
     return (
         "Allowed Classes:\n" + "\n".join(lines)
-        + "\nAllowed Predicates (X is the subject, Y the object):\n" + _relation_lines(tbox, relations.all)
+        + "\nAllowed Predicates (X is the subject, Y the object):\n" + "\n".join(how_it_reads(tbox, n) for n in relations.all)
     )
 
 
@@ -162,17 +163,22 @@ _TASK = "You list the facts that a passage of a company document states, for a k
 
 def system_for_lines(tbox: EnterpriseCompiledTBox) -> str:
     _, relations = shown_ontology(tbox, None)
-    answer = "\n".join(" | ".join(map(str, f)) for f in _EXAMPLE_FACTS)
+    allowed = "\n".join(_as_sentence(tbox, n) for n in relations.always)
+    if has_core_relations(tbox):
+        answer = "\n".join(" | ".join(map(str, f)) for f in _EXAMPLE_FACTS)
+        ending = f"\nExample text:\n{_EXAMPLE_TEXT}Answer:\n{answer}\n"
+    else:  # the relations of the example are not in this ontology
+        ending = "The text often says the same in other words. Then write the allowed predicate, never another one.\n"
     return (
         f"{_TASK}Write one fact per line as: subject | PREDICATE | object | line number. Nothing else.\n"
-        f"Allowed Predicates (X is the subject, Y the object):\n{_relation_lines(tbox, relations.always)}\n{RULES}"
-        + (f"\nExample text:\n{_EXAMPLE_TEXT}Answer:\n{answer}\n" if has_core_relations(tbox) else "")
+        f"Allowed Predicates (X is the subject, Y the object):\n{allowed}\n{RULES}{ending}"
     )
 
 
 def text_for_lines(chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> str:
     _, relations = shown_ontology(tbox, chunk)
-    more = f"More allowed predicates for this text:\n{_relation_lines(tbox, relations.here)}\n" if relations.here else ""
+    lines = "\n".join(_as_sentence(tbox, n) for n in relations.here)
+    more = f"More allowed predicates for this text:\n{lines}\n" if lines else ""
     return more + passage_text(chunk)
 
 

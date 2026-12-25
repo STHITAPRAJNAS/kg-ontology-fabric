@@ -60,7 +60,7 @@ class _Model(StructuredLLMExtractorAdapter):
         super().__init__(provider="ollama", use_live_llm=True)
         self.facts = facts
         self.asked: list[str] = []
-        self.kinds = ""
+        self.kinds = "1 | Team"
 
     def _call_ollama_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
         return _LLMStructuredExtractionPayload(triples=[_LLMStructuredTriple(**{"subject_class": "System", "object_class": "Team", **f}) for f in self.facts])
@@ -322,3 +322,49 @@ def test_a_relation_is_never_folded_into_one_that_says_something_else(other: str
 def test_core_names_do_not_repeat() -> None:
     names = [n for r in CORE_RELATIONS for n in (r.name, *r.same, *r.turned)]
     assert len(names) == len(set(names)) and len(CORE_RELATIONS) <= 30
+
+
+def test_a_swapped_fact_without_classes_is_checked_the_other_way_round() -> None:
+    """The model that writes plain lines names no classes, and the relation of a hand-made ontology asks for some."""
+    kinds = {n: OntologyClassDef(class_name=n, upper_category=SYS) for n in ("Tool", "Host")}
+    tbox = EnterpriseCompiledTBox(classes=kinds, relations={"RUNS_ON": OntologyRelationDef(predicate="RUNS_ON", description="Where it runs", domain_classes=["Tool"], range_classes=["Host"])})
+    assert "- RUNS_ON: X runs on Y (Tool -> Host): Where it runs" in system_for_lines(tbox)
+
+    class Swapped(_Model):
+        def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
+            if '"subject": "cluster-7"' in prompt:
+                return '{"verdicts": [{"index": 0, "verdict": "contradicts"}]}'
+            return super().generate_text_sync(prompt, system_prompt, json_format=json_format)
+
+    model = Swapped(dict(subject="cluster-7", predicate="RUNS_ON", object="stock-api", line=6, subject_class="", object_class=""))
+    fact, = model.extract_from_chunk(_chunk(), tbox).triples
+    assert (fact.subject_name, fact.object_name) == ("stock-api", "cluster-7")
+
+
+def test_classes_put_a_swapped_fact_right_before_it_is_checked() -> None:
+    """'Rule 5 GOVERNED_BY stock-api' joins a rule and a system the wrong way round."""
+    kinds = {n: OntologyClassDef(class_name=n, upper_category=SYS) for n in ("Tool", "Rule")}
+    tbox = EnterpriseCompiledTBox(classes=kinds, relations={"GOVERNED_BY": OntologyRelationDef(predicate="GOVERNED_BY", domain_classes=["Tool"], range_classes=["Rule"])})
+    model = _Model(dict(subject="rule 5", predicate="GOVERNED_BY", object="stock-api", line=1, subject_class="", object_class=""))
+    model.kinds = "1 | Rule\n2 | Tool"
+    fact, = model.extract_from_chunk(_chunk("Rule 5 sets limits for stock-api."), tbox).triples
+    assert (fact.subject_name, fact.object_name) == ("stock-api", "Rule 5"), "and the name is written as in the text"
+    assert (fact.subject_class, fact.object_class) == ("Tool", "Rule")
+
+
+def test_a_fact_is_not_turned_round_against_the_classes_of_its_names() -> None:
+    """The check called the right fact swapped. Turning it would say that a rule is governed by a tool."""
+    kinds = {n: OntologyClassDef(class_name=n, upper_category=SYS) for n in ("Tool", "Rule")}
+    tbox = EnterpriseCompiledTBox(classes=kinds, relations={"GOVERNED_BY": OntologyRelationDef(predicate="GOVERNED_BY", domain_classes=["Tool"], range_classes=["Rule"])})
+
+    class Wrong(_Model):
+        def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
+            if '"subject": "stock-api"' in prompt:
+                return '{"verdicts": [{"index": 0, "verdict": "contradicts"}]}'
+            return super().generate_text_sync(prompt, system_prompt, json_format=json_format)
+
+    model = Wrong(dict(subject="stock-api", predicate="GOVERNED_BY", object="Rule 5", line=1, subject_class="", object_class=""))
+    model.kinds = "1 | Tool\n2 | Rule"
+    res = model.extract_from_chunk(_chunk("stock-api works within Rule 5."), tbox)
+    assert not res.triples and res.held_triples[0].hold_reason == "CLAIM_CONTRADICTED"
+    assert "stock-api works within Rule 5." in model.asked[0], "the class question shows the text"

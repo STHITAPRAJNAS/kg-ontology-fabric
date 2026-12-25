@@ -310,7 +310,7 @@ class LLMClaimChecker:
             "- 'contradicts': The quote negates the relation (e.g. 'does not', 'never', 'without') "
             "OR states the reverse direction (`object` -> `subject` for an asymmetric relation).\n"
             "- 'unclear': The quote states a different relation not matching `predicate_meaning`, "
-            "is speculative/hedged/future ('may', 'might', 'could', 'planned to', 'will replace'), "
+            "is speculative/hedged/future ('may', 'might', 'could', 'planned to', 'the plan is', 'will replace'), "
             "is a task or an instruction and not something that happened ('Add X', 'Expand Y', 'we need Z'), "
             "or does not link `subject` to `object`.\n"
             "'Kim (Sales): ...' and 'Kim (Sales), Lee (Legal)' state that Kim works in Sales.\n"
