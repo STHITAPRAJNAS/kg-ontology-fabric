@@ -1,4 +1,5 @@
 """The scoring rules of examples/competitors/public_bench.py. The first tests are their own Rust tests."""
+import argparse
 import json
 import sys
 import unicodedata
@@ -195,3 +196,22 @@ def test_the_gpu_lock_is_given_back(tmp_path):
     turn.take()  # its time is over: gives it back and takes it again
     turn.give_back()
     assert not (tmp_path / "gpu.lock").exists()
+
+
+@pytest.mark.parametrize("status, found, partial", [(0, 1, False), (3, 1, True), (1, 0, None)])
+def test_their_partial_answer_counts_and_their_failure_is_kept(tmp_path, monkeypatch, status, found, partial):
+    """Their status 3 means that a part could not be read. Dropping the rest would be unfair to them."""
+    graph = {"entities": [{"id": "a", "type": "Person", "properties": {"name": "Mina Park"}}], "relations": [], "meta": {"ai_calls": 2}}
+
+    class Done:
+        returncode, stdout, stderr = status, json.dumps(graph), "a warning"
+
+    monkeypatch.setattr(public_bench.subprocess, "run", lambda *a, **k: Done)
+    args = argparse.Namespace(
+        out=tmp_path, model="m", ollama_url="http://127.0.0.1:1", call_timeout=5, doc_timeout=5, oa_kind="ollama", oa_think="false", oa_image="x"
+    )
+    row = public_bench.their_runner({}, args)({"id": "d", "text": "Mina Park\n"})
+    assert (len(row["entities"]), row.get("partial")) == (found, partial)
+    assert (row["error"] is None) == (status != 1)
+    config = (tmp_path / "theirs_work" / "config.toml").read_text(encoding="utf-8")
+    assert "host.docker.internal:1\"" in config and "think = false" in config

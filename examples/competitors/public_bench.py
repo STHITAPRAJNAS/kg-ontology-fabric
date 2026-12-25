@@ -15,8 +15,9 @@ OA is a clone of ontology-anything. Its data stays there: some labels are GPL. T
 `datasets/open-holdout` runs only with `--final-run`, once, when our extractor is final.
 
 `ours` and `theirs` write one line per document and skip documents that are done, so a stopped run
-goes on where it was. A run with other settings needs another `--out`. A document that failed counts
-as an empty answer; `--retry-errors` runs those again, for either system.
+goes on where it was. A run with other settings needs another `--out`. What a system could not read
+counts as not found; what it did read counts. `--retry-errors` runs documents with an error again, for
+either system.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -168,7 +170,9 @@ def our_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[Do
                 if e.governance_bucket == ok and e.source_entity_id in entity and e.target_entity_id in entity
             ],
             "error": "; ".join(str(r)[:300] for _, r in results if isinstance(r, Exception)) or None,
+            "partial": 0 < len(done) < len(results),
             "held": sum(len(r.held_triples) for r in done),
+            "held_reasons": Counter(h.hold_reason for r in done for h in r.held_triples),
             "calls": usage["calls"],
             "tokens_in": usage["input_tokens"],
             "tokens_out": usage["output_tokens"],
@@ -233,7 +237,7 @@ def their_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[
         # The options of their own benchmark: strict mode, exact evidence check, default strategy
         cmd = [
             "docker", "run", "--rm", "--name", box, "--cpus", "4", "-v", f"{work.as_posix()}:/w:ro", "-w", "/w",
-            "-e", "ONTOLOGY_CONFIG=config.toml", args.oa_image, "extract", f"{doc['id']}.txt", "--schema", "schema.json",
+            "-e", "ONTOLOGY_CONFIG=config.toml", "-e", "NO_COLOR=1", args.oa_image, "extract", f"{doc['id']}.txt", "--schema", "schema.json",
             "--mode", "strict", "--provider", "local", "--format", "property_graph", "--title", doc["id"],
         ]
         try:
@@ -241,14 +245,15 @@ def their_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[
         except subprocess.TimeoutExpired:
             subprocess.run(["docker", "kill", box], capture_output=True)
             return {"entities": [], "relations": [], "error": f"no answer within {args.doc_timeout} s", "calls": None}
-        if p.returncode:
+        # Status 3 means: part of the text could not be read, and the rest is in the output. The rest counts.
+        if p.returncode not in (0, 3):
             return {"entities": [], "relations": [], "error": p.stderr.strip()[-600:] or "failed", "calls": None}
         graph = json.loads(p.stdout)
         meta = graph.get("meta") or {}
         return {
             **their_output(graph),
             "error": None,
-            "partial": bool(meta.get("partial")),
+            "partial": p.returncode == 3 or bool(meta.get("partial")),
             "warnings": meta.get("warnings") or [],
             "held": len(graph.get("held") or []),
             "strategy": meta.get("extraction_strategy"),
@@ -286,7 +291,7 @@ def settings(system: str, dataset: str, args: argparse.Namespace) -> dict[str, A
     }
     if system == "ours":
         return out | {
-            "commit": said("git", "-C", str(ROOT), "rev-parse", "HEAD"),
+            "src_tree": said("git", "-C", str(ROOT), "rev-parse", "HEAD:src"),  # changes only when the app does
             "changed_files": said("git", "-C", str(ROOT), "status", "--porcelain", "--", "src").splitlines(),
             "chunk_chars": args.chunk_chars,
             "names_of_people_redacted": False,
@@ -332,7 +337,7 @@ class GpuTurn:
                 self.since = time.monotonic()
                 return
             except FileExistsError:
-                time.sleep(20)  # rarely, so that jobs which look more often go first
+                time.sleep(2)
 
     def give_back(self) -> None:
         if self.lock is not None and self.since is not None:
