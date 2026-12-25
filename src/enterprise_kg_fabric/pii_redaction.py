@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 from enum import Enum
+from functools import cache
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -72,6 +73,40 @@ _ENTERPRISE_PII_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
 ]
 
 
+@cache
+def _presidio_engines() -> tuple[Any, Any] | None:
+    """
+    Microsoft Presidio `AnalyzerEngine` & `AnonymizerEngine` with custom Enterprise Secret
+    `PatternRecognizer`s, or None if Presidio or its spaCy model is not installed. One pair for the
+    whole process: each holds a language model of 600 MB, and they are the same for every redactor.
+    """
+    try:
+        from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+        from presidio_anonymizer import AnonymizerEngine
+
+        analyzer = AnalyzerEngine()
+        # Register custom enterprise recognizers for secrets Presidio does not ship natively
+        custom_defs = [
+            ("BEARER_JWT_TOKEN", r"\bBearer\s+[A-Za-z0-9\-_\.]{18,}\b", 0.95),
+            ("AWS_ACCESS_KEY_ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0.99),
+            ("PRIVATE_KEY_HEADER", _PEM_HEADER_REGEX, 0.99),
+            (
+                "GENERIC_API_SECRET",
+                r"\b(?:api[_-]?key|client[_-]?secret|db[_-]?password|password|secret[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9\-_\.\/\+]{10,}['\"]?",
+                0.95,
+            ),
+        ]
+        for entity_name, regex_str, score in custom_defs:
+            recognizer = PatternRecognizer(
+                supported_entity=entity_name,
+                patterns=[Pattern(name=f"{entity_name.lower()}_pattern", regex=regex_str, score=score)],
+            )
+            analyzer.registry.add_recognizer(recognizer)
+        return analyzer, AnonymizerEngine()
+    except Exception:
+        return None
+
+
 class PresidioPIIRedactor:
     """
     Enterprise-grade PII & Secret Redaction Engine powered by Microsoft Presidio
@@ -127,42 +162,11 @@ class PresidioPIIRedactor:
             self._try_init_presidio()
 
     def _try_init_presidio(self) -> None:
-        """
-        Initializes Microsoft Presidio `AnalyzerEngine` & `AnonymizerEngine` with custom
-        Enterprise Secret `PatternRecognizer`s if `presidio-analyzer` & `presidio-anonymizer`
-        are installed in the runtime environment (e.g., EKS production container).
-        """
-        try:
-            from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
-            from presidio_anonymizer import AnonymizerEngine
-
-            analyzer = AnalyzerEngine()
-            # Register custom enterprise recognizers for secrets Presidio does not ship natively
-            custom_defs = [
-                ("BEARER_JWT_TOKEN", r"\bBearer\s+[A-Za-z0-9\-_\.]{18,}\b", 0.95),
-                ("AWS_ACCESS_KEY_ID", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", 0.99),
-                ("PRIVATE_KEY_HEADER", _PEM_HEADER_REGEX, 0.99),
-                (
-                    "GENERIC_API_SECRET",
-                    r"\b(?:api[_-]?key|client[_-]?secret|db[_-]?password|password|secret[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9\-_\.\/\+]{10,}['\"]?",
-                    0.95,
-                ),
-            ]
-            for entity_name, regex_str, score in custom_defs:
-                recognizer = PatternRecognizer(
-                    supported_entity=entity_name,
-                    patterns=[Pattern(name=f"{entity_name.lower()}_pattern", regex=regex_str, score=score)],
-                )
-                analyzer.registry.add_recognizer(recognizer)
-
-            self._presidio_analyzer = analyzer
-            self._presidio_anonymizer = AnonymizerEngine()
+        """Uses Presidio if it is installed, and the built-in patterns if not."""
+        engines = _presidio_engines()
+        if engines is not None:
+            self._presidio_analyzer, self._presidio_anonymizer = engines
             self._using_native_presidio = True
-        except Exception:
-            # Presidio or spaCy model not installed locally -> fall back cleanly
-            self._presidio_analyzer = None
-            self._presidio_anonymizer = None
-            self._using_native_presidio = False
 
     @property
     def engine_name(self) -> str:
