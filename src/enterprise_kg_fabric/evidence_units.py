@@ -18,7 +18,10 @@ _MAX_SPAN = 700
 _SENTENCE_END = re.compile(r"(?<=[.!?])(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\betc\.)(?<!\b[A-Z]\.)(?:[\"')\]*_]+)?\s+(?=[\"'(\[*`_-]*[A-Z0-9])")
 _NO_CONTENT = re.compile(r"^[\W_]*$")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
-_LEAD_IN = re.compile(r"(?:^\s*(?:#{1,6}|h[1-6]\.)\s|:\W*$)")
+_HEADING = re.compile(r"^\s*(?:#{1,6}|h[1-6]\.)\s")
+_LIST_INTRO = re.compile(r"^.{1,100}:[\s*_]*$")
+_EMOJI_CODE = re.compile(r":\w+:\s*$")
+_LIST_ITEM = re.compile(r"^\s*(?:[-*•+]|\(?\d{1,2}[.)]|\[[ x]\])\s")
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,7 @@ class EvidenceUnit:
     end: int
     shown: str
     lead_in: int | None = None  # index of the heading or "...:" line this unit stands under
+    first: int | None = None  # index of the first sentence of the same line, which names the speaker of a chat turn
 
 
 def _cells(row: str) -> list[str]:
@@ -38,7 +42,8 @@ def split_units(body: str) -> list[EvidenceUnit]:
     # Text that went through JSON twice has its line breaks as the two characters \ and n
     breaks = r"\n|\\n" if body.count("\\n") >= 2 else r"\n"
     units: list[EvidenceUnit] = []
-    lead_in: int | None = None
+    heading: int | None = None  # the last title
+    lead_in: int | None = None  # the "...:" line of a list, for the items of that list only, else the title
     header: list[str] = []
     at = 0
     for line in re.split(f"({breaks})", body):
@@ -57,18 +62,23 @@ def split_units(body: str) -> list[EvidenceUnit]:
             units.append(EvidenceUnit(start, at, shown, lead_in))
             continue
         header = []
+        if not _LIST_ITEM.match(line) and lead_in != len(units) - 1:
+            lead_in = heading
         cuts = [0]
         if len(line) > _LONG_LINE:
             cuts += [m.end() for m in _SENTENCE_END.finditer(line)]
         cuts.append(len(line))
+        first = len(units)
         for a, b in zip(cuts, cuts[1:]):
             text = line[a:b]
             if _NO_CONTENT.match(text):
                 continue
             a += len(text) - len(text.lstrip())
             b -= len(text) - len(text.rstrip())
-            units.append(EvidenceUnit(start + a, start + b, text.strip(), lead_in))
-        if _LEAD_IN.search(line):
+            units.append(EvidenceUnit(start + a, start + b, text.strip(), lead_in, first))
+        if _HEADING.match(line):
+            heading = lead_in = len(units) - 1
+        elif _LIST_INTRO.match(line) and not _EMOJI_CODE.search(line):
             lead_in = len(units) - 1
     return units
 
@@ -86,7 +96,7 @@ def evidence_span(units: list[EvidenceUnit], index: int, names_both: Callable[[i
     unit = units[index]
     if names_both(unit.start, unit.end):
         return unit.start, unit.end
-    earlier = [i for i in (index - 1, unit.lead_in) if i is not None and i >= 0]
+    earlier = [i for i in (index - 1, unit.first, unit.lead_in) if i is not None and 0 <= i < index]
     for i in earlier:
         start = units[i].start
         if unit.end - start <= _MAX_SPAN and names_both(start, unit.end):

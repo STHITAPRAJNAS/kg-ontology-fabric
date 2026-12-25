@@ -2,9 +2,19 @@
 A small set of relations and classes that company documents of any kind use.
 
 Induction finds many relations in real pages, and most of them say the same thing in other words
-(IS_OWNED_BY, HAS_OWNER) or fit one page only. Each core relation has one name, one direction and one
+(IS_LOCATED_IN, HOSTED_IN) or fit one page only. Each core relation has one name, one direction and one
 sentence that says how to read it, so a model can choose between them. Relations found in the pages are
 kept next to them when they say something else. A steward can deprecate a core relation like any other.
+
+Another name is listed only when "X other Y" always means that "X core Y" is true too. A wish is not a
+request, a target is not a value and a due date has not happened, so those are never folded together.
+
+Names and meanings follow published vocabularies where one fits:
+  W3C ORG        MEMBER_OF (org:memberOf), HAS_ROLE (org:role)
+  PROV-O         USES (prov:used), CARRIED_OUT (prov:wasAssociatedWith, turned), HAPPENED_ON (prov:atTime)
+  Dublin Core    PART_OF, REQUIRES, REPLACES (dcterms:isPartOf, dcterms:requires, dcterms:replaces)
+  SKOS           KIND_OF (skos:broader)
+  schema.org     LOCATED_IN (location), HAS_DURATION (duration), HAS_STATUS (status), HAS_VALUE (value)
 """
 from __future__ import annotations
 
@@ -29,35 +39,34 @@ class CoreRelation:
 
 
 CORE_RELATIONS: tuple[CoreRelation, ...] = (
-    CoreRelation("OWNS", "X owns, leads or maintains Y", ("MAINTAINS", "MANAGES", "LEADS"), ("OWNED_BY", "IS_OWNED_BY", "HAS_OWNER", "MAINTAINED_BY", "IS_MAINTAINED_BY", "MANAGED_BY", "IS_MANAGED_BY", "LED_BY")),
-    CoreRelation("RESPONSIBLE_FOR", "person or team X does or answers for the work Y", ("IS_RESPONSIBLE_FOR", "ASSIGNED_TO_TASK"), ("ASSIGNED_TO", "IS_ASSIGNED_TO")),
-    CoreRelation("HAS_ROLE", "person X has the job or role Y", ("HAS_TITLE", "ACTS_AS")),
-    CoreRelation("MEMBER_OF", "person or team X works for or belongs to Y", ("WORKS_FOR", "BELONGS_TO", "IS_MEMBER_OF"), ("HAS_MEMBER", "HAS_TEAM", "EMPLOYS")),
+    CoreRelation("RESPONSIBLE_FOR", "person or team X owns or is in charge of Y", ("IS_RESPONSIBLE_FOR", "OWNS", "MANAGES", "LEADS"), ("OWNED_BY", "IS_OWNED_BY", "HAS_OWNER", "MANAGED_BY", "IS_MANAGED_BY", "LED_BY")),
+    CoreRelation("HAS_ROLE", "person X has the job or role Y", ("HAS_JOB_TITLE",)),
+    CoreRelation("MEMBER_OF", "person or team X works in or belongs to the team or company Y", ("IS_MEMBER_OF", "WORKS_FOR", "WORKS_IN"), ("HAS_MEMBER",)),
     CoreRelation("PART_OF", "X is a part, step or item of Y", ("IS_PART_OF", "INCLUDED_IN", "IS_INCLUDED_IN"), ("CONTAINS", "INCLUDES", "HAS_PART", "CONSISTS_OF")),
     CoreRelation("KIND_OF", "X is a kind or an example of Y", ("IS_A", "TYPE_OF", "IS_TYPE_OF", "INSTANCE_OF")),
-    CoreRelation("USES", "X uses Y", ("UTILIZES", "RUNS_WITH", "EMPLOYS_TOOL"), ("USED_BY", "IS_USED_BY", "IS_USED_IN")),
-    CoreRelation("DEPENDS_ON", "X cannot work without Y", ("RELIES_ON", "IS_DEPENDENT_ON")),
-    CoreRelation("REQUIRES", "X demands Y, as a rule or a condition", ("NEEDS", "MANDATES"), ("REQUIRED_BY", "IS_REQUIRED_BY", "REQUIRED_FOR")),
-    CoreRelation("PROVIDES", "X offers, supports or makes possible Y", ("SUPPORTS", "ENABLES", "OFFERS"), ("PROVIDED_BY", "IS_PROVIDED_BY", "SUPPORTED_BY", "IS_SUPPORTED_BY")),
-    CoreRelation("PRODUCES", "X makes, emits or returns Y", ("GENERATES", "EMITS", "OUTPUTS", "CREATES", "RETURNS"), ("PRODUCED_BY", "GENERATED_BY", "IS_GENERATED_BY")),
-    CoreRelation("CARRIED_OUT", "person, team or tool X made, wrote, changed or did Y", ("CREATED", "WROTE", "ADDED", "PERFORMED", "EXECUTES"), ("DONE_BY", "CREATED_BY", "WRITTEN_BY", "PERFORMED_BY", "ADDED_BY", "AUTHORED_BY", "IS_CREATED_BY")),
-    CoreRelation("REQUESTED", "X asked for, proposed, prefers or reported Y", ("PROPOSED", "SUGGESTED", "REPORTED", "PREFERS"), ("REPORTED_BY", "REQUESTED_BY", "SUBMITTED_BY", "IS_SUBMITTED_BY", "PROPOSED_BY")),
-    CoreRelation("APPROVED", "X approved or reviewed Y", ("APPROVES", "REVIEWED", "REVIEWS", "SIGNED_OFF"), ("APPROVED_BY", "IS_APPROVED_BY", "REVIEWED_BY", "SIGNED_OFF_BY")),
-    CoreRelation("SENDS_TO", "X sends data, work or messages to Y", ("FEEDS", "EXPORTS_TO", "WRITES_TO", "ROUTES_TO", "PUBLISHES_TO"), ("RECEIVES_FROM", "READS_FROM", "CONSUMES_FROM")),
-    CoreRelation("ESCALATES_TO", "X goes to Y when it cannot be solved", ("IS_ESCALATED_TO", "REPORTS_TO")),
-    CoreRelation("CONNECTS_TO", "X works together with Y", ("INTEGRATES_WITH", "INTEGRATES", "IS_INTEGRATED_WITH")),
-    CoreRelation("CAUSES", "X made Y happen", ("CAUSED", "LEADS_TO", "RESULTS_IN"), ("CAUSED_BY", "IS_CAUSED_BY", "HAS_CAUSE", "RESULTS_FROM")),
-    CoreRelation("AFFECTS", "X changes or harms Y", ("IMPACTS", "INFLUENCES"), ("AFFECTED_BY", "IS_AFFECTED_BY")),
-    CoreRelation("TRIGGERS", "X starts Y", ("INITIATES", "STARTS"), ("TRIGGERED_BY", "IS_TRIGGERED_BY")),
-    CoreRelation("PREVENTS", "X stops, limits or fixes Y", ("MITIGATES", "LIMITS", "BLOCKS", "FIXES", "RESOLVES"), ("PREVENTED_BY", "MITIGATED_BY")),
-    CoreRelation("REPLACES", "X took the place of Y", ("SUPERSEDES", "MIGRATED_FROM"), ("REPLACED_BY", "IS_REPLACED_BY", "MIGRATED_TO")),
-    CoreRelation("APPLIES_TO", "the rule, setting or offer X holds for Y", ("GOVERNS", "COVERS", "TARGETS"), ("GOVERNED_BY", "IS_GOVERNED_BY", "SUBJECT_TO")),
-    CoreRelation("CHECKS", "X tests, measures or watches Y", ("VALIDATES", "VERIFIES", "MONITORS", "MEASURES", "EVALUATES", "DETECTS"), ("MONITORED_BY", "MEASURED_BY", "VALIDATED_BY")),
-    CoreRelation("LOCATED_IN", "X is, runs or is stored in Y", ("IS_LOCATED_IN", "RUNS_ON", "RUNS_IN", "HOSTED_IN", "STORED_IN", "DEPLOYED_IN", "IS_DEPLOYED_IN")),
-    CoreRelation("DOCUMENTED_IN", "X is described or tracked in the document, ticket or link Y", ("DESCRIBED_IN", "TRACKED_IN", "IS_DOCUMENTED_IN"), ("DOCUMENTS", "DESCRIBES")),
-    CoreRelation("HAS_VALUE", "the metric, setting, limit, target, duration or price X is Y", ("EQUALS", "SET_TO", "HAS_LIMIT", "HAS_THRESHOLD", "HAS_TARGET", "HAS_DURATION")),
-    CoreRelation("HAS_STATUS", "X is in the state Y", ("IS_IN_STATE", "HAS_STATE")),
-    CoreRelation("HAPPENED_ON", "X happened at the date or time Y", ("OCCURRED_ON", "HAS_DATE", "STARTED_ON", "DUE_ON")),
+    CoreRelation("USES", "X uses Y", ("UTILIZES",), ("USED_BY", "IS_USED_BY")),
+    CoreRelation("REQUIRES", "X needs Y and cannot work or go on without it", ("NEEDS",), ("REQUIRED_BY", "IS_REQUIRED_BY")),
+    CoreRelation("PROVIDES", "X offers or supplies Y", ("OFFERS", "SUPPLIES"), ("PROVIDED_BY", "IS_PROVIDED_BY", "OFFERED_BY")),
+    CoreRelation("PRODUCES", "system or process X puts out, emits or returns Y", ("GENERATES", "EMITS", "OUTPUTS", "RETURNS"), ("PRODUCED_BY", "GENERATED_BY", "IS_GENERATED_BY")),
+    CoreRelation("CARRIED_OUT", "person or team X did, made, wrote or changed Y", ("PERFORMED", "CREATED", "WROTE"), ("PERFORMED_BY", "CREATED_BY", "IS_CREATED_BY", "WRITTEN_BY", "AUTHORED_BY")),
+    CoreRelation("REQUESTED", "X asked for Y", ("ASKED_FOR",), ("REQUESTED_BY",)),
+    CoreRelation("PROPOSED", "X suggested or recommended Y", ("SUGGESTED", "RECOMMENDED"), ("PROPOSED_BY", "SUGGESTED_BY", "RECOMMENDED_BY")),
+    CoreRelation("APPROVED", "X has approved Y", ("SIGNED_OFF",), ("APPROVED_BY", "SIGNED_OFF_BY")),
+    CoreRelation("REVIEWED", "X has reviewed Y", (), ("REVIEWED_BY",)),
+    CoreRelation("SENDS_TO", "X sends data, work or messages to Y", ("EXPORTS_TO", "WRITES_TO", "PUBLISHES_TO"), ("RECEIVES_FROM",)),
+    CoreRelation("CAUSES", "X makes Y happen or starts it", ("CAUSED", "RESULTS_IN", "TRIGGERS"), ("CAUSED_BY", "IS_CAUSED_BY", "HAS_CAUSE", "TRIGGERED_BY", "IS_TRIGGERED_BY")),
+    CoreRelation("AFFECTS", "X has an effect on Y", ("IMPACTS",), ("AFFECTED_BY", "IS_AFFECTED_BY")),
+    CoreRelation("PREVENTS", "X keeps the problem Y from happening or makes it smaller", ("MITIGATES",), ("PREVENTED_BY", "MITIGATED_BY")),
+    CoreRelation("REPLACES", "X took the place of Y", ("SUPERSEDES",), ("REPLACED_BY", "IS_REPLACED_BY", "SUPERSEDED_BY")),
+    CoreRelation("APPLIES_TO", "the rule, setting or offer X holds for Y", ("GOVERNS",), ("GOVERNED_BY", "IS_GOVERNED_BY")),
+    CoreRelation("CHECKS", "X tests, measures or watches Y", ("VALIDATES", "VERIFIES", "MONITORS", "MEASURES"), ("VALIDATED_BY", "VERIFIED_BY", "MONITORED_BY", "MEASURED_BY")),
+    CoreRelation("LOCATED_IN", "X is, runs or is stored in or on Y", ("IS_LOCATED_IN", "HOSTED_IN", "STORED_IN", "DEPLOYED_IN", "IS_DEPLOYED_IN", "RUNS_IN", "RUNS_ON")),
+    CoreRelation("DOCUMENTED_IN", "X is described or tracked in the document or ticket Y", ("IS_DOCUMENTED_IN", "DESCRIBED_IN", "TRACKED_IN"), ("DOCUMENTS", "DESCRIBES")),
+    CoreRelation("HAS_VALUE", "X was measured as Y or is set to Y", ("SET_TO",)),
+    CoreRelation("HAS_TARGET_OR_LIMIT", "Y is the target, limit or threshold for X", ("HAS_TARGET", "HAS_LIMIT", "HAS_THRESHOLD")),
+    CoreRelation("HAS_DURATION", "X takes or lasts Y", ("LASTS",)),
+    CoreRelation("HAS_STATUS", "X is in the state Y now", ("HAS_STATE", "IS_IN_STATE")),
+    CoreRelation("HAPPENED_ON", "X happened or started at the date or time Y", ("OCCURRED_ON", "STARTED_ON")),
 )
 
 # Kinds of things, for passages whose own classes are not in the ontology
