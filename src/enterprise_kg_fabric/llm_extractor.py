@@ -26,6 +26,7 @@ from .models import (
     HeldFactRecord,
     VectorChunkRecord,
 )
+from .vector_clustering import run_blocking
 from .provenance_verifier import (
     QuoteProvenanceVerifier,
     build_source_locator_from_chunk_span,
@@ -941,23 +942,9 @@ class StructuredLLMExtractorAdapter:
         verifier_mode: str | None = None,
         budget: LLMBudget | None = None,
     ) -> ChunkExtractionResult:
-        import asyncio
-
-        if self.use_live_llm and chunk.metadata.get("zero_model_parsed") is not True:
-            return await asyncio.to_thread(
-                self._call_extract_sync,
-                chunk,
-                tbox,
-                allow_dynamic_emergent,
-                verifier_mode,
-                budget,
-            )
-        return self._call_extract_sync(
-            chunk,
-            tbox=tbox,
-            allow_dynamic_emergent=allow_dynamic_emergent,
-            verifier_mode=verifier_mode,
-            budget=budget,
+        # In a thread also without an LLM: looking for personal data takes tens of milliseconds a passage
+        return await run_blocking(
+            self._call_extract_sync, chunk, tbox, allow_dynamic_emergent, verifier_mode, budget
         )
 
     async def extract_batch_async(
@@ -982,7 +969,7 @@ class StructuredLLMExtractorAdapter:
             results: list[tuple[VectorChunkRecord, ChunkExtractionResult | Exception]] = []
             for chk in chunks:
                 try:
-                    res = self._call_extract_sync(
+                    res = await self.extract_from_chunk_async(
                         chk,
                         tbox=tbox,
                         allow_dynamic_emergent=allow_dynamic_emergent,
