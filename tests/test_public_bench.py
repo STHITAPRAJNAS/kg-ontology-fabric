@@ -177,9 +177,17 @@ def test_a_stopped_run_goes_on_and_scores(tmp_path, monkeypatch):
     assert _run(monkeypatch, data, out, "theirs") == (0, [])
     assert len(_run(monkeypatch, data, out, "theirs", "--retry-errors", answer=lambda i: failed)[1]) == 3
 
+    replay = {"strategy": "v", "docs": [
+        {"id": f"dev_redocred_{i:03d}", "error": None, "cassette_misses": 0, "ai_calls": 1, "tokens_in": 1, "tokens_out": 1,
+         "output": {"doc_id": "x", "entities": [MINA, LUMEN], "relations": []}} for i in range(3)
+    ]}
+    (tmp_path / "worker.json").write_text(json.dumps(replay))
+    assert _run(monkeypatch, data, out, "hosted", "--worker", str(tmp_path / "worker.json"))[0] == 0
+
     assert _run(monkeypatch, data, out, "score")[0] == 0
     main = json.loads((out / "report.json").read_text(encoding="utf-8"))["groups"]["MAIN: Re-DocRED, English"]
     assert main["ours"]["entity_f1"] == pytest.approx(2 / 3)
+    assert main["theirs_hosted"]["entity_f1"] == 1.0
     assert (main["theirs"]["entity_f1"], main["theirs"]["failed_documents"]) == (0.0, 3)
 
 

@@ -10,6 +10,13 @@ made by people for Re-DocRED, CrossRE, RED-FM and KLUE-NER, not by us.
     python examples/competitors/public_bench.py score  --data OA/datasets/open --split dev --out runs/dev
     python examples/competitors/public_bench.py check  --data OA/datasets/open --split test \
         --worker worker.json --published OA/docs/open-benchmark.json --strategy grounded_v17
+    python examples/competitors/public_bench.py hosted --data OA/datasets/open --split dev --out runs/dev --worker worker.json
+
+`check` proves that our copy of their rules gives their published numbers. `hosted` adds the answers
+their authors recorded with hosted models, so `score` can show how far the local model is from them.
+`worker.json` comes from their own program, which replays the recorded answers without a network:
+    ontology_bench --worker --strategy grounded_v17 --split dev --no-latency --out worker.json \
+        --gold datasets/open/manifest.json --cassettes datasets/open/cassettes
 
 OA is a clone of ontology-anything. Its data stays there: some labels are GPL. The held-out set
 `datasets/open-holdout` runs only with `--final-run`, once, when our extractor is final.
@@ -189,7 +196,9 @@ def our_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[Do
 def their_config(args: argparse.Namespace) -> str:
     """
     Their documented local setup (README, "Run it locally"): the native Ollama kind with its default
-    window of 16384 tokens. One call at a time, as for ours, so no call waits behind another until it
+    window of 16384 tokens. `think = false` is their documented option. Measured on 5 dev documents it is
+    the best of three for them: with thinking, their limit of 2048 tokens cut the answers and four of the
+    five came back empty, and the `openai_compatible` kind did no better. One call at a time, as for ours, so no call waits behind another until it
     times out. They have no decision model for this server, so their tool takes its LLM-only path.
     """
     url = args.ollama_url.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
@@ -309,7 +318,7 @@ def settings(system: str, dataset: str, args: argparse.Namespace) -> dict[str, A
 def read_lines(path: Path) -> dict[str, dict[str, Any]]:
     """The last line of every document. A line cut by a crash is ignored, so its document runs again."""
     rows: dict[str, dict[str, Any]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+    for line in path.read_text(encoding="utf-8").split("\n") if path.exists() else []:
         with contextlib.suppress(json.JSONDecodeError):
             row = json.loads(line)
             rows[row["doc_id"]] = row
@@ -443,6 +452,9 @@ def score_runs(args: argparse.Namespace) -> int:
             "theirs": summary(other) | effort([rows["theirs"][i] for i in ids]),
             "interval_95": paired_bootstrap(mine, other),
         }
+    recorded = read_lines(args.out / "hosted.jsonl")
+    for name, g in report["groups"].items() if recorded else ():
+        g["theirs_hosted"] = summary([score_document(d, d["text"], recorded[d["id"]]) for d in both if GROUPS[name](d)])
     report["per_document"] = {s: {i: vars(c) for i, c in x.items()} for s, x in counts.items()}
     (args.out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
 
@@ -463,6 +475,26 @@ def score_runs(args: argparse.Namespace) -> int:
                 f"{x['calls']:.0f} calls, {x['tokens_in']:.0f}+{x['tokens_out']:.0f} tokens, {x['seconds']:.0f} s, "
                 f"{x['failed_documents']} failed, {x['partly_read_documents']} partly read"
             )
+        if h := g.get("theirs_hosted"):
+            print(
+                f"  theirs with hosted models, on the same documents: entity F1 {h['entity_f1']:.3f}, "
+                f"relation F1 {h['relation_f1']:.3f}, unsupported {h['unsupported']}/{h['facts']}"
+            )
+    return 0
+
+
+def hosted(args: argparse.Namespace) -> int:
+    """Their recorded hosted-model run as a third file. Only `score` reads it, next to the two local runs."""
+    run = json.loads(args.worker.read_text(encoding="utf-8"))
+    ids = {d["id"] for d in load(args.data, args.split)[0]}
+    if {d["id"] for d in run["docs"]} != ids or any(d["cassette_misses"] or d["error"] for d in run["docs"]):
+        print("This replay has other documents, missing recorded answers or errors.", file=sys.stderr)
+        return 1
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / "hosted.jsonl").open("w", encoding="utf-8") as f:
+        for d in run["docs"]:
+            row = {**d["output"], "doc_id": d["id"], "error": None, "strategy": run["strategy"], "calls": d["ai_calls"]}
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return 0
 
 
@@ -494,7 +526,7 @@ def check(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["ours", "theirs", "score", "check"])
+    ap.add_argument("step", choices=["ours", "theirs", "score", "hosted", "check"])
     ap.add_argument("--data", type=Path, required=True, help="datasets/open or datasets/open-holdout of an ontology-anything clone")
     ap.add_argument("--split", default="dev")
     ap.add_argument("--out", type=Path, default=Path("scale_out/public_bench"))
@@ -513,7 +545,10 @@ def main() -> int:
     )
     ap.add_argument("--oa-image", default="kgf-claude-oa")
     ap.add_argument("--oa-kind", default="ollama", choices=["ollama", "openai_compatible"])
-    ap.add_argument("--oa-think", default="default", choices=["default", "true", "false"])
+    ap.add_argument(
+        "--oa-think", default="false", choices=["default", "true", "false"],
+        help="theirs: with thinking on, qwen3:8b uses up their limit of 2048 tokens and the answer is cut",
+    )
     ap.add_argument("--doc-timeout", type=int, default=3600, help="theirs: seconds for one document")
     ap.add_argument("--worker", type=Path)
     ap.add_argument("--published", type=Path)
@@ -521,10 +556,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.step == "score":
         return score_runs(args)
-    if args.step == "check":
-        if not (args.worker and args.published):
-            ap.error("check needs --worker and --published")
-        return check(args)
+    if args.step in ("check", "hosted"):
+        if not args.worker or (args.step == "check" and not args.published):
+            ap.error("check needs --worker and --published, hosted needs --worker")
+        return (check if args.step == "check" else hosted)(args)
     return run_system(args.step, args)
 
 
