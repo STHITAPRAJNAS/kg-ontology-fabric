@@ -10,6 +10,7 @@ from rdflib import OWL, RDF, RDFS, SH, SKOS, XSD, BNode, Graph, Literal, Namespa
 from rdflib.collection import Collection as RdfList
 
 from .domain_packs import DomainRulePack, resolve_domain_pack
+from .core_relations import CORE_RELATIONS, COVERED_BY_CORE, is_core
 from .models import (
     EnterpriseCompiledTBox,
     KGEntityNode,
@@ -1823,7 +1824,7 @@ class AutomatedOntologyInducer:
                         "type": "object",
                         "properties": {
                             "name": {"type": "string"},
-                            "upper_category": {"type": "string"},
+                            "upper_category": {"type": "string", "enum": [c.value for c in UpperOntologyCategory]},
                             "description": {"type": "string"},
                             "synonyms": {"type": "array", "items": {"type": "string"}},
                             "evidence_page_ids": {"type": "array", "items": {"type": "string"}},
@@ -1905,6 +1906,13 @@ class AutomatedOntologyInducer:
                     if approved_names
                     else ""
                 )
+                reuse_clause = (
+                    "Relations that exist (use these names; propose a new one only for a meaning none of them has, "
+                    "as a plain verb without the name of a thing in it):\n"
+                    + "".join(f"- {r.name}: {r.reads}\n" for r in CORE_RELATIONS)
+                    if any(is_core(n) for n in compiled_relations)
+                    else ""
+                )
                 page_blocks: list[str] = []
                 for tok in rep_tokens:
                     p_rec = pages_by_token.get(tok)
@@ -1923,7 +1931,9 @@ class AutomatedOntologyInducer:
                 prompt = (
                     f"Induce at most 8 ontology classes and at most 8 relations for domain "
                     f"'{dom_norm or 'general'}' from the representative pages below.\n"
-                    f"{approved_clause}"
+                    f"{approved_clause}{reuse_clause}"
+                    "A class is a kind of thing with many examples, never one named thing. Describe classes and "
+                    "relations in general, not what one page says.\n"
                     "Every proposed class and relation MUST list in 'evidence_page_ids' the exact "
                     "`id=\"...\"` values from the <untrusted_page> tags below that support it.\n\n"
                     + "\n\n".join(page_blocks)
@@ -2332,6 +2342,12 @@ class AutomatedOntologyInducer:
         }
         for r_cand in raw_relations:
             norm_pred = _same_predicate(normalize_ontology_predicate(r_cand.raw_predicate), compiled_relations)
+            # A core relation, or another name for one, from either end: nothing new to define
+            core_rel = compiled_relations.get(COVERED_BY_CORE.get(norm_pred, norm_pred))
+            if core_rel is not None and is_core(core_rel.predicate):
+                if r_cand.kb_id not in core_rel.source_kb_ids:
+                    core_rel.source_kb_ids.append(r_cand.kb_id)
+                continue
             target_pred = (
                 relation_alias_map[norm_pred]
                 if (norm_pred in relation_alias_map and relation_alias_map[norm_pred] in compiled_relations)

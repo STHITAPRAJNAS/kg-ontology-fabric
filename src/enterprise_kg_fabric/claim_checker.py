@@ -60,6 +60,14 @@ class Claim:
     quote: str
     # False for free text checked against its quote, where subject and object cannot change places
     has_direction: bool = True
+    # Title of the page, for a fact whose quote leaves one end to the title ("Owner: Kim")
+    title: str = ""
+    # The heading or "...:" line the quote stands under: "Next steps:" makes an item a plan
+    heading: str = ""
+
+    def place(self) -> dict[str, str]:
+        """Where the quote stands, for the checks that a model does."""
+        return {k: v for k, v in (("page_title", self.title), ("heading", self.heading)) if v}
 
 
 class ClaimChecker(Protocol):
@@ -154,6 +162,8 @@ _DIRECTION_PROMPT = (
     "- 'neither': the quote states something else, or only says that it may, might, could, "
     "should or will happen.\n"
     "Read passive sentences with care: 'X is used by Y' means Y uses X.\n"
+    "An item with page_title has a quote that speaks about the thing in that title. heading is the line the "
+    "quote stands under: below 'Next steps', 'Proposal' or 'To do' an item is a plan, so 'neither'.\n"
     'Return ONLY JSON: {"answers": [{"index": 0, "stated": "1|2|both|denied|neither"}]}.'
 )
 
@@ -251,6 +261,7 @@ class LLMClaimChecker:
                     "relation_meaning": c.predicate_description or relation,
                     "statement_1": f"{a} {relation} {b}",
                     "statement_2": f"{b} {relation} {a}",
+                    **c.place(),
                 }
             )
         parsed = self._ask(items, f"Judge all {len(items)} items:", _DIRECTION_PROMPT, _DIRECTION_SCHEMA)
@@ -281,6 +292,7 @@ class LLMClaimChecker:
                 "predicate_meaning": c.predicate_description or c.predicate,
                 "object": c.object,
                 "quote": c.quote,
+                **c.place(),
             }
             for idx, c in enumerate(claims)
         ]
@@ -296,6 +308,9 @@ class LLMClaimChecker:
             "- 'unclear': The quote states a different relation not matching `predicate_meaning`, "
             "is speculative/hedged/future ('may', 'might', 'could', 'planned to', 'will replace'), "
             "or does not link `subject` to `object`.\n"
+            "An item with `page_title` has a quote that speaks about the thing in that title. `heading` is "
+            "the line the quote stands under: below 'Next steps', 'Proposal' or 'To do' an item is a plan, so "
+            "'unclear'.\n"
             'Return ONLY JSON: {"verdicts": [{"index": 0, "verdict": "supports|contradicts|unclear"}]}.'
         )
         parsed = self._ask(
