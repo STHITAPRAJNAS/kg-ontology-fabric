@@ -12,7 +12,8 @@ go to <out>.settings.json.
 
 The setup is what its documentation (README "Run it locally", docs/api.md) asks for:
   - the default strategy `grounded_v17` and the default evidence check `exact`
-  - Ollama's native API with `think = false` and a context window of 16,384 tokens
+  - Ollama's native API with a context window of 16,384 tokens. Thinking is off, as in this project's own
+    calls to the same model; `--think` turns it on
   - no schema: mode `auto`, where it makes its own classes and relations
   - with a schema: mode `strict` with `check_direction`. That check needs a schema, so `auto` runs without it
 The "[Domain: ... | Section: ...]" line that this project puts before a passage is taken off, and the
@@ -46,7 +47,7 @@ def config(args: argparse.Namespace) -> str:
         f"timeout_secs = {args.timeout}",
     ]
     if native:
-        lines += [f"num_ctx = {args.num_ctx}", "think = false"]
+        lines += [f"num_ctx = {args.num_ctx}", f"think = {str(args.think).lower()}"]
     return "\n".join(lines) + "\n"
 
 
@@ -108,6 +109,7 @@ def main() -> int:
     ap.add_argument("--ollama-url", default="http://host.docker.internal:11434", help="as seen from the container")
     ap.add_argument("--kind", choices=("ollama", "openai_compatible"), default="ollama")
     ap.add_argument("--num-ctx", type=int, default=16384)
+    ap.add_argument("--think", action="store_true", help="let the model think first: several times slower")
     ap.add_argument("--max-output-tokens", type=int, default=8192)
     ap.add_argument("--timeout", type=int, default=300, help="seconds for one LLM call")
     ap.add_argument("--limit", type=int, default=0)

@@ -210,6 +210,7 @@ Pages that were read before are not read again. To read them with the new extrac
 
 - If the service is down, too slow, or gives half an answer, the passage counts as failed and the next build reads it again. One case cannot be seen from outside: the service asks its model a second time for missed relations, and if that call fails it only says so in its own log.
 - The service reports its LLM calls after it made them, often two for a passage. They count against `KG_FABRIC_LLM_BUDGET_MAX_CALLS`, but the last passages of a build can go a little over the limit. Calls that failed are not reported.
+- If both use the same model in one Ollama, give both the same context window (`KG_FABRIC_OLLAMA_NUM_CTX` here, `num_ctx` there). With two sizes, Ollama loads the model again each time the other one calls. The compose example sets both.
 - It gets approved classes and relations only, at most 36 relations per passage, those closest to the text. It cannot propose new ones.
 - A relation there has one class at each end. If yours allows several, it is told so in words only.
 - Facts that it held itself appear in the held list with a reason that starts with `ONTOLOGY_ANYTHING:`. Entities and single values that it held are not shown.

@@ -37,6 +37,8 @@ services:
       KG_FABRIC_LLM_PROVIDER: ollama
       KG_FABRIC_LLM_MODEL: ${KG_FABRIC_LLM_MODEL:-qwen3:8b}
       KG_FABRIC_OLLAMA_URL: ${KG_FABRIC_OLLAMA_URL:-http://host.docker.internal:11434}
+      # The same as num_ctx below. With two sizes, Ollama loads the model again at every change of caller.
+      KG_FABRIC_OLLAMA_NUM_CTX: ${KG_FABRIC_OLLAMA_NUM_CTX:-16384}
       KG_FABRIC_LLM_CONCURRENCY: ${KG_FABRIC_LLM_CONCURRENCY:-2}
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -53,6 +55,6 @@ configs:
       base_url = "${KG_FABRIC_OLLAMA_URL:-http://host.docker.internal:11434}"
       text_model = "${KG_FABRIC_LLM_MODEL:-qwen3:8b}"
       think = false
-      num_ctx = 16384
+      num_ctx = ${KG_FABRIC_OLLAMA_NUM_CTX:-16384}
       max_output_tokens = 8192
       timeout_secs = 120
