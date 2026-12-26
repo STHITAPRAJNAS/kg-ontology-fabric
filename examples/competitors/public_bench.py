@@ -144,7 +144,6 @@ def our_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[Do
     from enterprise_kg_fabric.entity_resolution import CrossKBEntityResolver
     from enterprise_kg_fabric.llama_index_bridge import LlamaIndexHierarchicalNodeParser
     from enterprise_kg_fabric.models import OntologyStatus, RawDocumentInput
-    from enterprise_kg_fabric.pii_redaction import PresidioPIIRedactor
     from enterprise_kg_fabric.promotion_policy import PromotionPolicy
     from enterprise_kg_fabric.vector_clustering import create_embedding_provider_from_env
 
@@ -152,11 +151,8 @@ def our_runner(schema: dict[str, Any], args: argparse.Namespace) -> Callable[[Do
     policy = PromotionPolicy.load()
     dim = int(os.getenv("KG_FABRIC_CANONICAL_DIM", "256"))
     embed = create_embedding_provider_from_env(default_dim=dim)
-    # The one change from a default build: names of people stay readable. By default the app replaces
-    # them with <PERSON> before anything else reads the text, and this ontology asks for people.
-    redactor = PresidioPIIRedactor(entities=[e for e in PresidioPIIRedactor.DEFAULT_ENTITIES if e != "PERSON"])
     parser = LlamaIndexHierarchicalNodeParser(
-        embedding_provider=embed, max_chunk_chars=args.chunk_chars, canonical_embedding_dim=dim, pii_redactor=redactor
+        embedding_provider=embed, max_chunk_chars=args.chunk_chars, canonical_embedding_dim=dim
     )
 
     def run(doc: Doc) -> dict[str, Any]:
