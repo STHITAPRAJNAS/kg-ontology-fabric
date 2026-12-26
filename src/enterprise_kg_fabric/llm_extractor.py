@@ -674,6 +674,8 @@ class StructuredLLMExtractorAdapter:
                         ends = None if _not_allowed(tbox, pred, o_cls, s_cls) else (o_cls, s_cls)
                     else:
                         ends = _classes_when_turned(tbox, pred, s_cls, o_cls)
+                    if has_ends_swapped(pred, t.object, t.subject):
+                        continue
                     if verdict == ClaimVerdict.CONTRADICTS and ends is not None and self.model_profile.turns_ends:
                         flipped = t.model_copy(update={"subject": t.object, "object": t.subject})
                         turned.append((i, (flipped, ends[0], pred, ends[1], v_out)))

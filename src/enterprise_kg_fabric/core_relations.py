@@ -41,6 +41,7 @@ class CoreRelation:
 
 
 _ACTOR = ("Person", "Team", "Organization")
+_NO_ACTOR = ("System", "Product", "Document", "DataItem", "Policy", "Process", "Event", "Metric", "Value", "Location")
 
 CORE_RELATIONS: tuple[CoreRelation, ...] = (
     CoreRelation("RESPONSIBLE_FOR", "person or team X owns or is in charge of Y", ("IS_RESPONSIBLE_FOR", "OWNS", "MANAGES", "LEADS"), ("OWNED_BY", "IS_OWNED_BY", "HAS_OWNER", "MANAGED_BY", "IS_MANAGED_BY", "LED_BY"), from_classes=_ACTOR),
@@ -65,7 +66,7 @@ CORE_RELATIONS: tuple[CoreRelation, ...] = (
     CoreRelation("APPLIES_TO", "the rule, setting or offer X holds for Y", ("GOVERNS",), ("GOVERNED_BY", "IS_GOVERNED_BY")),
     CoreRelation("CHECKS", "X tests, measures or watches Y", ("VALIDATES", "VERIFIES", "MONITORS", "MEASURES"), ("VALIDATED_BY", "VERIFIED_BY", "MONITORED_BY", "MEASURED_BY")),
     CoreRelation("LOCATED_IN", "X is, runs or is stored in or on Y", ("IS_LOCATED_IN", "HOSTED_IN", "STORED_IN", "DEPLOYED_IN", "IS_DEPLOYED_IN", "RUNS_IN", "RUNS_ON")),
-    CoreRelation("DOCUMENTED_IN", "X is described or tracked in the document or ticket Y", ("IS_DOCUMENTED_IN", "DESCRIBED_IN", "TRACKED_IN"), ("DOCUMENTS", "DESCRIBES")),
+    CoreRelation("DOCUMENTED_IN", "X is described or tracked in the document or ticket Y", ("IS_DOCUMENTED_IN", "DESCRIBED_IN", "TRACKED_IN"), ("DOCUMENTS", "DESCRIBES"), from_classes=_NO_ACTOR, to_classes=_NO_ACTOR),  # who wrote it is CARRIED_OUT
     CoreRelation("HAS_VALUE", "X was measured as Y or is set to Y", ("SET_TO",)),
     CoreRelation("HAS_TARGET_OR_LIMIT", "Y is the target, limit or threshold for X", ("HAS_TARGET", "HAS_LIMIT", "HAS_THRESHOLD")),
     CoreRelation("HAS_DURATION", "X takes or lasts Y", ("LASTS",)),
@@ -105,7 +106,7 @@ COVERED_BY_CORE: dict[str, str] = {
 
 # Their object is the value: "p95 latency HAS_VALUE 170ms"
 _ABOUT_A_VALUE = frozenset({"HAS_VALUE", "HAS_TARGET_OR_LIMIT"})
-_VALUE = re.compile(r"[<>\u2264\u2265~\u2248$\u20ac\u00a3]?=?\s?\d[\d.,:/\u2013-]*\s?(?:%|[a-z\u00b5\u00b0/]{1,12})?", re.I)
+_VALUE = re.compile(r"[<>\u2264\u2265~\u2248$\u20ac\u00a3]?=?\s?\d[\d.,:/\u2013-]*\s?(?:%|[a-z\u00b5\u00b0/]{1,12})?|\d{4}-\d\d-\d\d\b.*", re.I)
 
 
 def has_ends_swapped(predicate: str, subject: str, obj: str) -> bool:

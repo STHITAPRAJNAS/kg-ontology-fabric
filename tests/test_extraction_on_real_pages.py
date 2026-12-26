@@ -424,10 +424,29 @@ def test_only_people_and_groups_carry_something_out() -> None:
 
 @pytest.mark.parametrize(
     ("subject", "obj", "swapped"),
-    [("170ms", "p95 latency", True), ("<0.1%", "error rate", True), ("30 days", "retention", True), ("p95 latency", "170ms", False), ("2026", "2027", False), ("3 replicas of ledger-db", "quorum", False)],
+    [("170ms", "p95 latency", True), ("<0.1%", "error rate", True), ("30 days", "retention", True), ("2027-04-08 13:14 - 13:49 UTC", "time window", True), ("p95 latency", "170ms", False), ("2026", "2027", False), ("3 replicas of ledger-db", "quorum", False)],
 )
 def test_a_number_is_the_value_and_never_the_thing_that_has_one(subject: str, obj: str, swapped: bool) -> None:
     from enterprise_kg_fabric.core_relations import has_ends_swapped
 
     assert has_ends_swapped("HAS_VALUE", subject, obj) is swapped
     assert not has_ends_swapped("USES", subject, obj)
+
+
+def test_a_value_is_not_turned_into_the_thing_that_has_it() -> None:
+    class Contradicts(_Model):
+        def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
+            answer = super().generate_text_sync(prompt, system_prompt, json_format=json_format)
+            return answer.replace("supports", "contradicts").replace("both", "statement_2") if answer else None
+
+    page = "- HTTP status: 409"
+    model = Contradicts(dict(subject="409", predicate="HAS_VALUE", object="HTTP status", subject_class="", object_class="", line=1))
+    res = model.extract_from_chunk(_chunk(page), _typed())
+    assert not res.triples and (res.held_triples[0].subject_name, res.held_triples[0].object_name) == ("HTTP status", "409")
+
+
+def test_a_person_is_not_described_in_a_document() -> None:
+    page = "Kim: documented in rollout-notes"
+    model = _Model(dict(subject="Kim", predicate="DOCUMENTED_IN", object="rollout-notes", subject_class="Person", object_class="Document", line=1))
+    res = model.extract_from_chunk(_chunk(page), _big_ontology())
+    assert not res.triples and res.held_triples[0].hold_reason == "CLASSES_DO_NOT_FIT"
