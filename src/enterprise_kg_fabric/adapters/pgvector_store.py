@@ -1825,13 +1825,8 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         if not concepts:
             return 0
         search_texts = [self._build_concept_search_text(c) or c.title for c in concepts]
-        batch_fn = getattr(self.embedding_provider, "embed_batch", None)
-        if callable(batch_fn):
-            vecs = batch_fn(search_texts, dim=self.canonical_dim)
-        else:
-            vecs = [
-                self.embedding_provider.embed_text(t, dim=self.canonical_dim) for t in search_texts
-            ]
+        # In a thread: with thousands of concepts this takes minutes, and a job that is silent for 45 s counts as lost
+        vecs = await run_blocking(lambda: self.embedding_provider.embed_batch(search_texts, dim=self.canonical_dim))
         for c, vec in zip(concepts, vecs):
             key = (c.tenant_id, c.concept_id)
             self._concepts[key] = c.model_copy(deep=True)
@@ -4477,7 +4472,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
         raw_texts = [str(r["txt"]) for r, _, _, _ in valid_rows]
         canon_vecs = (
-            self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim)
+            await run_blocking(lambda: self.embedding_provider.embed_batch(raw_texts, dim=self.canonical_dim))
             if raw_texts and compute_canonical
             else [[] for _ in raw_texts]
         )
@@ -4734,8 +4729,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             chk for chk in chunks if not chk.canonical_embedding and not _is_reference(chk.metadata)
         ]
         if missing_canon:
-            c_vecs = self.embedding_provider.embed_batch(
-                [chk.text for chk in missing_canon], dim=self.canonical_dim
+            c_vecs = await run_blocking(
+                lambda: self.embedding_provider.embed_batch([chk.text for chk in missing_canon], dim=self.canonical_dim)
             )
             for chk, cv in zip(missing_canon, c_vecs):
                 chk.canonical_embedding = cv
@@ -5565,13 +5560,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             InMemoryPgVectorStoreEmulator._build_concept_search_text(c) or c.title
             for c in concepts
         ]
-        batch_fn = getattr(self.embedding_provider, "embed_batch", None)
-        if callable(batch_fn):
-            vecs = batch_fn(search_texts, dim=self.canonical_dim)
-        else:
-            vecs = [
-                self.embedding_provider.embed_text(t, dim=self.canonical_dim) for t in search_texts
-            ]
+        # In a thread: with thousands of concepts this takes minutes, and a job that is silent for 45 s counts as lost
+        vecs = await run_blocking(lambda: self.embedding_provider.embed_batch(search_texts, dim=self.canonical_dim))
         by_tenant: dict[str, list[tuple[Any, ...]]] = {}
         for c, stxt, vec in zip(concepts, search_texts, vecs):
             vec_str = "[" + ",".join(f"{v:.6f}" for v in vec) + "]"
@@ -6084,10 +6074,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             return
         missing_ent = [ent for ent in entities if not ent.embedding]
         if missing_ent:
-            e_vecs = self.embedding_provider.embed_batch(
-                [f"{e.ontology_class} {e.canonical_name} {e.summary}" for e in missing_ent],
-                dim=self.canonical_dim,
-            )
+            names = [f"{e.ontology_class} {e.canonical_name} {e.summary}" for e in missing_ent]
+            e_vecs = await run_blocking(lambda: self.embedding_provider.embed_batch(names, dim=self.canonical_dim))
             for ent, ev in zip(missing_ent, e_vecs):
                 ent.embedding = ev
         by_tenant: dict[str, list[tuple[Any, ...]]] = {}

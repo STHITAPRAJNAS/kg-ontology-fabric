@@ -249,3 +249,34 @@ async def test_building_one_knowledge_base_leaves_the_concepts_and_facts_of_othe
     after = {c.concept_id: (c.title, c.status, len(c.sources), len(c.sections)) for c in await svc.vector_store.list_concepts(T)}
     assert {k: after.get(k) for k in before} == before
     assert len(await svc.graph_store.get_all_edges(T, active_only=True)) >= edges
+
+
+@pytest.mark.asyncio
+async def test_saving_concepts_does_not_stop_the_event_loop_and_happens_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job that is silent for 45 seconds counts as lost. Embedding 18,000 concepts took 138."""
+    import asyncio
+    import threading
+
+    svc = await _svc(_LLM())
+    store, saved, threads = svc.vector_store, [], []
+    save, embed = store.save_concepts, store.embedding_provider.embed_batch
+
+    async def counted(concepts: list) -> int:
+        saved.extend(c.concept_id for c in concepts)
+        inside.append(1)
+        try:
+            return await save(concepts)
+        finally:
+            inside.pop()
+
+    def slow(texts: list[str], dim: int = 256) -> list[list[float]]:
+        if inside:
+            threads.append(threading.current_thread() is threading.main_thread())
+        return embed(texts, dim=dim)
+
+    inside: list[int] = []
+    monkeypatch.setattr(store, "save_concepts", counted)
+    monkeypatch.setattr(store.embedding_provider, "embed_batch", slow)
+    await svc.build_or_update_knowledge_graph(tenant_id=T)
+    assert threads and not any(threads) and asyncio.get_running_loop()
+    assert len(saved) == len(set(saved)) == len(await store.list_concepts(T))

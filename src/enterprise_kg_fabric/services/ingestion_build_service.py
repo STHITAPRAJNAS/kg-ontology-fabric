@@ -1034,10 +1034,7 @@ class GraphIngestionAndBuildService:
             docs_by_kb.setdefault(doc.kb_id, []).append(doc)
 
         for kb_id, kb_docs in docs_by_kb.items():
-            parsed = self.node_parser.parse_documents_batch(
-                kb_docs,
-                native_kb_dim=native_kb_dim,
-            )
+            parsed = await run_blocking(self.node_parser.parse_documents_batch, kb_docs, native_kb_dim)
             place: dict[str, int] = {}
             for chk in parsed:
                 chk.metadata["acl_groups"] = list(chk.acl_groups)
@@ -1428,7 +1425,7 @@ class GraphIngestionAndBuildService:
         if not unique_names:
             return {}
 
-        vecs = self.embedding_provider.embed_batch(unique_names, dim=self.canonical_dim)
+        vecs = await run_blocking(lambda: self.embedding_provider.embed_batch(unique_names, dim=self.canonical_dim))
         candidate_ids: set[str] = set()
         for name, vec in zip(unique_names, vecs):
             sim_hits = await self.vector_store.search_similar_entities(
@@ -2216,10 +2213,10 @@ class GraphIngestionAndBuildService:
                     resolved_edges,
                     cross_kb_merged_count,
                     sibling_collisions_prevented,
-                ) = self.entity_resolver.resolve_extractions(
-                    extractions=extractions,
-                    tbox=tbox,
-                    existing_entities=existing_entities,
+                ) = await run_blocking(
+                    lambda: self.entity_resolver.resolve_extractions(
+                        extractions=extractions, tbox=tbox, existing_entities=existing_entities
+                    )
                 )
 
                 self._cumulative_sibling_collisions_prevented[safe_tenant] = (

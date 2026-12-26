@@ -668,8 +668,7 @@ class ConceptService:
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
         written_ids = {c.concept_id for c in written_concepts}
-        if written_concepts:
-            await self.vector_store.save_concepts(written_concepts)
+        if written_concepts:  # all are stored by now, see `flush`
             covered_pages = {(s.kb_id, s.page_id) for c in written_concepts for s in c.sources}
             for stub_cid in split_stubs_to_delete:
                 if stub_cid not in written_ids:

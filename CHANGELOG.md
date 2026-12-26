@@ -68,6 +68,9 @@ Guides: [`docs/connect_confluence_and_sharepoint.md`](docs/connect_confluence_an
 - `get_context` returns a definition together with passages from the pages behind it, and runs its lookups at the same time.
 - Fixed: scoring the pages of a tenant with thousands of documents stopped the job's heartbeat, and the build was given up three times. Near-copies are now found with `datasketch`.
 
+### Fixed: large builds (2026-12-25)
+- Saving thousands of concepts stopped the event loop for minutes, and the build counted as lost. Vectors for concepts, documents, tables and graph names are now computed in a thread, and so is the matching of names. Every concept is saved once instead of twice.
+
 ### Changed: masking happens on the way out (2026-12-25)
 - **Documents and tables are no longer changed when they are loaded.** Social security numbers, card numbers, bank accounts and secrets are masked in every REST and MCP answer, in exports and on the command line. Names, email addresses and phone numbers stay readable by default (`PII_ENTITIES`). Load documents again that an earlier version changed.
 - **Fixed: with Presidio's language model installed, as in our Docker image, social security numbers and some email addresses were not redacted.** Values with a fixed form no longer depend on Presidio, and its model is no longer downloaded at the first start.
