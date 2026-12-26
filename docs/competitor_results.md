@@ -1,8 +1,36 @@
 # Comparison With Other Tools
 
-Written on 2026-12-23. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. No row supports a claim that this project beats another product.
+Last changed on 2026-12-26. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
 
-## ontology-anything: measured
+## ontology-anything: measured on company pages
+
+**With the same local model, this project found about seven times as many true facts and let fewer than half as many wrong ones through.** 30 passages that nobody had used for tuning, qwen3:8b for both, the same 28 relations for both, 2026-12-26.
+
+| | This project | ontology-anything |
+|---|---|---|
+| Facts given | 265 | 212 |
+| True, judge A | **180 (68%)** | 26 (12%) |
+| True, judge B | **188 (71%)** | 29 (14%) |
+| Wrong, judge A / B | **85 / 77** | 186 / 183 |
+| Facts of the answer key found, of 306 | **74** | 25 |
+| Traps let through, of 91 | 4 | **1** |
+| Time for all passages | **455 s** | 1,521 s |
+
+- **The rule was set before the run:** a win needs at least as many true facts and fewer wrong ones, for each judge. The code was committed before the run (`95669f5`), the passages were run once per setting, and nothing was changed afterwards.
+- **Judges:** two separate runs of a hosted language model, not people. They saw one shuffled list and did not know which tool a fact came from. They agreed on true or not true for 468 of 481 facts.
+- **Not luck of a few passages:** this project had more true facts in 26 of 30 passages and never fewer (judge A). Drawn again at random by passage, the lead is 100 to 215 true facts and 17 to 191 fewer wrong ones (95%).
+- **Wrong facts are not spread evenly:** in 9 of 30 passages this project had more wrong facts than the other tool, because it gives more facts there.
+- **Second run of each:** this project 267 facts with the same number of true ones, ontology-anything the same 212.
+
+**What is still weak here.** Three of ten facts are wrong: a wrong value, a person credited with something they only mentioned, or a job title taken for a team. Three of four facts in the key are missed. A trap is a planned, possible or denied statement, and this project let more of them through.
+
+**Limits.** The pages come from EnterpriseRAG-Bench, a public test with the documents of an invented company, so your own pages can give other numbers. ontology-anything `83b10846` ran its default strategy with `--check-direction` and thinking off. Its authors use hosted models, so this says nothing about its published scores. This project was developed with qwen3:8b on 30 other pages of the same company, and the other tool was not. The result says nothing about Claude on Bedrock.
+
+Run it with `examples/competitors/real_pages.py` and `examples/competitors/oa_real_pages.py`.
+
+## ontology-anything: measured on short sentences
+
+These numbers are from 2026-12-23. The extractor changed after that, for real pages. On 2026-12-26 this project found 25 of 32 facts of the third set with 0 false, and 20 of 30 of the second set with 1 false. **So on short sentences ontology-anything finds more true facts, and this project lets fewer false ones through.**
 
 Same sentences, same local model (qwen3:8b), one relation at a time. Each system used its own prompts and checks. `examples/competitors/run_comparison.py`.
 

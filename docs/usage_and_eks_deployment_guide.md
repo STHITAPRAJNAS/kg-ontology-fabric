@@ -196,7 +196,7 @@ curl -H "X-API-Key: local_dev_api_key_change_me" "http://127.0.0.1:8080/metrics"
 
 [ontology-anything](https://github.com/gogoymh/ontology-anything) is an open source tool in Rust that reads facts out of text with an LLM. You can use it instead of the built-in extractor. It is off by default. Only the step that reads a passage changes. Everything it finds then goes through the usual checks: the exact quote, the direction, the approved relations, the permissions of the passage, and the held list.
 
-**When to choose it.** If it finds more facts in your own pages than the built-in extractor. In [our test on short sentences](./competitor_results.md) it found slightly more true facts and let more false ones through, before the checks of this app. Try both on a sample. Stay with the built-in extractor if you want one service less.
+**When to choose it.** If it finds more facts in your own pages than the built-in extractor. In [our tests](./competitor_results.md) with a small local model it found far fewer true facts on company pages. On short sentences it found more, and let more false ones through. Try both on a sample. Stay with the built-in extractor if you want one service less.
 
 **Switch it on**
 
