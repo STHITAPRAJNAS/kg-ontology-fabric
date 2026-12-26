@@ -43,7 +43,7 @@ Passages, answers and verdicts: [`examples/competitors/results`](../examples/com
 
 ## ontology-anything: measured on its own public benchmark
 
-160 texts of the held-out set of ontology-anything, its labels, its schema of 3 classes and 9 relations, and its scoring rules. qwen3:8b for both, code `95669f5`, 2026-12-26.
+**First run.** 160 texts of the held-out set of ontology-anything, its labels, its schema of 3 classes and 9 relations, and its scoring rules. qwen3:8b for both, code `95669f5`, 2026-12-26.
 
 | | Names, F1 | Facts, F1 | 95% interval of the difference (this project minus the other): names, facts |
 |---|---|---|---|
@@ -53,7 +53,19 @@ Passages, answers and verdicts: [`examples/competitors/results`](../examples/com
 
 **This project lost on names.** It kept a name only as part of a fact, and gave no name at all for 53 texts. For facts it is more careful: on Re-DocRED 36% of its facts match a label, and it finds 3.5% of the labels. The other tool has 7% and 34%. It needed 16 minutes, the other tool 113. 23 of its 815 answers were not found word by word in the text, and none of the other tool's.
 
-A later version asks for names in a step of their own. It was tuned on the development texts. Its result on unread texts will be added here, whatever it is.
+**Second run, after a fix.** The project now asks for names in a step of their own. That was tuned on the development texts of `datasets/open`, and run once on its test texts, which it had not read before. Code `965c4fb`, qwen3:8b for both, 2026-12-26.
+
+| | Names, F1 | Facts, F1 | 95% interval of the difference (this project minus the other): names, facts |
+|---|---|---|---|
+| Re-DocRED, 60 texts | **0.675** against 0.607 | 0.184 against 0.126 | +0.018 to +0.119, -0.005 to +0.123 |
+| CrossRE, 50 texts | **0.670** against 0.516 | **0.193** against 0.024 | +0.065 to +0.245, +0.054 to +0.291 |
+
+| Precision / recall | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
+|---|---|---|---|---|
+| Re-DocRED | 0.606 / 0.761 | 0.549 / 0.679 | 0.503 / 0.112 | 0.073 / 0.473 |
+| CrossRE | 0.590 / 0.776 | 0.440 / 0.625 | 0.231 / 0.166 | 0.012 / 0.483 |
+
+It took this project 1,512 seconds and the other tool 6,441. 20 of its 2,123 answers were not found word by word in the text, and none of the other tool's. The set in other languages was not run again. Scores for each text: [`public_texts_run2`](../examples/competitors/results/README.md).
 
 ## ontology-anything: measured on short sentences
 

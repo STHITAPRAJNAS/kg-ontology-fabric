@@ -11,7 +11,7 @@ The results are explained in [Benchmarks](../../../docs/benchmarks.md). Here is 
 | `ontology_anything_run1.jsonl`, `_run2`, `_thinking` | Answers of ontology-anything `83b10846` |
 | `judged/`, `judged_thinking/` | `verdicts_a.txt` and `verdicts_b.txt` of the two judges, and `key.json`, which says which tool gave a fact |
 
-`2026-12-26/public_texts_run1` holds the scores of the 160 public texts for each text, and the settings of both tools. The texts are not copied here, because one of the sets has another license. They are part of ontology-anything (`datasets/open-holdout`).
+`2026-12-26/public_texts_run1` holds the scores of the 160 public texts for each text, and the settings of both tools. The texts are not copied here, because one of the sets has another license. They are part of ontology-anything (`datasets/open-holdout`). `public_texts_run2` is the same for the second run, with 110 texts of the test split of `datasets/open`.
 
 Recount the verdicts:
 

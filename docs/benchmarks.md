@@ -10,12 +10,12 @@ Last changed on 2026-12-26. This page gives the results, how each test was made 
 | The same, slower thinking mode for the other tool | The same | ontology-anything | **Win.** 185 true facts against 57 to 60 |
 | **Finding documents** | EnterpriseRAG-Bench, 470 questions, up to 511,958 documents | LlamaIndex | **Win at all three sizes**, by 7 to 10 points |
 | | | Plain BM25 | **Level.** Ahead by about 1 to 2 points at 5,722 and 50,722 documents, behind by 1 with all of them |
-| Names and facts from encyclopedia and news texts, first run | Re-DocRED, CrossRE, RED-FM, 160 texts | ontology-anything | **Loss on names.** Facts: one set won, one not decided, one without a right fact from either |
-| The same after a fix, on texts not used before | Re-DocRED, CrossRE, 110 texts | ontology-anything | Running. The result will be added here, whatever it is |
+| Names and facts from encyclopedia and news texts, **first run** | Re-DocRED, CrossRE, RED-FM, 160 texts | ontology-anything | **Loss on names.** Facts: one set won, one not decided, one without a right fact from either |
+| **The same after a fix**, on texts not used before | Re-DocRED, CrossRE, 110 texts | ontology-anything | **Win on names in both sets, and on facts in CrossRE.** Facts in Re-DocRED: ahead, not decided |
 | Facts from short sentences | Our own 60 to 120 sentences | ontology-anything | **Mixed.** It finds more true facts, this project lets fewer false ones through |
 | AWS Context, Context Ontology Accelerator, NVIDIA Auto Ontology | None | | **Not tested side by side.** No claim is made |
 
-**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it.
+**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right names in Re-DocRED and CrossRE than ontology-anything, and more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it.
 
 **What you cannot say:** that it beats AWS Context or NVIDIA, that it beats BM25 at finding text, or that these numbers hold for Claude on Bedrock or for your own pages. None of that was shown.
 
@@ -90,9 +90,16 @@ These tests compare this project with itself, with and without the graph.
 
 In the HotpotQA test the graph was built only from the articles that belong to the 60 questions, right and misleading ones. That helps the graph. **Whether it helps to find company documents is not measured yet.** That run comes next.
 
-## Names and facts from public texts: the loss
+## Names and facts from public texts: a loss, a fix and a win
 
 The data, labels and rules come from ontology-anything. F1 is from 0 to 1, higher is better.
+
+| Second run, code `965c4fb`, 110 other texts | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
+|---|---|---|---|---|
+| Re-DocRED, 60 texts | **0.675** | 0.607 | 0.184 | 0.126 (not decided) |
+| CrossRE, 50 texts | **0.670** | 0.516 | **0.193** | 0.024 |
+| Time, all texts | **25 minutes** | | | 107 minutes |
+
 
 | First run, code `95669f5` | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
 |---|---|---|---|---|
@@ -103,7 +110,15 @@ The data, labels and rules come from ontology-anything. F1 is from 0 to 1, highe
 
 "Not decided" means that the 95% interval of the difference includes zero.
 
-**Why it lost.** This project kept a name only when it was part of a fact, and so missed most names. Names link pages to the graph, so this was a real gap and not only a matter of points. It now asks for the names in a step of their own. The fix was tuned on the development texts and runs on 110 texts that the project had not read before. The first run stays on this page.
+**Why it lost.** This project kept a name only when it was part of a fact, and so missed most names. Names link pages to the graph, so this was a real gap and not only a matter of points. It now asks for the names in a step of their own.
+
+**Read the second run with care.**
+
+- The fix was made *because of* the first run. It was tuned on the development texts of the same public sets, committed, and then run once on the test texts, which this project had not read before. Nothing was changed after that.
+- The texts in other languages were not run again. There the first run stands.
+- Facts are still hard for both tools with this small model. In Re-DocRED half of the facts of this project match a label, and it finds one in nine. The other tool finds almost half of them, but 93 of 100 of its facts match no label.
+- 20 of the 2,123 answers of this project were not found word by word in the text, and none of the other tool's.
+- In both runs this project was tuned with this model, and the other tool was not.
 
 ## Check it yourself
 
