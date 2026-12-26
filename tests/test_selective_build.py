@@ -163,7 +163,7 @@ async def test_live_llm_sees_selected_pages_only_zero_model_always_runs_and_unse
     assert rep.pages_total == 20
     assert 2 <= rep.pages_selected <= 5
     assert rep.pages_deferred >= 15
-    assert rep.llm_calls_by_stage.get("EXTRACTION", 0) == len(fake_llm.seen_chunk_ids)
+    assert rep.llm_calls_by_stage.get("EXTRACTION", 0) == 2 * len(fake_llm.seen_chunk_ids), "facts and names"
 
     # Fake LLM never saw the zero-model SQL chunk, and only saw selected prose pages
     assert not any("zm_sql_orders" in cid for cid in fake_llm.seen_chunk_ids)

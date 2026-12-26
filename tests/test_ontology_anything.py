@@ -267,7 +267,7 @@ def test_the_calls_the_service_reports_count_against_the_budget(service: FakeSer
     budget = LLMBudget(max_calls=100)
     llm = _Checks(service.url)
     llm.extract_from_chunk(_chunk(), _tbox(), budget=budget)
-    assert budget.snapshot()["used_by_stage"]["EXTRACTION"] == 3
+    assert budget.snapshot()["used_by_stage"]["EXTRACTION"] == 3 + 1, "and our own question about the names"
     assert llm.llm_usage == {"calls": 3, "input_tokens": 1200, "output_tokens": 90}
 
 

@@ -18,16 +18,19 @@ from .claim_checker import (
     LLMClaimChecker,
     RuleClaimChecker,
 )
-from .core_relations import CORE_CLASS_NAMES, has_ends_swapped, is_core
+from .core_relations import CORE_CLASS_NAMES, has_core_relations, has_ends_swapped, is_core
 from .evidence_units import evidence_span, split_units
 from .extraction_prompt import (
     MAX_ANSWER_TOKENS,
     ontology_brief,
+    named_line,
     passage_text,
     read_lines,
+    read_names,
     shown_ontology,
     system_for_json,
     system_for_lines,
+    system_for_names,
     text_for_lines,
 )
 from .llama_index_bridge import LlamaIndexSchemaAndDynamicExtractor
@@ -39,6 +42,7 @@ from .models import (
     ExtractedEntityMention,
     ExtractedRelationTriple,
     HeldFactRecord,
+    OntologyStatus,
     VectorChunkRecord,
 )
 from .vector_clustering import run_blocking
@@ -149,6 +153,27 @@ def _not_allowed(tbox: EnterpriseCompiledTBox, predicate: str, subject_class: st
     if rel is None or (rel.source_kb_ids and not is_core(predicate)):
         return False
     return not _fits(tbox, predicate, _judged(tbox, predicate, subject_class), _judged(tbox, predicate, object_class))
+
+
+def _joins_given_classes(tbox: EnterpriseCompiledTBox) -> bool:
+    """Whether people wrote this ontology with classes at both ends of most relations."""
+    given = [bool(r.domain_classes and r.range_classes and not r.source_kb_ids) for r in tbox.relations.values()]
+    return not has_core_relations(tbox) and 2 * sum(given) > len(given)
+
+
+def _relation_that_fits(tbox: EnterpriseCompiledTBox, predicate: str, subject_class: str, object_class: str) -> str:
+    """
+    The relation itself, or the only one that people allow between these classes: a small model writes
+    'a town is LOCATED_IN a county' where the ontology says WITHIN. The claim check then judges the new fact.
+    """
+    if not _not_allowed(tbox, predicate, subject_class, object_class) or not (subject_class and object_class):
+        return predicate
+    fitting = [
+        n for n, r in tbox.relations.items()
+        if r.status == OntologyStatus.APPROVED and r.domain_classes and r.range_classes and not (r.source_kb_ids and not is_core(n))
+        and tbox.is_a(subject_class, r.domain_classes) and tbox.is_a(object_class, r.range_classes)
+    ]
+    return fitting[0] if len(fitting) == 1 else predicate
 
 
 def _judged(tbox: EnterpriseCompiledTBox, predicate: str, class_name: str) -> str:
@@ -303,9 +328,11 @@ class StructuredLLMExtractorAdapter:
 
     _ontology_brief = staticmethod(ontology_brief)
 
-    def _build_extraction_prompt(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> str:
+    def _build_extraction_prompt(
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: dict[str, str] | None = None
+    ) -> str:
         """Everything in one text, for the providers that get JSON back from a single prompt."""
-        return f"{system_for_json(chunk, tbox)}\n{passage_text(chunk)}"
+        return f"{system_for_json(chunk, tbox)}\n{named_line(named)}{passage_text(chunk)}"
 
     @staticmethod
     def _quote_cited_lines(chunk: VectorChunkRecord, payload: _LLMStructuredExtractionPayload) -> None:
@@ -332,13 +359,13 @@ class StructuredLLMExtractorAdapter:
                 t.subject, t.object = t.object, t.subject
 
     def _call_gemini_structured(
-        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: dict[str, str] | None = None
     ) -> _LLMStructuredExtractionPayload:
         from google import genai
         from google.genai import types
 
         client = genai.Client(api_key=self.api_key)
-        (prompt,), restore = self.masker.hide(self._build_extraction_prompt(chunk, tbox))
+        (prompt,), restore = self.masker.hide(self._build_extraction_prompt(chunk, tbox, named))
         resp = client.models.generate_content(
             model=self.model_name,
             contents=prompt,
@@ -430,9 +457,11 @@ class StructuredLLMExtractorAdapter:
         stopped = data.get("done_reason") == "length" or used_in + used_out >= num_ctx
         return str((data.get("message") or {}).get("content") or ""), used_in, used_out, stopped
 
-    def _call_local_model(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
+    def _call_local_model(
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: dict[str, str] | None = None
+    ) -> _LLMStructuredExtractionPayload:
         """Ollama and OpenAI-compatible servers: facts as plain lines (see `extraction_prompt`)."""
-        raw, cut = self._local_chat(system_for_lines(tbox), text_for_lines(chunk, tbox), None, MAX_ANSWER_TOKENS)
+        raw, cut = self._local_chat(system_for_lines(tbox), text_for_lines(chunk, tbox, named), None, MAX_ANSWER_TOKENS)
         if cut == "prompt":
             raise ValueError("The passage does not fit in the window of the model")
         if cut:
@@ -453,10 +482,12 @@ class StructuredLLMExtractorAdapter:
         (system_prompt, prompt), restore = self.masker.hide(system_prompt, prompt)
         return restore(self._claude_caller().ask(prompt, system_prompt, schema))
 
-    def _call_claude_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
+    def _call_claude_structured(
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: dict[str, str] | None = None
+    ) -> _LLMStructuredExtractionPayload:
         """Bedrock and the Claude API. The system prompt is the same for all passages, so it can be cached."""
         raw = self._ask_claude(
-            text_for_lines(chunk, tbox), system_for_lines(tbox) + "If the text states no such fact, write only: NONE\n"
+            text_for_lines(chunk, tbox, named), system_for_lines(tbox) + "If the text states no such fact, write only: NONE\n"
         )
         facts = read_lines(raw)
         if not facts and raw.strip().strip(".").upper() != "NONE":
@@ -465,16 +496,29 @@ class StructuredLLMExtractorAdapter:
             triples=[_LLMStructuredTriple(subject=s, predicate=p, object=o, line=n) for s, p, o, n in facts]
         )
 
+    def _named_things(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, budget: LLMBudget | None) -> dict[str, str]:
+        """{name: class} of what the passage names, also when it states no fact about it."""
+        kinds = {c.lower(): c for c in shown_ontology(tbox, chunk)[0].all}
+        if not kinds:
+            return {}
+        if budget is not None and not budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag):
+            raise ExtractionBudgetExhaustedError(f"LLM budget ran out before the names of chunk '{chunk.chunk_id}'.")
+        raw = self.generate_text_sync(passage_text(chunk), system_for_names(tbox, chunk))
+        if raw is None:
+            raise ExtractionUnavailableError(f"No answer about the names of chunk '{chunk.chunk_id}'.")
+        found = read_names(raw, strip_contextual_prefix(chunk.text)[0], kinds)
+        return {n: c for n, c in found.items() if len(n.split()) <= self._MAX_NAME_WORDS}
+
     def _classes_of_names(
-        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, candidates: list[Any], ask: Any
+        self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, candidates: list[Any], ask: Any, known: dict[str, str]
     ) -> dict[str, str]:
-        """Classes for the names that came without one, all in one short question."""
+        """Classes for the names that came without one: those already `known`, the others in one short question."""
         names = list(dict.fromkeys(n for t, s, _p, o, _v in candidates for n, c in ((t.subject, s), (t.object, o)) if not c))
-        if not names:
-            return {}
         class_names = shown_ontology(tbox, chunk)[0].all
-        if not class_names:
-            return {}
+        found = {n: known.get(n, "") for n in names}
+        names = [n for n in names if not found[n]]
+        if not names or not class_names:
+            return found if any(found.values()) else {}
         by_lower = {c.lower(): c for c in class_names}
         raw = ask(
             f"{passage_text(chunk)}\n\nNames:\n" + "\n".join(f"{i} | {n}" for i, n in enumerate(names, 1)),
@@ -483,7 +527,6 @@ class StructuredLLMExtractorAdapter:
             "number | kind. Nothing else.\n"
             f"Kinds: {', '.join(class_names)}",
         )
-        found = dict.fromkeys(names, "")
         for number, kind in re.findall(r"(?m)^\W*(\d+)\s*\|\s*(?:.*\|\s*)?(\w+)\s*$", raw or ""):
             if 1 <= int(number) <= len(names) and kind.lower() in by_lower:
                 found[names[int(number) - 1]] = by_lower[kind.lower()]
@@ -542,6 +585,13 @@ class StructuredLLMExtractorAdapter:
                 raise ExtractionBudgetExhaustedError(
                     f"LLM extraction budget exhausted before chunk '{chunk.chunk_id}'."
                 )
+            # When people gave the relations their classes, a model that knows what each name is picks the right
+            # relation more often. The core relations join almost anything. There the names come last and only
+            # as names: used for the facts, 70 of 218 were wrong instead of 54 of 211 (docs/scale_results.md).
+            names_first = self.extraction_service is None and _joins_given_classes(tbox)
+            named = self._named_things(chunk, tbox, budget) if names_first else {}
+            if named:
+                live_caller = partial(live_caller, named=named)
             try:
                 payload = live_caller(chunk, tbox)
                 payload = _LLMStructuredExtractionPayload(
@@ -655,12 +705,13 @@ class StructuredLLMExtractorAdapter:
                         return [ClaimVerdict.UNCLEAR] * len(candidates)
                     return found
 
-                kinds = self._classes_of_names(chunk, tbox, quote_grounded_candidates, _budgeted_claim_gen)
+                kinds = self._classes_of_names(chunk, tbox, quote_grounded_candidates, _budgeted_claim_gen, named)
                 for i, (t, s_cls, pred, o_cls, v_out) in enumerate(quote_grounded_candidates):
                     s_cls, o_cls = s_cls or kinds.get(t.subject, ""), o_cls or kinds.get(t.object, "")
                     if _not_allowed(tbox, pred, s_cls, o_cls) and not _not_allowed(tbox, pred, o_cls, s_cls):
                         t = t.model_copy(update={"subject": t.object, "object": t.subject})  # a rule governs a system
                         s_cls, o_cls = o_cls, s_cls
+                    pred = _relation_that_fits(tbox, pred, s_cls, o_cls) if names_first else pred
                     quote_grounded_candidates[i] = (t, s_cls, pred, o_cls, v_out)
                 misfits = [c for c in quote_grounded_candidates if _not_allowed(tbox, c[2], c[1], c[3])]
                 quote_grounded_candidates = [c for c in quote_grounded_candidates if c not in misfits]
@@ -760,6 +811,13 @@ class StructuredLLMExtractorAdapter:
                             source_locator=v_out.locator,
                         )
                     )
+            if not names_first:
+                named = self._named_things(chunk, tbox, budget)
+            of_facts = {e.surface_name.lower() for e in entities}
+            entities.extend(
+                ExtractedEntityMention(surface_name=n, proposed_class=c, confidence=0.8)
+                for n, c in named.items() if n.lower() not in of_facts
+            )
             base_result = ChunkExtractionResult(
                 chunk_id=chunk.chunk_id,
                 kb_id=chunk.kb_id,

@@ -90,6 +90,19 @@ def _entity_grounded_in_span(entity_name: str, span_text: str) -> bool:
     return matched >= max(1, (len(tokens) + 1) // 2)
 
 
+def _short_form_in_span(name: str, span: str, body: str) -> bool:
+    """
+    'Schneider' for 'Wilfried Schneider': the last word of a name stands for the whole name when the text
+    gives the whole name too, and no other name in it ends with that word.
+    """
+    words = name.split()
+    if len(words) < 2 or len(words[-1]) < 4 or not words[-1][0].isupper() or name not in body:
+        return False
+    last = re.escape(words[-1])
+    others = {m[1] for m in re.finditer(rf"\b([A-Z][\w.'-]*)[\"')]*\s+{last}\b", body)} - {w.strip("\"'()") for w in words}
+    return not others and re.search(rf"\b{last}\b", span) is not None
+
+
 def _locate_verbatim_or_ws_normalized(quote: str, body: str) -> tuple[int, int] | None:
     """
     Finds `quote` inside `body` with exact character boundaries `(start, end)` in `body`.
@@ -386,7 +399,7 @@ class QuoteProvenanceVerifier:
             verified_slice = body[span[0] : span[1]]
             # Allow document-title / section-header coreference for subject while checking quote + body
             quote_or_header = f"{chunk.section_path} {verified_slice}"
-            if not _entity_grounded_in_span(subj, quote_or_header):
+            if not (_entity_grounded_in_span(subj, quote_or_header) or _short_form_in_span(subj, verified_slice, body)):
                 if not _entity_grounded_in_span(subj, body):
                     return TripleVerificationOutcome(
                         verified=False,

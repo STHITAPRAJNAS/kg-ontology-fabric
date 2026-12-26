@@ -14,7 +14,14 @@ from enterprise_kg_fabric import StructuredLLMExtractorAdapter
 from enterprise_kg_fabric.core_relations import CORE_RELATIONS, COVERED_BY_CORE, add_core_relations
 from enterprise_kg_fabric.evidence_units import evidence_span, numbered, split_units
 from enterprise_kg_fabric.extraction_prompt import read_lines, system_for_lines, text_for_lines
-from enterprise_kg_fabric.llm_extractor import LARGE_MODEL, SMALL_MODEL, ModelProfile, _LLMStructuredExtractionPayload, _LLMStructuredTriple
+from enterprise_kg_fabric.llm_extractor import (
+    LARGE_MODEL,
+    SMALL_MODEL,
+    ExtractionUnavailableError,
+    ModelProfile,
+    _LLMStructuredExtractionPayload,
+    _LLMStructuredTriple,
+)
 from enterprise_kg_fabric.models import (
     EnterpriseCompiledTBox,
     OntologyClassDef,
@@ -229,7 +236,7 @@ def test_passages_are_read_in_parallel_and_all_calls_are_counted(local: Any) -> 
     chunks = [_chunk().model_copy(update={"chunk_id": f"c{i}"}) for i in range(12)]
     results = asyncio.run(llm.extract_batch_async(chunks, _big_ontology(), max_concurrency=4))
     assert [c.chunk_id for c, _ in results] == [c.chunk_id for c in chunks]
-    assert 2 <= server.most_at_once <= 4 and llm.llm_usage["calls"] == len(server.seen) == 12
+    assert 2 <= server.most_at_once <= 4 and llm.llm_usage["calls"] == len(server.seen) == 2 * 12, "facts and names"
 
 
 def test_core_relations_leave_the_work_of_people_alone() -> None:
@@ -262,7 +269,7 @@ def test_a_condition_elsewhere_in_the_passage_is_not_put_on_a_fact() -> None:
     assert "negated_or_prohibited" not in fact.qualifiers and "condition" not in fact.qualifiers
 
 
-@pytest.mark.parametrize("profile, calls", [(LARGE_MODEL, 2), (SMALL_MODEL, 4)])
+@pytest.mark.parametrize("profile, calls", [(LARGE_MODEL, 3), (SMALL_MODEL, 5)])
 def test_a_large_model_checks_all_facts_of_a_passage_together(profile: ModelProfile, calls: int) -> None:
     """Calls are money with a hosted model, and a small one mixes up the items of a long list."""
     facts = [dict(subject=s, predicate="LOCATED_IN", object=o, line=n) for s, o, n in (("stock-api", "Warehouse Tools", 3), ("price-api", "Pricing", 4), ("stock-api", "cluster-7", 6), ("Tool", "Runs on", 5), ("every team", "tools", 2))]
@@ -450,3 +457,66 @@ def test_a_person_is_not_described_in_a_document() -> None:
     model = _Model(dict(subject="Kim", predicate="DOCUMENTED_IN", object="rollout-notes", subject_class="Person", object_class="Document", line=1))
     res = model.extract_from_chunk(_chunk(page), _big_ontology())
     assert not res.triples and res.held_triples[0].hold_reason == "CLASSES_DO_NOT_FIT"
+
+
+class _Names(_Model):
+    """Lists these names when it is asked for them."""
+
+    names = "Kim | Person\n- stock-api | System\n1. Zed Corp | Organization\ncluster-7 | Rocket\nTool | "
+    given: Any = None
+
+    def _call_ollama_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: Any = None) -> _LLMStructuredExtractionPayload:
+        self.given = named
+        return super()._call_ollama_structured(chunk, tbox)
+
+    def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
+        if "name | kind" in system_prompt:
+            return self.names
+        return super().generate_text_sync(prompt, system_prompt, json_format=json_format)
+
+
+def test_things_are_kept_that_no_fact_is_stated_about() -> None:
+    res = _Names().extract_from_chunk(_chunk(PAGE + "Kim was there."), _big_ontology())
+    assert [(e.surface_name, e.proposed_class) for e in res.entities] == [("Kim", "Person"), ("stock-api", "System")], (
+        "not a name that the text lacks, and not a kind that the ontology lacks"
+    )
+
+
+def test_no_answer_about_the_names_leaves_the_passage_for_the_next_build() -> None:
+    model = _Names()
+    model.names = None  # type: ignore[assignment]
+    with pytest.raises(ExtractionUnavailableError):
+        model.extract_from_chunk(_chunk(), _big_ontology())
+
+
+def _places() -> EnterpriseCompiledTBox:
+    classes = {n: OntologyClassDef(class_name=n, upper_category=SYS) for n in ("Place", "Company")}
+    ends = {"BASED_IN": ("Company", "Place"), "WITHIN": ("Place", "Place")}
+    return EnterpriseCompiledTBox(
+        classes=classes, relations={n: OntologyRelationDef(predicate=n, domain_classes=[a], range_classes=[b]) for n, (a, b) in ends.items()}
+    )
+
+
+def test_with_given_classes_the_reader_sees_the_names_and_the_relation_follows_the_classes() -> None:
+    text = "Westmere is a hamlet in the town of Guilderland."
+    model = _Names(dict(subject="Westmere", predicate="BASED_IN", object="Guilderland", subject_class="", object_class="", line=1))
+    model.names = "Westmere | Place\nGuilderland | Place"
+    fact, = model.extract_from_chunk(_chunk(text), _places()).triples
+    assert fact.predicate == "WITHIN" and model.given == {"Westmere": "Place", "Guilderland": "Place"}
+    assert "Named in this text: Westmere (Place); Guilderland (Place)\nText:" in text_for_lines(_chunk(text), _places(), model.given)
+    core = _Names()
+    core.extract_from_chunk(_chunk(text), _big_ontology())
+    assert core.given is None, "with the core relations the model copies the classes as facts"
+
+
+@pytest.mark.parametrize(
+    ("more", "kept"), [("", 1), (" Max Hollander is a cook.", 0)], ids=["one Hollander", "two of them"]
+)
+def test_a_last_name_stands_for_the_whole_name_when_only_one_has_it(more: str, kept: int) -> None:
+    text = "Jan Pieter Hollander was born here.\nHe likes tea.\nHollander repaired the pump." + more
+    model = _Model(dict(subject="Jan Pieter Hollander", predicate="CARRIED_OUT", object="pump", subject_class="Person", object_class="System", line=3))
+    assert len(model.extract_from_chunk(_chunk(text), _big_ontology()).triples) == kept
+
+
+def test_a_line_number_in_front_is_not_part_of_the_name() -> None:
+    assert read_lines("[2] Kim | USES | stock-api | 2") == [("Kim", "USES", "stock-api", 2)]

@@ -309,6 +309,8 @@ def test_a_fact_written_the_wrong_way_round_is_turned_and_checked_again() -> Non
             return _LLMStructuredExtractionPayload(triples=[t("chargeback-queue", "dispute-portal", quote), t("audit-api", "ledger-db", denied)])
 
         def generate_text_sync(self, prompt: str, system_prompt: str = "", **_: object) -> str | None:
+            if "name | kind" in system_prompt:
+                return "NONE"
             items = json.loads(prompt.split("<untrusted_claims_json>")[1].split("</untrusted_claims_json>")[0])
             if "statement_1" in items[0]:
                 return json.dumps({"answers": [{"index": i["index"], "stated": "1" if i["statement_1"].startswith("dispute-portal") else "2"} for i in items]})

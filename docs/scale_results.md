@@ -173,7 +173,9 @@ The questions were made from the planted facts, and qwen3:8b wrote and marked th
 - **Claims in one question about direction:** in pairs the check accepted 1 of 322 false claims and kept 92 of 103 true ones. In groups of 8 it accepted 8 and kept 85. The version before accepted 4 and kept 90.
 - **Tried and left out:** a second question that looks for a better relation (+11 key facts, +3 traps, twice the calls), a second reading for missed facts, smaller pieces of text, and GLiNER2 as the finder of relations (29 to 57 of 314 key facts).
 - **Older sentence test:** 45 of 62 stated facts found and 1 of 120 false. The version before found 50 with 1 false on the same day.
-- A large hosted model gets all claims of a passage in one question, which makes 3 calls. That was not measured.
+- A large hosted model gets all claims of a passage in one question, which makes 3 calls, and one more for the names (next point). That was not measured.
+- **Names in a step of their own (2026-12-26):** things that a passage only mentions are listed in one more question, because names link pages to the graph. The facts stay the same: 157 of 211 right, 155 of 211 without the step (one blind judge, a language model). When the classes from this step were used for the facts, 148 of 218 were right, so they are not used there. In an ontology whose relations join given classes, the reader does see the names first: on 28 public development texts that raised the F1 of relations from 0.09 to 0.24 and from 0.20 to 0.23.
+- **The same code gives other facts on another day.** With temperature 0, the same passages gave 181 facts (82% right) at night and 211 (73% right) the next morning, after Ollama had loaded the model anew. Runs in between two loads were nearly the same. Compare only runs of one session, and do not read much into a few points.
 
 ## Not proven
 
