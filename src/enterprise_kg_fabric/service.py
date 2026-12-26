@@ -104,6 +104,7 @@ from .services.context_service import ContextFeedback, ContextGap, ContextPack, 
 from .vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
+    HostedEmbeddingProvider,
     SemanticFeatureHashEmbeddingProvider,
     create_embedding_provider_from_env,
 )
@@ -231,6 +232,7 @@ class EnterpriseKGOntologyService:
         self.kg_extractor = llm_extractor or StructuredLLMExtractorAdapter(
             use_live_llm=use_live_llm,
             fallback_extractor=LlamaIndexSchemaAndDynamicExtractor(),
+            masker=self.pii_redactor,
         )
         self.ontology_inducer = AutomatedOntologyInducer(
             embedding_provider=self.embedding_provider,
@@ -497,12 +499,18 @@ class EnterpriseKGOntologyService:
         }
         llm_provider = os.getenv("KG_FABRIC_LLM_PROVIDER", "gemini").strip().lower()
         llm_model = os.getenv("KG_FABRIC_LLM_MODEL", "").strip() or None
+        extraction_service = OntologyAnythingClient.from_env(use_live_llm)
+        if extraction_service is not None:
+            extraction_service.masker = pii_redactor
+        if isinstance(embedding_provider, HostedEmbeddingProvider):
+            embedding_provider.masker = pii_redactor
         llm_extractor = StructuredLLMExtractorAdapter(
             provider=llm_provider,
             model_name=llm_model,
             use_live_llm=use_live_llm,
             fallback_extractor=LlamaIndexSchemaAndDynamicExtractor(),
-            extraction_service=OntologyAnythingClient.from_env(use_live_llm),
+            extraction_service=extraction_service,
+            masker=pii_redactor,
         )
 
         domain_pack_name = os.getenv("KG_FABRIC_DOMAIN_PACK", "cloud_sre").strip().lower()

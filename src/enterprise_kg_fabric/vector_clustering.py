@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Sequence, TypeVar
 
 from .models import VectorChunkRecord
+from .pii_redaction import PresidioPIIRedactor
 
 
 _T = TypeVar("_T")
@@ -180,7 +181,18 @@ def _fit_vector_dim(raw_vec: Sequence[float], target_dim: int) -> list[float]:
     return l2_normalize(vec + [0.0] * (target_dim - len(vec)))
 
 
-class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
+class HostedEmbeddingProvider(EmbeddingProvider):
+    """Runs outside of your network. Texts and questions go there with the same tag for the same kind of value."""
+
+    masker: PresidioPIIRedactor | None = None
+
+    def _hidden(self, text: str) -> str:
+        if self.masker is None:
+            self.masker = PresidioPIIRedactor()
+        return self.masker.scrub(text)
+
+
+class GeminiOrFallbackEmbeddingProvider(HostedEmbeddingProvider):
     """
     Uses live Google Gemini `text-embedding-004` (or configured model) when `GOOGLE_API_KEY`
     or `GEMINI_API_KEY` is set and `use_live_gemini=True`, otherwise falls back to
@@ -214,7 +226,7 @@ class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
             client = genai.Client(api_key=self.api_key)
             resp = client.models.embed_content(
                 model=self.model_name,
-                contents=text,
+                contents=self._hidden(text),
             )
             return _fit_vector_dim(resp.embeddings[0].values, target_dim)
         except Exception:
@@ -223,7 +235,7 @@ class GeminiOrFallbackEmbeddingProvider(EmbeddingProvider):
             return self.fallback.embed_text(text, dim=target_dim)
 
 
-class OpenAIEmbeddingProvider(EmbeddingProvider):
+class OpenAIEmbeddingProvider(HostedEmbeddingProvider):
     """Live OpenAI embeddings (`text-embedding-3-small` / `text-embedding-3-large`) with optional fallback."""
 
     def __init__(
@@ -249,7 +261,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             from openai import OpenAI
 
             client = OpenAI(api_key=self.api_key)
-            kwargs: dict[str, Any] = {"model": self.model_name, "input": text}
+            kwargs: dict[str, Any] = {"model": self.model_name, "input": self._hidden(text)}
             if "text-embedding-3" in self.model_name:
                 kwargs["dimensions"] = target_dim
             resp = client.embeddings.create(**kwargs)
@@ -260,7 +272,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             raise
 
 
-class BedrockEmbeddingProvider(EmbeddingProvider):
+class BedrockEmbeddingProvider(HostedEmbeddingProvider):
     """Live AWS Bedrock embeddings (`amazon.titan-embed-text-v2:0`, Cohere, etc.) with optional fallback."""
 
     def __init__(
@@ -283,7 +295,7 @@ class BedrockEmbeddingProvider(EmbeddingProvider):
             import boto3
 
             client = boto3.client("bedrock-runtime", region_name=self.region_name)
-            body = json.dumps({"inputText": text, "dimensions": target_dim, "normalize": True})
+            body = json.dumps({"inputText": self._hidden(text), "dimensions": target_dim, "normalize": True})
             resp = client.invoke_model(
                 modelId=self.model_name,
                 body=body,

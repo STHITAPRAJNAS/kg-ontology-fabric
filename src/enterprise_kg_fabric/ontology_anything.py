@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 from .llm_budget import LLMBudget, LLMStage
 from .llm_extractor import AsyncCircuitBreaker, _LLMStructuredExtractionPayload, _LLMStructuredTriple
 from .models import EnterpriseCompiledTBox, OntologyStatus, VectorChunkRecord
+from .pii_redaction import PresidioPIIRedactor
 from .provenance_verifier import strip_contextual_prefix
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,7 @@ class OntologyAnythingClient:
             raise ValueError(f"{URL_VARIABLE} must look like http://ontology-anything:8080")
         if parts.username or parts.password or parts.query or parts.fragment:
             raise ValueError(f"{URL_VARIABLE} must not hold a user, a password or a query")
+        self.masker = PresidioPIIRedactor()  # its model gets no personal data or secrets either
         self._host = parts.hostname
         self._port = parts.port or (443 if parts.scheme == "https" else 80)
         self.circuit_breaker = AsyncCircuitBreaker(failure_threshold=4, recovery_timeout_sec=30.0)
@@ -208,6 +210,10 @@ class OntologyAnythingClient:
         # The service keeps every answer, also an incomplete one, and repeats it for an equal request.
         # The tag makes each request new, so that a retry is a real retry. It comes back in the answer.
         request_id = uuid.uuid4().hex
+        types = [*schema["entity_types"], *schema["relation_types"]]
+        (text, title, *about), restore = self.masker.hide(text, title, *(t["description"] for t in types))
+        for t, description in zip(types, about):
+            t["description"] = description
         options = {
             "schema_mode": "strict",
             "output_format": "property_graph",
@@ -234,7 +240,7 @@ class OntologyAnythingClient:
                 f"{f' ({code.group(1)})' if code else ''}. Its log has the details"
             )
         try:
-            answer = _Answer.model_validate_json(response.content)
+            answer = _Answer.model_validate_json(restore(response.text))
         except ValidationError:
             raise OntologyAnythingError("the answer of ontology-anything is cut off or has an unknown format") from None
         if answer.meta.source_tags.get("request") != request_id:

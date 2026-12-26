@@ -82,7 +82,7 @@ In an enterprise with 100+ existing `pgvector` stores, teams inevitably run **in
 
 ## 4. Masking personal data in what leaves the service
 
-**Documents and tables are stored, searched and read by builds as the source holds them. Masking happens at the exits:** every answer of the REST API and of the MCP server (HTTP and stdio), exports and OKF bundles, and `kg-fabric extract`. One place covers all routes ([`output_masking.py`](../src/enterprise_kg_fabric/output_masking.py)), so a new route cannot forget it. An answer that cannot be checked is not sent.
+**Documents and tables are stored and searched as the source holds them. Masking happens at the exits:** every request to a language model or a hosted embedding model, every answer of the REST API and of the MCP server (HTTP and stdio), exports and OKF bundles, and `kg-fabric extract`. One place covers all routes ([`output_masking.py`](../src/enterprise_kg_fabric/output_masking.py)), so a new route cannot forget it. An answer that cannot be checked is not sent.
 
 | Masked by default | Readable by default |
 |---|---|
@@ -92,7 +92,7 @@ Names stay readable because the graph has to say who owns or approved something.
 
 * `PII_REDACTION_MODE`: `replace_tag` gives `<US_SSN>`, `mask` keeps the last four characters, and `hmac_pseudonymize` gives the same token for the same value and needs `PII_HMAC_SECRET_KEY`.
 * **The database now holds the original values.** Protect it like the source: encryption at rest, few people with direct access, and `acl_groups` that match the source.
-* A build sends the passages it reads to your LLM as they are. Use a model that may see this data.
+* **Your LLM never gets these values, a local one neither.** It sees `<CREDIT_CARD_1>`, and the app puts the number back into its reply. So quotes still match their source, and two cards stay two things in the graph. Bedrock, OpenAI and Gemini embedding models get `<CREDIT_CARD>`; a local embedding model gets the text. All the rest of a passage, with names and email addresses, does go to the model, unless `PII_ENTITIES` lists them.
 * Python code that calls `EnterpriseKGOntologyService` directly gets the original values. `service.pii_redactor.mask(answer)` masks them.
 * Questions and notes kept for the list of gaps come from users. They are stored without the values above and without email addresses and phone numbers.
 * Documents loaded with an earlier version were changed on the way in. Load them again to get the original text.

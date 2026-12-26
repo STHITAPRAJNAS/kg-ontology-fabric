@@ -42,6 +42,7 @@ from .models import (
     VectorChunkRecord,
 )
 from .vector_clustering import run_blocking
+from .pii_redaction import PresidioPIIRedactor
 from .provenance_verifier import (
     QuoteProvenanceVerifier,
     _entity_grounded_in_span,
@@ -217,8 +218,10 @@ class StructuredLLMExtractorAdapter:
         claim_checker: ClaimChecker | None = None,
         extraction_service: Any | None = None,
         model_profile: ModelProfile | None = None,
+        masker: PresidioPIIRedactor | None = None,
     ):
         self.provider = provider
+        self.masker = masker or PresidioPIIRedactor()  # hides personal data and secrets in every request
         self.claim_checker = claim_checker
         # Reads passages in place of the LLM call (see ontology_anything.py). All checks stay here.
         self.extraction_service = extraction_service
@@ -335,16 +338,17 @@ class StructuredLLMExtractorAdapter:
         from google.genai import types
 
         client = genai.Client(api_key=self.api_key)
+        (prompt,), restore = self.masker.hide(self._build_extraction_prompt(chunk, tbox))
         resp = client.models.generate_content(
             model=self.model_name,
-            contents=self._build_extraction_prompt(chunk, tbox),
+            contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=_LLMStructuredExtractionPayload,
                 temperature=0.0,
             ),
         )
-        return _LLMStructuredExtractionPayload.model_validate_json(resp.text or "{}")
+        return _LLMStructuredExtractionPayload.model_validate_json(restore(resp.text or "{}"))
 
     def _local_chat(
         self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, max_tokens: int = 0
@@ -353,6 +357,7 @@ class StructuredLLMExtractorAdapter:
         One question to Ollama or to an OpenAI-compatible server (vLLM, llama.cpp, LM Studio), with the
         same limits for both. The second value says what was cut: the end of the answer, or the prompt.
         """
+        (system_prompt, prompt), restore = self.masker.hide(system_prompt, prompt)
         messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
         messages.append({"role": "user", "content": prompt})
         num_ctx = max(2048, int(os.environ.get("KG_FABRIC_OLLAMA_NUM_CTX", "8192")))
@@ -372,7 +377,7 @@ class StructuredLLMExtractorAdapter:
             self.llm_usage["output_tokens"] += used_out
             if cut:
                 self.llm_usage["truncated"] = self.llm_usage.get("truncated", 0) + 1
-        return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S).strip(), cut
+        return restore(re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S).strip()), cut
 
     def _openai_chat(
         self, messages: list[dict[str, str]], json_format: dict[str, Any] | str | None, limit: int, num_ctx: int
@@ -444,9 +449,13 @@ class StructuredLLMExtractorAdapter:
             self._claude = ClaudeCaller(self.provider, self.model_name, usage=self.llm_usage)
         return self._claude
 
+    def _ask_claude(self, prompt: str, system_prompt: str, schema: dict[str, Any] | None = None) -> str:
+        (system_prompt, prompt), restore = self.masker.hide(system_prompt, prompt)
+        return restore(self._claude_caller().ask(prompt, system_prompt, schema))
+
     def _call_claude_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
         """Bedrock and the Claude API. The system prompt is the same for all passages, so it can be cached."""
-        raw = self._claude_caller().ask(
+        raw = self._ask_claude(
             text_for_lines(chunk, tbox), system_for_lines(tbox) + "If the text states no such fact, write only: NONE\n"
         )
         facts = read_lines(raw)
@@ -818,7 +827,7 @@ class StructuredLLMExtractorAdapter:
                 from google import genai
 
                 client = genai.Client(api_key=self.api_key)
-                full_prompt = f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt
+                (full_prompt,), restore = self.masker.hide(f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt)
                 g_cfg: dict[str, Any] = {"temperature": 0.0}
                 if json_format is not None:
                     g_cfg["response_mime_type"] = "application/json"
@@ -828,12 +837,12 @@ class StructuredLLMExtractorAdapter:
                     config=g_cfg,
                 )
                 self.circuit_breaker.record_success()
-                return (getattr(resp, "text", None) or "").strip() or None
+                return restore((getattr(resp, "text", None) or "").strip()) or None
             if self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
                 return self._local_text(system_prompt, prompt, json_format)
             if self.provider == "bedrock" or (self.provider == "anthropic" and self.anthropic_key):
                 schema = json_format if isinstance(json_format, dict) and json_format else None
-                answer = self._claude_caller().ask(prompt, system_prompt, schema)
+                answer = self._ask_claude(prompt, system_prompt, schema)
                 self.circuit_breaker.record_success()
                 return answer
         except Exception as exc:

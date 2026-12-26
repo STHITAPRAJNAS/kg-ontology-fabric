@@ -1,9 +1,9 @@
 """
 Masks personal data and secrets in what leaves the service.
 
-Documents and tables are stored, searched and read by builds as their source holds them. Card numbers,
-social security numbers, bank accounts and secrets are replaced in every answer of the REST API and the
-MCP server, in exports and on the command line.
+Documents and tables are stored and searched as their source holds them. Card numbers, social security
+numbers, bank accounts and secrets are replaced in every answer of the REST API and the MCP server, in
+exports and on the command line, and in every request to a language model or a hosted embedding model.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import zipfile
 from collections import Counter
 from enum import Enum
 from functools import cache
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from pydantic import BaseModel, Field
 
@@ -208,11 +208,8 @@ class PresidioPIIRedactor:
             return "****"
         return f"<{entity_type}>"
 
-    def analyze_and_redact(self, text: str) -> PIIRedactionResult:
-        if not text:
-            return PIIRedactionResult(scrubbed_text="", engine_used=self.engine_name)
-
-        protected_spans = self._find_protected_spans(text)
+    def _find_spans(self, text: str, protected_spans: list[tuple[int, int]]) -> list[PIIDetectionSpan]:
+        """What has to be replaced in the text, in order and without overlaps."""
         detected: list[PIIDetectionSpan] = []
         for kind, pattern in _PATTERNS:
             if kind not in self.entities:
@@ -241,7 +238,14 @@ class PresidioPIIRedactor:
             last = spans[-1]
             best = span if span.score > last.score else last
             spans[-1] = best.model_copy(update={"start": last.start, "end": max(last.end, span.end)})
+        return spans
 
+    def analyze_and_redact(self, text: str) -> PIIRedactionResult:
+        if not text:
+            return PIIRedactionResult(scrubbed_text="", engine_used=self.engine_name)
+
+        protected_spans = self._find_protected_spans(text)
+        spans = self._find_spans(text, protected_spans)
         out, at = [], 0
         for span in spans:
             out += [text[at : span.start], self._format_replacement(span.entity_type, text[span.start : span.end])]
@@ -258,6 +262,44 @@ class PresidioPIIRedactor:
 
     def scrub(self, text: str) -> str:
         return self.analyze_and_redact(text).scrubbed_text
+
+    def hide(self, *texts: str) -> tuple[list[str], Callable[[str], str]]:
+        """
+        For a request to a model: the texts with a numbered tag such as `<US_SSN_1>` for each value, and a
+        function that puts the values back into the reply. So the model never sees them, while quotes still
+        match their source and two numbers stay two things. The same value has the same tag in all texts.
+        """
+        tags: dict[tuple[str, str], str] = {}
+        numbers: Counter[str] = Counter()
+        hidden = []
+        for text in texts:
+            out, at = [], 0
+            for span in self._find_spans(text, self._find_protected_spans(text)) if text else []:
+                kind, value = span.entity_type, text[span.start : span.end]
+                while (kind, value) not in tags:
+                    numbers[kind] += 1
+                    tag = f"<{kind}_{numbers[kind]}>"
+                    if not any(tag in t for t in texts):  # a tag that a document already holds stays what it is
+                        tags[kind, value] = tag
+                out += [text[at : span.start], tags[kind, value]]
+                at = span.end
+            hidden.append("".join([*out, text[at:]]))
+        values = {tag: value for (_, value), tag in tags.items()}
+
+        def restore(reply: str) -> str:
+            if not values or not reply:
+                return reply
+            is_json = reply.lstrip()[:1] in ("{", "[")
+
+            def original(m: re.Match[str]) -> str:
+                value = values[m.group()]
+                if is_json:
+                    return json.dumps(value, ensure_ascii=False)[1:-1]
+                return m.group() if "\n" in value else value  # a key of many lines would break up the reply
+
+            return re.sub("|".join(map(re.escape, values)), original, reply)
+
+        return hidden, restore
 
     def mask(self, value: Any) -> Any:
         """The same answer with every text in it masked, keys and ids included. JSON inside a text stays valid JSON."""
