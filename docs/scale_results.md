@@ -126,6 +126,27 @@ The questions were made from the planted facts, and qwen3:8b wrote and marked th
 - The S index was built with the stand-in LLM. Only the answers and marks came from a real model.
 - The one answer marked wrong for concept first (voided card exposure) gives both teams' rules. It looks right, but the mark stands.
 
+## Facts from real pages (2026-12-25)
+
+30 passages of company pages with a key of 314 facts and 95 traps (planned, possible or denied statements), all with qwen3:8b. A key fact counts as found when both ends match, whatever the relation is.
+
+| | Before | Now |
+|---|---|---|
+| Passages that failed | 16 of 30 | 0 of 30 |
+| Facts in the graph | 11 | 239 |
+| Key facts found | 6 | 75 (75 to 86 in the runs of the last day) |
+| Traps in the graph | 1 | 5 (3 to 6) |
+| Calls per passage | 1.6 | 12.3 |
+| Tokens per passage, in / out | 2,280 / 640 | 9,030 / 1,070 |
+
+- **Precision, read by hand:** of 60 random facts 38 are right, 15 join the right things with a wrong relation or direction, and 7 are wrong. That is 63%, with a margin of about 12 points.
+- **What failed before:** the prompt held 36 classes and 36 relations with example sentences, which the model quoted as evidence, and long JSON answers were cut. A cut answer lost the whole passage.
+- **Plain lines or JSON:** with the same rules qwen3:8b wrote 86 of 163 key facts as plain lines and 74 as JSON, with 6,500 instead of 15,600 tokens.
+- **Claims in one question about direction:** in pairs the check accepted 1 of 322 false claims and kept 92 of 103 true ones. In groups of 8 it accepted 8 and kept 85. The version before accepted 4 and kept 90.
+- **Tried and left out:** a second question that looks for a better relation (+11 key facts, +3 traps, twice the calls), a second reading for missed facts, smaller pieces of text, and GLiNER2 as the finder of relations (29 to 57 of 314 key facts).
+- **Older sentence test:** 45 of 62 stated facts found and 1 of 120 false. The version before found 50 with 1 false on the same day.
+- A large hosted model gets all claims of a passage in one question, which makes 3 calls. That was not measured.
+
 ## Not proven
 
 - **Real questions.** Run about 30 of your own with known answers: `python examples/scale/run_qa_eval.py --questions FILE`. Until then, whether concepts answer better than plain search on your data is open.
@@ -139,6 +160,7 @@ The questions were made from the planted facts, and qwen3:8b wrote and marked th
 python examples/scale/run_scale.py --tier S --seed 23 --admin-dsn postgresql://... --neo4j bolt://...
 python examples/scale/run_failures.py --tier S --admin-dsn postgresql://... --neo4j bolt://... --restart-pg "docker restart ..." --restart-neo4j "docker restart ..."
 python examples/score_claim_checker.py --provider ollama --model qwen3:8b
+python examples/competitors/real_pages.py --passages PASSAGES.jsonl --key KEY.jsonl --ontology ONTOLOGY.json --out facts.jsonl
 ```
 
 Use a database server made for the test. The scripts create and drop databases.
