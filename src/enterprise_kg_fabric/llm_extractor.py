@@ -17,7 +17,7 @@ from .claim_checker import (
     LLMClaimChecker,
     RuleClaimChecker,
 )
-from .core_relations import has_core_relations, is_core
+from .core_relations import CORE_CLASS_NAMES, has_core_relations, is_core
 from .evidence_units import evidence_span, split_units
 from .extraction_prompt import (
     MAX_ANSWER_TOKENS,
@@ -134,6 +134,28 @@ def _fits(tbox: EnterpriseCompiledTBox, predicate: str, subject_class: str, obje
         (not rel.domain_classes or not subject_class or tbox.is_a(subject_class, rel.domain_classes))
         and (not rel.range_classes or not object_class or tbox.is_a(object_class, rel.range_classes))
     )
+
+
+def _not_allowed(tbox: EnterpriseCompiledTBox, predicate: str, subject_class: str, object_class: str) -> bool:
+    """
+    True when people set the classes of the relation and these are others. The classes of a relation from
+    induction are only those seen so far, and a class the ontology does not know says nothing.
+    """
+    rel = tbox.relations.get(predicate)
+    if rel is None or (rel.source_kb_ids and not is_core(predicate)):
+        return False
+    return not _fits(tbox, predicate, _judged(tbox, predicate, subject_class), _judged(tbox, predicate, object_class))
+
+
+def _judged(tbox: EnterpriseCompiledTBox, predicate: str, class_name: str) -> str:
+    """The class if the relation can be judged by it, else "". Core relations only know the core classes."""
+    known = CORE_CLASS_NAMES if is_core(predicate) else tbox.classes
+    return class_name if class_name in tbox.classes and class_name in known else ""
+
+
+def _is_a_name(text: str) -> bool:
+    """A name of its own ('Kim', 'stock-api', 'ISO 9001'), and not a phrase of the sentence."""
+    return len(text.split()) <= 5 and (any(c.isupper() for c in text) or bool(re.fullmatch(r"\w+(?:[-_./]\w+)+", text)))
 
 
 def _classes_when_turned(
@@ -321,7 +343,10 @@ class StructuredLLMExtractorAdapter:
         cut: Literal["", "answer", "prompt"] = ""
         if stopped:
             cut = "answer" if used_out >= limit else "prompt"
-            logger.warning("The model cut a request (%d tokens in, %d out, limit %d).", used_in, used_out, limit)
+            logger.warning(
+                "The model cut a request (%d tokens in, %d out, limit %d). Raise KG_FABRIC_OLLAMA_NUM_CTX.",
+                used_in, used_out, limit,
+            )
         with self._usage_lock:
             self.llm_usage["calls"] += 1
             self.llm_usage["input_tokens"] += used_in
@@ -465,6 +490,8 @@ class StructuredLLMExtractorAdapter:
         if not names:
             return {}
         class_names = shown_ontology(tbox, chunk)[0].all
+        if not class_names:
+            return {}
         by_lower = {c.lower(): c for c in class_names}
         raw = ask(
             f"{passage_text(chunk)}\n\nNames:\n" + "\n".join(f"{i} | {n}" for i, n in enumerate(names, 1)),
@@ -641,18 +668,20 @@ class StructuredLLMExtractorAdapter:
                 kinds = self._classes_of_names(chunk, tbox, quote_grounded_candidates, _budgeted_claim_gen)
                 for i, (t, s_cls, pred, o_cls, v_out) in enumerate(quote_grounded_candidates):
                     s_cls, o_cls = s_cls or kinds.get(t.subject, ""), o_cls or kinds.get(t.object, "")
-                    if not _fits(tbox, pred, s_cls, o_cls) and _fits(tbox, pred, o_cls, s_cls):
+                    if _not_allowed(tbox, pred, s_cls, o_cls) and not _not_allowed(tbox, pred, o_cls, s_cls):
                         t = t.model_copy(update={"subject": t.object, "object": t.subject})  # a rule governs a system
                         s_cls, o_cls = o_cls, s_cls
                     quote_grounded_candidates[i] = (t, s_cls, pred, o_cls, v_out)
-                verdicts = _check(quote_grounded_candidates)
+                misfits = [c for c in quote_grounded_candidates if _not_allowed(tbox, c[2], c[1], c[3])]
+                quote_grounded_candidates = [c for c in quote_grounded_candidates if c not in misfits]
+                verdicts = _check(quote_grounded_candidates) if quote_grounded_candidates else []
                 # Small models often swap the two ends of a fact. A refused fact is checked the other way
                 # round, and it replaces the first one only if it passes every question itself.
                 turned: list[tuple[int, Any]] = []
                 for i, verdict in enumerate(verdicts):
                     t, s_cls, pred, o_cls, v_out = quote_grounded_candidates[i]
                     if t.subject in kinds or t.object in kinds:  # the class belongs to the name and moves with it
-                        ends = (o_cls, s_cls) if _fits(tbox, pred, o_cls, s_cls) else None
+                        ends = None if _not_allowed(tbox, pred, o_cls, s_cls) else (o_cls, s_cls)
                     else:
                         ends = _classes_when_turned(tbox, pred, s_cls, o_cls)
                     if verdict == ClaimVerdict.CONTRADICTS and ends is not None and self.model_profile.turns_ends:
@@ -673,14 +702,20 @@ class StructuredLLMExtractorAdapter:
                         f"No answer while checking claims of chunk '{chunk.chunk_id}'."
                     )
                 for (t, s_cls, pred, o_cls, v_out), verdict in zip(
-                    quote_grounded_candidates, verdicts
+                    [*quote_grounded_candidates, *misfits], [*verdicts, *[None] * len(misfits)]
                 ):
                     s_cls, o_cls = s_cls or "Thing", o_cls or "Thing"
                     if verdict != ClaimVerdict.SUPPORTS:
-                        reason = (
+                        reason = "CLASSES_DO_NOT_FIT" if verdict is None else (
                             "CLAIM_CONTRADICTED"
                             if verdict == ClaimVerdict.CONTRADICTS
                             else "CLAIM_UNCLEAR"
+                        )
+                        # The fact is refused, but the names are in the text and their classes are known
+                        entities.extend(
+                            ExtractedEntityMention(surface_name=n, proposed_class=c, confidence=t.confidence, source_locator=v_out.locator)
+                            for n, c in ((t.subject, s_cls), (t.object, o_cls))
+                            if c in tbox.classes and _is_a_name(n) and n in v_out.matched_quote
                         )
                         held_triples.append(
                             verifier.build_held_record(

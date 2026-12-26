@@ -36,23 +36,27 @@ class CoreRelation:
     reads: str
     same: tuple[str, ...] = ()
     turned: tuple[str, ...] = ()  # the same fact said from the other end
+    from_classes: tuple[str, ...] = ()  # core classes X can have; empty = any
+    to_classes: tuple[str, ...] = ()
 
+
+_ACTOR = ("Person", "Team", "Organization")
 
 CORE_RELATIONS: tuple[CoreRelation, ...] = (
-    CoreRelation("RESPONSIBLE_FOR", "person or team X owns or is in charge of Y", ("IS_RESPONSIBLE_FOR", "OWNS", "MANAGES", "LEADS"), ("OWNED_BY", "IS_OWNED_BY", "HAS_OWNER", "MANAGED_BY", "IS_MANAGED_BY", "LED_BY")),
-    CoreRelation("HAS_ROLE", "person X has the job or role Y", ("HAS_JOB_TITLE",)),
-    CoreRelation("MEMBER_OF", "person or team X works in or belongs to the team or company Y", ("IS_MEMBER_OF", "WORKS_FOR", "WORKS_IN"), ("HAS_MEMBER",)),
+    CoreRelation("RESPONSIBLE_FOR", "person or team X owns or is in charge of Y", ("IS_RESPONSIBLE_FOR", "OWNS", "MANAGES", "LEADS"), ("OWNED_BY", "IS_OWNED_BY", "HAS_OWNER", "MANAGED_BY", "IS_MANAGED_BY", "LED_BY"), from_classes=_ACTOR),
+    CoreRelation("HAS_ROLE", "person X has the job or role Y", ("HAS_JOB_TITLE",), from_classes=("Person",)),
+    CoreRelation("MEMBER_OF", "person or team X works in or belongs to the team or company Y", ("IS_MEMBER_OF", "WORKS_FOR", "WORKS_IN"), ("HAS_MEMBER",), from_classes=("Person", "Team"), to_classes=("Team", "Organization")),
     CoreRelation("PART_OF", "X is a part, step or item of Y", ("IS_PART_OF", "INCLUDED_IN", "IS_INCLUDED_IN"), ("CONTAINS", "INCLUDES", "HAS_PART", "CONSISTS_OF")),
     CoreRelation("KIND_OF", "X is a kind or an example of Y", ("IS_A", "TYPE_OF", "IS_TYPE_OF", "INSTANCE_OF")),
     CoreRelation("USES", "X uses Y", ("UTILIZES",), ("USED_BY", "IS_USED_BY")),
     CoreRelation("REQUIRES", "X needs Y and cannot work or go on without it", ("NEEDS",), ("REQUIRED_BY", "IS_REQUIRED_BY")),
     CoreRelation("PROVIDES", "X offers or supplies Y", ("OFFERS", "SUPPLIES"), ("PROVIDED_BY", "IS_PROVIDED_BY", "OFFERED_BY")),
     CoreRelation("PRODUCES", "system or process X puts out, emits or returns Y", ("GENERATES", "EMITS", "OUTPUTS", "RETURNS"), ("PRODUCED_BY", "GENERATED_BY", "IS_GENERATED_BY")),
-    CoreRelation("CARRIED_OUT", "person or team X did, made, wrote or changed Y", ("PERFORMED", "CREATED", "WROTE"), ("PERFORMED_BY", "CREATED_BY", "IS_CREATED_BY", "WRITTEN_BY", "AUTHORED_BY")),
-    CoreRelation("REQUESTED", "X asked for Y", ("ASKED_FOR",), ("REQUESTED_BY",)),
-    CoreRelation("PROPOSED", "X suggested or recommended Y", ("SUGGESTED", "RECOMMENDED"), ("PROPOSED_BY", "SUGGESTED_BY", "RECOMMENDED_BY")),
-    CoreRelation("APPROVED", "X has approved Y", ("SIGNED_OFF",), ("APPROVED_BY", "SIGNED_OFF_BY")),
-    CoreRelation("REVIEWED", "X has reviewed Y", (), ("REVIEWED_BY",)),
+    CoreRelation("CARRIED_OUT", "person or team X did, made, wrote or changed Y", ("PERFORMED", "CREATED", "WROTE"), ("PERFORMED_BY", "CREATED_BY", "IS_CREATED_BY", "WRITTEN_BY", "AUTHORED_BY"), from_classes=_ACTOR),
+    CoreRelation("REQUESTED", "X asked for Y", ("ASKED_FOR",), ("REQUESTED_BY",), from_classes=_ACTOR),
+    CoreRelation("PROPOSED", "X suggested or recommended Y", ("SUGGESTED", "RECOMMENDED"), ("PROPOSED_BY", "SUGGESTED_BY", "RECOMMENDED_BY"), from_classes=_ACTOR),
+    CoreRelation("APPROVED", "X has approved Y", ("SIGNED_OFF",), ("APPROVED_BY", "SIGNED_OFF_BY"), from_classes=_ACTOR),
+    CoreRelation("REVIEWED", "X has reviewed Y", (), ("REVIEWED_BY",), from_classes=_ACTOR),
     CoreRelation("SENDS_TO", "X sends data, work or messages to Y", ("EXPORTS_TO", "WRITES_TO", "PUBLISHES_TO"), ("RECEIVES_FROM",)),
     CoreRelation("CAUSES", "X makes Y happen or starts it", ("CAUSED", "RESULTS_IN", "TRIGGERS"), ("CAUSED_BY", "IS_CAUSED_BY", "HAS_CAUSE", "TRIGGERED_BY", "IS_TRIGGERED_BY")),
     CoreRelation("AFFECTS", "X has an effect on Y", ("IMPACTS",), ("AFFECTED_BY", "IS_AFFECTED_BY")),
@@ -66,7 +70,7 @@ CORE_RELATIONS: tuple[CoreRelation, ...] = (
     CoreRelation("HAS_TARGET_OR_LIMIT", "Y is the target, limit or threshold for X", ("HAS_TARGET", "HAS_LIMIT", "HAS_THRESHOLD")),
     CoreRelation("HAS_DURATION", "X takes or lasts Y", ("LASTS",)),
     CoreRelation("HAS_STATUS", "X is in the state Y now", ("HAS_STATE", "IS_IN_STATE")),
-    CoreRelation("HAPPENED_ON", "X happened or started at the date or time Y", ("OCCURRED_ON", "STARTED_ON")),
+    CoreRelation("HAPPENED_ON", "X happened or started at the date or time Y", ("OCCURRED_ON", "STARTED_ON"), to_classes=("Value",)),
 )
 
 # Kinds of things, for passages whose own classes are not in the ontology
@@ -109,18 +113,24 @@ def has_core_relations(tbox: EnterpriseCompiledTBox) -> bool:
 
 def add_core_relations(tbox: EnterpriseCompiledTBox) -> list[str]:
     """
-    Adds the core relations and classes this ontology lacks, and returns their names. What is there
-    stays as it is, also when a steward deprecated it. An ontology that people wrote in files is
-    complete as they wrote it, so nothing is added to it.
+    Adds the core relations and classes this ontology lacks, and returns their names. A relation that
+    induction found under the name of a core one gets the core meaning: its own description is about one
+    page. What people decided stays, also a deprecation. An ontology that people wrote in files is complete
+    as they wrote it, so nothing is added to it.
     """
     if any(r.defined_in for r in tbox.relations.values()):
         return []
     added: list[str] = []
     for core in CORE_RELATIONS:
-        if core.name not in tbox.relations:
+        found = tbox.relations.get(core.name)
+        if found is not None and found.source_kb_ids and found.description != core.reads and found.status != OntologyStatus.DEPRECATED:
+            found.description, found.status = core.reads, OntologyStatus.APPROVED
+            found.domain_classes, found.range_classes = list(core.from_classes), list(core.to_classes)
+            added.append(core.name)
+        if found is None:
             tbox.relations[core.name] = OntologyRelationDef(
                 predicate=core.name, description=core.reads, synonyms=list(core.same), confidence=1.0,
-                status=OntologyStatus.APPROVED,
+                domain_classes=list(core.from_classes), range_classes=list(core.to_classes), status=OntologyStatus.APPROVED,
             )
             added.append(core.name)
         tbox.relation_alias_to_canonical.setdefault(core.name, core.name)

@@ -63,7 +63,7 @@ class _Model(StructuredLLMExtractorAdapter):
         self.kinds = "1 | Team"
 
     def _call_ollama_structured(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> _LLMStructuredExtractionPayload:
-        return _LLMStructuredExtractionPayload(triples=[_LLMStructuredTriple(**{"subject_class": "System", "object_class": "Team", **f}) for f in self.facts])
+        return _LLMStructuredExtractionPayload(triples=[_LLMStructuredTriple(**{"subject_class": "Team", "object_class": "System", **f}) for f in self.facts])
 
     def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
         self.asked.append(prompt)
@@ -368,3 +368,55 @@ def test_a_fact_is_not_turned_round_against_the_classes_of_its_names() -> None:
     res = model.extract_from_chunk(_chunk("stock-api works within Rule 5."), tbox)
     assert not res.triples and res.held_triples[0].hold_reason == "CLAIM_CONTRADICTED"
     assert "stock-api works within Rule 5." in model.asked[0], "the class question shows the text"
+
+
+def test_a_pronoun_is_proved_by_the_sentence_that_names_it() -> None:
+    text = "Ana Ruiz joined in May.\nThe office is in Lyon.\nIt has two floors.\nShe leads the Cold Chain team."
+    model = _Model(dict(subject="Ana Ruiz", predicate="RESPONSIBLE_FOR", object="Cold Chain team", line=4))
+    fact, = model.extract_from_chunk(_chunk(text), _big_ontology()).triples
+    assert fact.evidence_snippet == text
+    far = text.replace("It has two floors.", "It has two floors. " * 60)
+    assert not model.extract_from_chunk(_chunk(far), _big_ontology()).triples, "too far away to be sure who she is"
+    no_pronoun = text.replace("She leads", "Lee leads")
+    assert not model.extract_from_chunk(_chunk(no_pronoun), _big_ontology()).triples, "nothing points back to Ana Ruiz"
+
+
+def _typed(**extra: Any) -> EnterpriseCompiledTBox:
+    kinds = {n: OntologyClassDef(class_name=n, upper_category=SYS) for n in ("Person", "Organization")}
+    works_for = OntologyRelationDef(predicate="WORKS_FOR", domain_classes=["Person"], range_classes=["Organization"], **extra)
+    return EnterpriseCompiledTBox(classes=kinds, relations={"WORKS_FOR": works_for})
+
+
+def test_a_relation_never_joins_classes_that_people_did_not_allow() -> None:
+    fact = dict(subject="Blue Lamps", predicate="WORKS_FOR", object="Acme", line=1, subject_class="Organization", object_class="Organization")
+    text = "Blue Lamps played for Acme."
+    res = _Model(fact).extract_from_chunk(_chunk(text), _typed())
+    assert not res.triples and res.held_triples[0].hold_reason == "CLASSES_DO_NOT_FIT"
+    seen_so_far = _Model(fact).extract_from_chunk(_chunk(text), _typed(source_kb_ids=["kb"]))
+    assert seen_so_far.triples, "classes that induction happened to see are not a rule"
+
+
+def test_names_of_a_refused_fact_are_still_names() -> None:
+    fact = dict(subject="Blue Lamps", predicate="WORKS_FOR", object="the big hall", line=1, subject_class="Organization", object_class="Organization")
+    res = _Model(fact).extract_from_chunk(_chunk("Blue Lamps played in the big hall."), _typed())
+    assert not res.triples and [(e.surface_name, e.proposed_class) for e in res.entities] == [("Blue Lamps", "Organization")]
+
+
+def test_a_core_name_has_the_core_meaning_also_when_a_page_defined_it_first() -> None:
+    page = OntologyRelationDef(predicate="CAUSES", description="The proxy change causes a memory leak.", domain_classes=["Proxy"], source_kb_ids=["kb"], status=OntologyStatus.QUARANTINED_CANDIDATE)
+    tbox = EnterpriseCompiledTBox(relations={"CAUSES": page})
+    assert "CAUSES" in add_core_relations(tbox)
+    rel = tbox.relations["CAUSES"]
+    assert rel.description.startswith("X makes Y happen") and rel.domain_classes == [] and rel.status == OntologyStatus.APPROVED
+    assert add_core_relations(tbox) == []
+
+
+def test_only_people_and_groups_carry_something_out() -> None:
+    text = "Kim: notes on the pump.\nThe added test covers it."
+    model = _Model(
+        dict(subject="notes", predicate="CARRIED_OUT", object="Kim", line=1, subject_class="Document", object_class="Person"),
+        dict(subject="test", predicate="CARRIED_OUT", object="added", line=2, subject_class="Document", object_class="Value"),
+    )
+    res = model.extract_from_chunk(_chunk(text), _big_ontology())
+    assert [(t.subject_name, t.object_name) for t in res.triples] == [("Kim", "notes")], "turned round, and then checked"
+    assert [h.hold_reason for h in res.held_triples] == ["CLASSES_DO_NOT_FIT"]

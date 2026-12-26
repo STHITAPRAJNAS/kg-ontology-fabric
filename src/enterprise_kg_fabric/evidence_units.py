@@ -15,6 +15,11 @@ from dataclasses import dataclass
 
 _LONG_LINE = 220
 _MAX_SPAN = 700
+_REFERS_BACK = re.compile(
+    r"\b(?:he|she|it|they|him|her|them|his|hers|its|their|who|I|we|my|our|"
+    r"(?:the|this|that)\s+(?:company|firm|group|team|person|project|system|service|tool|product|document|same))\b",
+    re.I,
+)
 _SENTENCE_END = re.compile(r"(?<=[.!?])(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\betc\.)(?<!\b[A-Z]\.)(?:[\"')\]*_]+)?\s+(?=[\"'(\[*`_-]*[A-Z0-9])")
 _NO_CONTENT = re.compile(r"^[\W_]*$")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
@@ -90,13 +95,17 @@ def numbered(units: list[EvidenceUnit]) -> str:
 def evidence_span(units: list[EvidenceUnit], index: int, names_both: Callable[[int, int], bool]) -> tuple[int, int]:
     """
     Start and end of the text that proves a fact stated in unit `index`. A list item often leaves one end
-    to the line it stands under, and a sentence to the one before it. Then the span starts there.
+    to the line it stands under, and "he", "it" or "the company" stand for a name some sentences before. Then
+    the span starts at the nearest earlier part that names it, so the whole proof is in the quote.
     `names_both(start, end)` says whether both ends of the fact are named in that part of the text.
     """
     unit = units[index]
     if names_both(unit.start, unit.end):
         return unit.start, unit.end
-    earlier = [i for i in (index - 1, unit.first, unit.lead_in) if i is not None and 0 <= i < index]
+    if _REFERS_BACK.search(unit.shown):
+        earlier = list(range(index - 1, -1, -1))
+    else:
+        earlier = [i for i in (index - 1, unit.first, unit.lead_in) if i is not None and 0 <= i < index]
     for i in earlier:
         start = units[i].start
         if unit.end - start <= _MAX_SPAN and names_both(start, unit.end):
