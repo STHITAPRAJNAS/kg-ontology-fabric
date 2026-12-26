@@ -1,0 +1,481 @@
+1 | REL | reversed; configmap is in namespace
+2 | TRUE |
+3 | TRUE |
+4 | REL | lock blocks upgrade, does not produce it
+5 | REL | reversed
+6 | FALSE | Irene only a recipient
+7 | REL | she was asked for it
+8 | TRUE |
+9 | TRUE |
+10 | TRUE |
+11 | REL | she was asked for it
+12 | TRUE |
+13 | REL | reversed
+14 | TRUE |
+15 | TRUE |
+16 | TRUE |
+17 | FALSE | Elena only cc'd, asked about formatting
+18 | TRUE |
+19 | REL | reversed
+20 | TRUE |
+21 | TRUE |
+22 | REL | security set needs, did not check it
+23 | REL | procurement is a team, not a rule
+24 | REL | budget resets in Q3, no limit
+25 | REL | Q3 is reopening time, not target
+26 | FALSE | unrelated items
+27 | FALSE | SOW not described in POC
+28 | FALSE | unrelated items
+29 | FALSE | unrelated items
+30 | REL | reversed; POC needs Infra
+31 | REL | a property, not a limit
+32 | REL | freeze ends with cycle, not limit
+33 | TRUE |
+34 | FALSE | competitor not tied to this POC
+35 | FALSE | freeze has no POC target
+36 | FALSE | freeze is not POC's limit
+37 | FALSE | unrelated items
+38 | FALSE | POC never started
+39 | FALSE | POC never started
+40 | TRUE |
+41 | FALSE | unrelated items
+42 | FALSE | unrelated items
+43 | REL | reversed; links hold proposal
+44 | REL | description of topic, not a value
+45 | REL | metric definition, not a value
+46 | REL | metric definition, not a value
+47 | REL | components, not a value
+48 | REL | item to list, not a value
+49 | REL | reversed definition
+50 | REL | item to list, not a value
+51 | TRUE |
+52 | REL | definition, not a kind
+53 | TRUE |
+54 | TRUE |
+55 | REL | items to list, not a value
+56 | TRUE |
+57 | REL | handled a field, does not own it
+58 | TRUE |
+59 | TRUE |
+60 | REL | change linked there, not the person
+61 | REL | approved the PR, not PM-1490
+62 | TRUE |
+63 | TRUE |
+64 | TRUE |
+65 | REL | changed fallback, did not make request_id
+66 | TRUE |
+67 | TRUE |
+68 | TRUE |
+69 | TRUE |
+70 | TRUE |
+71 | TRUE |
+72 | TRUE |
+73 | TRUE |
+74 | TRUE |
+75 | REL | finished action, not owned thing
+76 | TRUE |
+77 | REL | subclassed it, did not make it
+78 | TRUE |
+79 | TRUE |
+80 | TRUE |
+81 | TRUE |
+82 | TRUE |
+83 | REL | she writes appendix, not described there
+84 | TRUE |
+85 | TRUE |
+86 | FALSE | only commented on it
+87 | REL | opened the ticket
+88 | TRUE |
+89 | TRUE |
+90 | REL | she will update it, not approve
+91 | FALSE | only planned
+92 | TRUE |
+93 | REL | proposed field use, not placement
+94 | FALSE | only will confirm it
+95 | TRUE |
+96 | FALSE | only mentioned it
+97 | TRUE |
+98 | TRUE |
+99 | FALSE | only commented on it
+100 | TRUE |
+101 | TRUE |
+102 | TRUE |
+103 | TRUE |
+104 | TRUE |
+105 | TRUE |
+106 | TRUE |
+107 | TRUE |
+108 | TRUE |
+109 | REL | proposed hard_pin opt-in there
+110 | TRUE |
+111 | REL | proposed alerting, not control-plane
+112 | TRUE |
+113 | TRUE |
+114 | FALSE | only planned
+115 | TRUE |
+116 | FALSE | only planned
+117 | REL | savings are an effect, not limit
+118 | REL | raised topic, not shown as owner
+119 | TRUE |
+120 | TRUE |
+121 | FALSE | only scheduled for that date
+122 | TRUE |
+123 | TRUE |
+124 | TRUE |
+125 | FALSE | meaningless; customer company
+126 | REL | company is not a rule
+127 | TRUE |
+128 | REL | WillowTech assesses Redwood
+129 | REL | product team belongs to Redwood
+130 | REL | reversed; retention applies to Redwood
+131 | REL | reversed; SOC 2 covers Redwood
+132 | FALSE | person is only email recipient
+133 | TRUE |
+134 | REL | member of Redwood
+135 | REL | Redwood uses KMS
+136 | FALSE | files in Drive, not Redwood described
+137 | FALSE | person is only email recipient
+138 | REL | exports such traces
+139 | FALSE | person is only email recipient
+140 | REL | reversed; CAIQ is about Redwood
+141 | REL | member of Redwood
+142 | TRUE |
+143 | TRUE |
+144 | TRUE |
+145 | REL | reversed; Console needs SSO
+146 | REL | retrieval preferred on Dedicated
+147 | REL | falls back to index, not affects
+148 | TRUE |
+149 | REL | reversed; rollouts must be supported
+150 | FALSE | section heading, not a target
+151 | TRUE |
+152 | TRUE |
+153 | TRUE |
+154 | TRUE |
+155 | TRUE |
+156 | TRUE |
+157 | REL | goal is deflection, not a kind
+158 | TRUE |
+159 | TRUE |
+160 | REL | target, not a value
+161 | REL | method used for retrieval, not affects
+162 | FALSE | task cannot carry out another task
+163 | FALSE | task cannot carry out another task
+164 | FALSE | task cannot carry out another task
+165 | FALSE | task cannot carry out another task
+166 | FALSE | task cannot carry out another task
+167 | FALSE | task cannot carry out another task
+168 | FALSE | task cannot carry out another task
+169 | FALSE | task cannot carry out another task
+170 | FALSE | task cannot carry out another task
+171 | TRUE |
+172 | TRUE |
+173 | TRUE |
+174 | TRUE |
+175 | TRUE |
+176 | TRUE |
+177 | TRUE |
+178 | REL | reversed
+179 | REL | reversed; a function, not a kind
+180 | REL | can enable it, not own it
+181 | REL | documented in ticket, not applies to
+182 | TRUE |
+183 | FALSE | ticket only tied to design doc
+184 | TRUE |
+185 | FALSE | ticket only tied to design doc
+186 | REL | separate docs, both listed
+187 | REL | goal of simulation, not part
+188 | TRUE |
+189 | TRUE |
+190 | REL | events seen, not a value
+191 | TRUE |
+192 | TRUE |
+193 | REL | reversed
+194 | TRUE |
+195 | TRUE |
+196 | REL | reversed
+197 | REL | reversed
+198 | TRUE |
+199 | TRUE |
+200 | TRUE |
+201 | TRUE |
+202 | REL | customer owns logs, not a rule
+203 | FALSE | separate messages, no such link
+204 | TRUE |
+205 | REL | appliance uses it, sam describes it
+206 | FALSE | unrelated messages
+207 | TRUE |
+208 | TRUE |
+209 | TRUE |
+210 | REL | integrity applies to shards instead
+211 | FALSE | unrelated messages
+212 | TRUE |
+213 | FALSE | unrelated messages
+214 | FALSE | unrelated messages
+215 | REL | appliance uses it, sam describes it
+216 | REL | it is a protocol step
+217 | TRUE |
+218 | REL | security wrote the note
+219 | FALSE | unrelated messages
+220 | FALSE | unrelated messages
+221 | TRUE |
+222 | REL | resume token uses the key
+223 | FALSE | unrelated messages
+224 | TRUE |
+225 | TRUE |
+226 | FALSE | unrelated messages
+227 | REL | runs in VPC, not did it
+228 | TRUE |
+229 | REL | a role, not a team
+230 | REL | company, not a role
+231 | REL | runs it, did not make it
+232 | TRUE |
+233 | TRUE |
+234 | REL | a role, not a team
+235 | TRUE |
+236 | TRUE |
+237 | TRUE |
+238 | TRUE |
+239 | REL | a role, not a team
+240 | TRUE |
+241 | TRUE |
+242 | TRUE |
+243 | TRUE |
+244 | TRUE |
+245 | REL | a role, not a team
+246 | TRUE |
+247 | TRUE |
+248 | TRUE |
+249 | REL | a role, not a team
+250 | REL | uses pools, did not make them
+251 | TRUE |
+252 | TRUE |
+253 | FALSE | person is not a document
+254 | TRUE |
+255 | REL | works there, not in charge
+256 | TRUE |
+257 | FALSE | person is not a document
+258 | REL | credit is for sandbox; value $3,500
+259 | FALSE | separate items
+260 | REL | listed together, not provided by it
+261 | FALSE | separate items
+262 | FALSE | person is not a document
+263 | REL | listed together, not a part
+264 | TRUE |
+265 | REL | lost access affects engineers, not repos
+266 | TRUE |
+267 | TRUE |
+268 | REL | reversed; machines are in office
+269 | REL | lost access affects engineers, not dashboards
+270 | REL | reversed
+271 | REL | reversed
+272 | TRUE |
+273 | REL | devices run that build
+274 | TRUE |
+275 | REL | devices lose access, services unaffected
+276 | TRUE |
+277 | TRUE |
+278 | REL | proposed it, does not use it
+279 | REL | proposed it, does not use it
+280 | TRUE |
+281 | REL | relay-backed mode does this
+282 | TRUE |
+283 | REL | proposed it, does not use it
+284 | FALSE | sophia does not use them
+285 | TRUE |
+286 | FALSE | person has no such value
+287 | TRUE |
+288 | REL | asked about it, not for it
+289 | REL | asked for it, not documented there
+290 | TRUE |
+291 | TRUE |
+292 | REL | test subject, not a document
+293 | REL | proposed it, does not produce it
+294 | REL | proposed it, does not produce it
+295 | TRUE |
+296 | REL | proposed it, does not produce it
+297 | TRUE |
+298 | TRUE |
+299 | REL | scheduled it, not documented there
+300 | REL | proposed it, does not produce it
+301 | FALSE | person has no such value
+302 | TRUE |
+303 | REL | left thread for it, no request
+304 | FALSE | person has no such value
+305 | REL | test subject, not a document
+306 | FALSE | tim does not produce installs
+307 | REL | proposed it, does not produce it
+308 | TRUE |
+309 | TRUE |
+310 | REL | anchor-backed mode causes it
+311 | REL | wants to avoid it, no document
+312 | TRUE |
+313 | TRUE |
+314 | FALSE | fragment, meaningless
+315 | REL | relay-backed mode causes it
+316 | TRUE |
+317 | REL | proposed defaults, does not use it
+318 | FALSE | fragment, meaningless
+319 | TRUE |
+320 | FALSE | separate parts of the page
+321 | REL | content of telemetry, not a value
+322 | TRUE |
+323 | TRUE |
+324 | REL | a role, not a team
+325 | REL | she states SLO; value is 350ms
+326 | TRUE |
+327 | FALSE | separate topics
+328 | FALSE | person has no such value
+329 | TRUE |
+330 | REL | a role, not a team
+331 | TRUE |
+332 | TRUE |
+333 | TRUE |
+334 | FALSE | person has no such value
+335 | FALSE | separate topics
+336 | REL | content of telemetry, not a value
+337 | TRUE |
+338 | FALSE | separate topics
+339 | FALSE | person has no such value
+340 | FALSE | separate topics
+341 | TRUE |
+342 | TRUE |
+343 | FALSE | person has no such value
+344 | TRUE |
+345 | FALSE | person has no such value
+346 | TRUE |
+347 | FALSE | person has no such value
+348 | TRUE |
+349 | FALSE | only asked, not stated
+350 | FALSE | separate topics
+351 | TRUE |
+352 | REL | content of telemetry, not a value
+353 | TRUE |
+354 | FALSE | person has no such value
+355 | TRUE |
+356 | REL | a role, not a team
+357 | TRUE |
+358 | TRUE |
+359 | FALSE | separate topics
+360 | TRUE |
+361 | REL | content of telemetry, not a value
+362 | TRUE |
+363 | FALSE | person has no such value
+364 | FALSE | only planned
+365 | FALSE | only planned
+366 | TRUE |
+367 | FALSE | only planned
+368 | TRUE |
+369 | TRUE |
+370 | FALSE | invented
+371 | FALSE | person is not a rule
+372 | FALSE | only planned
+373 | TRUE |
+374 | TRUE |
+375 | REL | suggested it, did not do it
+376 | TRUE |
+377 | TRUE |
+378 | TRUE |
+379 | FALSE | gave ideas, no approval
+380 | TRUE |
+381 | FALSE | person is not a rule
+382 | TRUE |
+383 | TRUE |
+384 | FALSE | person is not a rule
+385 | TRUE |
+386 | FALSE | only proposed
+387 | FALSE | only proposed
+388 | TRUE |
+389 | REL | logged the proposal, not documented there
+390 | TRUE |
+391 | REL | reversed; offered via marketplace
+392 | REL | topic to align, not a rule
+393 | REL | needs alignment on it, not it
+394 | TRUE |
+395 | REL | a role, not a team
+396 | TRUE |
+397 | TRUE |
+398 | REL | needs alignment on it, not it
+399 | REL | image is for listing, not provider
+400 | REL | a role, not a team
+401 | REL | company, not a role
+402 | TRUE |
+403 | FALSE | customer VPCs are not in marketplace
+404 | REL | company, not a role
+405 | TRUE |
+406 | TRUE |
+407 | REL | a role, not a team
+408 | REL | topic to align, not a rule
+409 | TRUE |
+410 | REL | topic to align, not a rule
+411 | TRUE |
+412 | REL | chart is for listing, not provider
+413 | FALSE | a topic, not a target
+414 | FALSE | transcription slip, meaningless
+415 | FALSE | a topic, not a document
+416 | REL | reversed
+417 | REL | reversed
+418 | REL | supports it, does not need it
+419 | FALSE | only cc'd
+420 | TRUE |
+421 | REL | asked Arjun to confirm
+422 | REL | asked Sergio questions
+423 | TRUE |
+424 | REL | fixed generator for the tenant
+425 | TRUE |
+426 | TRUE |
+427 | TRUE |
+428 | REL | made it start by default
+429 | TRUE |
+430 | TRUE |
+431 | TRUE |
+432 | TRUE |
+433 | TRUE |
+434 | REL | spoke of it, not a document
+435 | REL | spoke of it, not a document
+436 | REL | spoke of it, not a document
+437 | REL | raised problem, proposed the fix
+438 | TRUE |
+439 | TRUE |
+440 | TRUE |
+441 | REL | will demo it, not a document
+442 | REL | spoke of it, not a document
+443 | TRUE |
+444 | REL | spoke of it, not a document
+445 | TRUE |
+446 | REL | raised the problem, not its cause
+447 | TRUE |
+448 | TRUE |
+449 | TRUE |
+450 | FALSE | person has no such value
+451 | REL | wrote it, not described there
+452 | REL | spoke of it, not a document
+453 | REL | spoke of it, not a document
+454 | REL | proposed Console features only
+455 | TRUE |
+456 | REL | spoke of it, not a document
+457 | REL | spoke of it, not a document
+458 | TRUE |
+459 | FALSE | only proposed
+460 | TRUE |
+461 | REL | spoke of it, does not affect
+462 | TRUE |
+463 | TRUE |
+464 | TRUE |
+465 | REL | spoke of it, not a document
+466 | REL | proposed it, not a document
+467 | REL | spoke of it, not a document
+468 | REL | recommends it, does not need it
+469 | REL | controller is in design, not used
+470 | REL | proposed it, does not provide it
+471 | REL | spoke of it, not a document
+472 | FALSE | person has no such value
+473 | TRUE |
+474 | TRUE |
+475 | TRUE |
+476 | REL | asked for it, not a rule
+477 | TRUE |
+478 | REL | proposed it, not a document
+479 | REL | asked for it, not a rule
+480 | REL | proposed it, not a document
+481 | REL | spoke of it, not a document

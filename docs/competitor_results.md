@@ -1,10 +1,12 @@
 # Comparison With Other Tools
 
+Short version, with how each test was made fair: [Benchmarks](./benchmarks.md).
+
 Last changed on 2026-12-26. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
 
 ## ontology-anything: measured on company pages
 
-**With the same local model, this project found about seven times as many true facts and let fewer than half as many wrong ones through.** 30 passages that nobody had used for tuning, qwen3:8b for both, the same 28 relations for both, 2026-12-26.
+**With the same local model, this project found six to seven times as many true facts and let fewer than half as many wrong ones through.** 30 passages that nobody had used for tuning, qwen3:8b for both, the same 28 relations for both, 2026-12-26.
 
 | | This project | ontology-anything |
 |---|---|---|
@@ -26,7 +28,32 @@ Last changed on 2026-12-26. One comparison was **measured** (ontology-anything).
 
 **Limits.** The pages come from EnterpriseRAG-Bench, a public test with the documents of an invented company, so your own pages can give other numbers. ontology-anything `83b10846` ran its default strategy with `--check-direction` and thinking off. Its authors use hosted models, so this says nothing about its published scores. This project was developed with qwen3:8b on 30 other pages of the same company, and the other tool was not. The result says nothing about Claude on Bedrock.
 
-Run it with `examples/competitors/real_pages.py` and `examples/competitors/oa_real_pages.py`.
+**Its thinking mode.** ontology-anything ran once more on the same passages with thinking on. Two new judges, one list with the first run of this project:
+
+| | This project | ontology-anything, thinking |
+|---|---|---|
+| Facts given | 265 | 233 |
+| True, judge C / D | **185 / 185** | 60 / 57 |
+| Wrong, judge C / D | **80 / 80** | 173 / 176 |
+| Facts of the answer key found, of 306 | **74** | 35 |
+| Traps let through, of 91 | 4 | **3** |
+| Time | **455 s** | 3,000 s |
+
+Passages, answers and verdicts: [`examples/competitors/results`](../examples/competitors/results/README.md).
+
+## ontology-anything: measured on its own public benchmark
+
+160 texts of the held-out set of ontology-anything, its labels, its schema of 3 classes and 9 relations, and its scoring rules. qwen3:8b for both, code `95669f5`, 2026-12-26.
+
+| | Names, F1 | Facts, F1 | 95% interval of the difference (this project minus the other): names, facts |
+|---|---|---|---|
+| Re-DocRED, 60 texts | 0.430 against **0.585** | 0.064 against 0.110 | -0.238 to -0.079, -0.108 to +0.004 |
+| CrossRE, 50 texts | 0.377 against **0.553** | **0.085** against 0.017 | -0.284 to -0.064, +0.009 to +0.142 |
+| RED-FM, 50 texts in other languages | 0.353 against 0.453 | 0.000 against 0.000 | -0.245 to +0.036, 0 |
+
+**This project lost on names.** It kept a name only as part of a fact, and gave no name at all for 53 texts. For facts it is more careful: on Re-DocRED 36% of its facts match a label, and it finds 3.5% of the labels. The other tool has 7% and 34%. It needed 16 minutes, the other tool 113. 23 of its 815 answers were not found word by word in the text, and none of the other tool's.
+
+A later version asks for names in a step of their own. It was tuned on the development texts. Its result on unread texts will be added here, whatever it is.
 
 ## ontology-anything: measured on short sentences
 
@@ -51,7 +78,7 @@ Same sentences, same local model (qwen3:8b), one relation at a time. Each system
 
 **What the change was.** The model itself had read 27 of the 30 facts in the second set. Later steps lost them: a rule refused "A cannot start until B answers", and names came with extra words ("Every Friday spread-monitor"). What is still lost is mostly refused by the second model question, about direction. Those facts are in the held list, where a person can approve them.
 
-Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its exact evidence check and `--check-direction`. Its authors use hosted models (Gemini 3 Flash and a decision model), not an 8B local one, so this says nothing about its published scores. The sentences are short, and the author of this project wrote them all. Test C1 (its own benchmark and scorer) was not run.
+Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its exact evidence check and `--check-direction`. Its authors use hosted models (Gemini 3 Flash and a decision model), not an 8B local one, so this says nothing about its published scores. The sentences are short, and the author of this project wrote them all. Its own benchmark is in the section above.
 
 ## AWS Context: from its documentation
 

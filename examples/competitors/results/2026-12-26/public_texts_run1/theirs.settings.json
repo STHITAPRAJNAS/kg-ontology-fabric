@@ -1,0 +1,14 @@
+{
+ "system": "theirs",
+ "data": "ontology-open-holdout 1.0.0 / test",
+ "provider": "ollama",
+ "model": "qwen3:8b",
+ "call_timeout": 600,
+ "model_digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41",
+ "ollama": "0.40.26",
+ "image": "sha256:a89972a1487272595b26fd4f30f3e1f02fd0b4edd0160ff0028bba287c3bc9e7",
+ "version": "ontology-anything 0.1.0",
+ "config": "[limits]\nmax_concurrent_ai_calls = 1\n\n[[providers]]\nname = \"local\"\nkind = \"ollama\"\nbase_url = \"http://host.docker.internal:11434\"\ntext_model = \"qwen3:8b\"\ntimeout_secs = 600\nnum_ctx = 16384\nthink = false\n",
+ "doc_timeout": 3600,
+ "mode": "strict"
+}

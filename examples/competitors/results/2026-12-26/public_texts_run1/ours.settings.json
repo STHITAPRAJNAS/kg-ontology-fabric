@@ -1,0 +1,14 @@
+{
+ "system": "ours",
+ "data": "ontology-open-holdout 1.0.0 / test",
+ "provider": "ollama",
+ "model": "qwen3:8b",
+ "call_timeout": 600,
+ "model_digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41",
+ "ollama": "0.40.26",
+ "src_tree": "6a4727d7b1e3bbe348ecaa441594dc5e43f889de",
+ "changed_files": [],
+ "chunk_chars": 650,
+ "names_of_people_redacted": false,
+ "env": {}
+}

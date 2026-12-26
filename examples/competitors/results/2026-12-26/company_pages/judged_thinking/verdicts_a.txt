@@ -1,0 +1,491 @@
+1 | TRUE
+2 | REL | he instructs a step, not provides it
+3 | REL | triage covers metric, does not produce it
+4 | TRUE
+5 | REL | Acme is the customer, not output
+6 | REL | metric is not a location
+7 | TRUE
+8 | REL | uptime is an input metric, not value
+9 | REL | metric is not a duration
+10 | REL | triage examines latency, not affects
+11 | REL | metric examined, not a rule applied
+12 | REL | triage examines usage, not affects
+13 | REL | metric is not a status
+14 | REL | triage covers metric, does not produce it
+15 | REL | uptime is not a target of triage
+16 | REL | metric is not a duration
+17 | REL | customer is not a status
+18 | TRUE
+19 | REL | metric is not a status
+20 | REL | metric is not a location
+21 | REL | metric is not a status
+22 | REL | latency is input metric, not triage value
+23 | REL | triage examines uptime, not affects
+24 | TRUE
+25 | REL | metric is not a location
+26 | TRUE
+27 | TRUE
+28 | REL | reversed: Hannah asked Laura for it
+29 | REL | Acme is customer, not used
+30 | REL | triage examines cost, not affects
+31 | REL | customer is not a value
+32 | TRUE
+33 | REL | metric examined, not a rule applied
+34 | REL | reversed: Hannah asked Laura for it
+35 | TRUE
+36 | REL | triage covers metric, does not produce it
+37 | REL | cost trend is not a target
+38 | TRUE
+39 | TRUE
+40 | REL | customer is not a location
+41 | TRUE
+42 | REL | Acme requested dashboard, not affected
+43 | TRUE
+44 | REL | metric is not a duration
+45 | REL | metric is not a duration
+46 | REL | customer is not a target
+47 | REL | metric examined, not a rule applied
+48 | REL | triage covers metric, does not produce it
+49 | REL | cost trend is input, not triage value
+50 | TRUE
+51 | REL | metric is not a location
+52 | REL | metric is not a status
+53 | REL | latency is not a target of triage
+54 | REL | usage is input, not triage value
+55 | REL | Acme is customer, no rule applied
+56 | REL | metric examined, not a rule applied
+57 | TRUE
+58 | REL | customer is not a duration
+59 | REL | usage is not a target
+60 | REL | procurement leaned to it, not requested
+61 | REL | POC does not affect the freeze
+62 | FALSE | POC never started
+63 | TRUE
+64 | REL | listed beside POC, does not document it
+65 | TRUE
+66 | FALSE | no signed SOW exists
+67 | FALSE | Q3 is suggested re-open time
+68 | REL | security needs keys, not checks them
+69 | REL | pulled into review, not a role
+70 | TRUE
+71 | TRUE
+72 | REL | reversed: freeze applies to procurement
+73 | FALSE | never started; Q3 only suggested
+74 | REL | security needs residency, not checks it
+75 | REL | listed beside POC, does not document it
+76 | TRUE
+77 | REL | residency is a need, not limit
+78 | REL | reversed: proposal is in the links
+79 | REL | targets are for persistence, not telemetry
+80 | TRUE
+81 | TRUE
+82 | TRUE
+83 | REL | reversed definition
+84 | REL | description of field, not a value
+85 | REL | description of field, not a value
+86 | REL | artifact section, not a kind stated
+87 | TRUE
+88 | REL | unit description, not a value
+89 | REL | description of field, not a value
+90 | TRUE
+91 | TRUE
+92 | TRUE
+93 | REL | metrics to report, not a value
+94 | TRUE
+95 | TRUE
+96 | TRUE
+97 | REL | wrote entry, ownership not stated
+98 | REL | changed its fallback, not the request_id
+99 | TRUE
+100 | TRUE
+101 | TRUE
+102 | REL | reversed: new name replaces RegionPinningError
+103 | REL | did it once, not a responsibility
+104 | TRUE
+105 | TRUE
+106 | TRUE
+107 | TRUE
+108 | REL | changed fallback, ownership not stated
+109 | TRUE
+110 | REL | wrote it, ownership not stated
+111 | REL | wrote it, ownership not stated
+112 | REL | team wrote notes, not member of them
+113 | TRUE
+114 | TRUE
+115 | TRUE
+116 | TRUE
+117 | TRUE
+118 | TRUE
+119 | TRUE
+120 | TRUE
+121 | TRUE
+122 | TRUE
+123 | TRUE
+124 | TRUE
+125 | TRUE
+126 | TRUE
+127 | REL | ops-bot opened the ticket
+128 | TRUE
+129 | TRUE
+130 | TRUE
+131 | REL | ops-bot opened it; rene will hook
+132 | TRUE
+133 | TRUE
+134 | TRUE
+135 | TRUE
+136 | TRUE
+137 | TRUE
+138 | FALSE | only planned, not yet done
+139 | REL | meeting precedes dry-run, not contains it
+140 | REL | savings to be simulated, not target
+141 | TRUE
+142 | FALSE | only planned
+143 | FALSE | only planned
+144 | REL | will document how, not configure
+145 | FALSE | only planned
+146 | FALSE | only raised the topic
+147 | TRUE
+148 | FALSE | only scheduled, not happened
+149 | FALSE | only planned
+150 | TRUE
+151 | TRUE
+152 | FALSE | only planned
+153 | REL | she follows up for them, not requested
+154 | FALSE | update is only a planned action
+155 | REL | only follows up on extension options
+156 | TRUE
+157 | TRUE
+158 | TRUE
+159 | REL | mentioned in notes, not documented there
+160 | FALSE | meaningless pair
+161 | FALSE | only planned, due later
+162 | TRUE
+163 | TRUE
+164 | REL | owes a note, not responsible for company
+165 | REL | WillowTech assesses Redwood
+166 | REL | doc describes Redwood KMS, not location
+167 | TRUE
+168 | REL | p95 is a metric in profile
+169 | TRUE
+170 | TRUE
+171 | FALSE | separate requirements, no use stated
+172 | TRUE
+173 | FALSE | Notes is a section heading
+174 | TRUE
+175 | TRUE
+176 | REL | fallback goes to index, not affects
+177 | FALSE | p95 is a latency limit
+178 | REL | region scope, not a limit
+179 | FALSE | audit logs go to SIEM, not KMS
+180 | TRUE
+181 | FALSE | embeddings do not use reranker
+182 | TRUE
+183 | REL | product must support SSO; garbled direction
+184 | REL | product must support rollouts; garbled direction
+185 | TRUE
+186 | REL | goal is deflection, not kind of it
+187 | TRUE
+188 | TRUE
+189 | REL | retrieval uses approximate NN, not embeddings
+190 | REL | retrieval uses it; not affects
+191 | TRUE
+192 | REL | cost target, not value of query
+193 | TRUE
+194 | REL | retrieval runs on Dedicated
+195 | FALSE | separate requested artifacts
+196 | FALSE | analysis step produces it, not review
+197 | TRUE
+198 | FALSE | drafting step produces it, not review
+199 | REL | dashboards are attached, not recipients
+200 | REL | later analysis produces ranking
+201 | TRUE
+202 | TRUE
+203 | REL | reversed: Security is the reviewer
+204 | FALSE | endpoints inventoried, not in harness
+205 | TRUE
+206 | TRUE
+207 | TRUE
+208 | FALSE | meeting is only a planned task
+209 | TRUE
+210 | REL | later analysis produces the CSV
+211 | FALSE | analysis step produces it, not review
+212 | FALSE | separate tasks
+213 | TRUE
+214 | FALSE | separate task, not stated as part
+215 | REL | reversed: Legal is the reviewer
+216 | FALSE | meeting is only a planned task
+217 | FALSE | inventoried, not in harness
+218 | TRUE
+219 | REL | reversed: standard applies to deployment
+220 | TRUE
+221 | TRUE
+222 | REL | approach covers console-api, not part of
+223 | TRUE
+224 | TRUE
+225 | REL | reversed: artifact consists of build IDs
+226 | TRUE
+227 | REL | approach covers console-web, not part of
+228 | REL | reversed: gates apply to deployment
+229 | FALSE | trigger only listed in announcement
+230 | REL | reversed kind-of
+231 | REL | reversed; describes the service
+232 | TRUE
+233 | TRUE
+234 | TRUE
+235 | FALSE | object is a meaningless fragment
+236 | REL | goal of simulation, not part
+237 | REL | place; duration is 48h
+238 | REL | tracked in ticket, not applies to
+239 | TRUE
+240 | REL | rollout location, not limit
+241 | FALSE | ticket is linked to design doc
+242 | REL | runbook is separate updated doc
+243 | TRUE
+244 | REL | region, not value; value is 1000
+245 | REL | region, not a value
+246 | TRUE
+247 | TRUE
+248 | TRUE
+249 | REL | event during run, not a value
+250 | REL | region, not a value
+251 | REL | reversed
+252 | TRUE
+253 | REL | SLO is limit, not value
+254 | REL | region, not a value
+255 | TRUE
+256 | TRUE
+257 | TRUE
+258 | REL | reversed
+259 | TRUE
+260 | TRUE
+261 | TRUE
+262 | REL | config setting name, not a value
+263 | REL | appliance uses it, sam described it
+264 | TRUE
+265 | TRUE
+266 | REL | described the design, did not do rollback
+267 | REL | security wrote the note
+268 | REL | proposed it, not carried out
+269 | TRUE
+270 | TRUE
+271 | REL | described policy, not carried out
+272 | TRUE
+273 | TRUE
+274 | REL | config setting name, not a value
+275 | TRUE
+276 | TRUE
+277 | TRUE
+278 | REL | token uses key, not sam
+279 | TRUE
+280 | TRUE
+281 | TRUE
+282 | TRUE
+283 | REL | appliance uses endpoint, not sam
+284 | TRUE
+285 | TRUE
+286 | TRUE
+287 | TRUE
+288 | TRUE
+289 | FALSE | logs not said to show this
+290 | TRUE
+291 | TRUE
+292 | TRUE
+293 | REL | job title, not a team
+294 | REL | meeting discusses spike, not affects
+295 | FALSE | error window is not rollback status
+296 | FALSE | rollforward cannot propose; no link
+297 | TRUE
+298 | FALSE | self-reference, no duration
+299 | REL | job role, not a team
+300 | FALSE | not stated
+301 | REL | runs it, not carried out
+302 | REL | runs in VPC, not carried out
+303 | TRUE
+304 | TRUE
+305 | TRUE
+306 | REL | job role, not a team
+307 | TRUE
+308 | TRUE
+309 | TRUE
+310 | REL | job role, not a team
+311 | FALSE | dashboards showed p95 and queue
+312 | TRUE
+313 | TRUE
+314 | REL | runs on pools, not carried out
+315 | TRUE
+316 | REL | path is in kv-cache code, not user
+317 | TRUE
+318 | REL | job title, not a team
+319 | REL | playbook is for the evaluation
+320 | TRUE
+321 | REL | dataset access listed beside playbook
+322 | REL | evaluation done by Acme, not part
+323 | FALSE | ownership not stated
+324 | TRUE
+325 | FALSE | only on Cc
+326 | REL | device runs the OS build
+327 | REL | access loss affected engineers, not dashboards
+328 | TRUE
+329 | TRUE
+330 | REL | access loss affected engineers, not repos
+331 | TRUE
+332 | TRUE
+333 | REL | reversed: AP cluster is in office
+334 | TRUE
+335 | TRUE
+336 | TRUE
+337 | TRUE
+338 | TRUE
+339 | FALSE | only scheduled
+340 | REL | proposed cert approach, does not produce
+341 | REL | asked how they resolve, not proposed
+342 | TRUE
+343 | TRUE
+344 | TRUE
+345 | TRUE
+346 | REL | relay-backed causes it; nana noted it
+347 | REL | relay-backed affects it; nana noted it
+348 | REL | requested it, not reviewed
+349 | FALSE | meaningless fragment
+350 | TRUE
+351 | FALSE | meaningless fragment
+352 | TRUE
+353 | TRUE
+354 | TRUE
+355 | TRUE
+356 | TRUE
+357 | TRUE
+358 | REL | resume tokens continue sync, not required
+359 | TRUE
+360 | TRUE
+361 | TRUE
+362 | TRUE
+363 | TRUE
+364 | TRUE
+365 | REL | model uses cache, not located there
+366 | REL | summary sits beside, not documented by transcript
+367 | TRUE
+368 | REL | meeting topics, not target
+369 | REL | job role, not a team
+370 | TRUE
+371 | TRUE
+372 | TRUE
+373 | TRUE
+374 | TRUE
+375 | TRUE
+376 | REL | reversed: model has p95 latency
+377 | REL | meeting date, Fireflies is recorder
+378 | TRUE
+379 | TRUE
+380 | TRUE
+381 | TRUE
+382 | REL | meeting topics, not target
+383 | TRUE
+384 | TRUE
+385 | REL | reversed; duration is of meeting
+386 | TRUE
+387 | TRUE
+388 | TRUE
+389 | TRUE
+390 | REL | cache affects latency, not checked by it
+391 | REL | job title, not a team
+392 | TRUE
+393 | REL | duration is of meeting, not header
+394 | TRUE
+395 | TRUE
+396 | REL | job role, not a team
+397 | REL | meeting topics, not target
+398 | TRUE
+399 | TRUE
+400 | REL | meeting topics, not target
+401 | REL | meeting topics, not target
+402 | FALSE | only planned
+403 | FALSE | unrelated items
+404 | REL | Ben acts in call, not reviewed
+405 | REL | call covers SCIM needs, not uses
+406 | FALSE | only planned
+407 | TRUE
+408 | REL | Ben seeds key, tenant does not
+409 | REL | tenant is created in call, not used
+410 | REL | link is for SOW, not call
+411 | TRUE
+412 | TRUE
+413 | REL | project is created in call, not used
+414 | FALSE | only planned
+415 | TRUE
+416 | TRUE
+417 | REL | reversed: form describes PaperSage
+418 | REL | petitioned for it, not done
+419 | TRUE
+420 | TRUE
+421 | TRUE
+422 | TRUE
+423 | FALSE | only planned
+424 | TRUE
+425 | REL | joined and edited, not approved
+426 | TRUE
+427 | TRUE
+428 | TRUE
+429 | REL | petitioned for it, not done
+430 | REL | only logged it; sam created
+431 | TRUE
+432 | TRUE
+433 | FALSE | self-reference, no duration
+434 | TRUE
+435 | TRUE
+436 | REL | header is part of the notes
+437 | REL | lists a connector in it, not provides
+438 | REL | job role, not a team
+439 | TRUE
+440 | REL | supports it, does not require
+441 | REL | needs to align on it, not requires
+442 | TRUE
+443 | TRUE
+444 | REL | benchmarks measure latency, no target
+445 | REL | job role, not a team
+446 | REL | needs to align on it, not requires
+447 | TRUE
+448 | TRUE
+449 | REL | topic covered, not a target
+450 | REL | job title, not a team
+451 | TRUE
+452 | REL | test condition, not a target
+453 | TRUE
+454 | REL | asks about Redwood, use not stated
+455 | REL | asked him questions, not requested him
+456 | REL | asked about Redwood, not requested it
+457 | TRUE
+458 | TRUE
+459 | REL | verified by Requests count, not limit
+460 | TRUE
+461 | TRUE
+462 | REL | separate healthcheck item, not part
+463 | FALSE | self-reference
+464 | TRUE
+465 | TRUE
+466 | TRUE
+467 | TRUE
+468 | TRUE
+469 | REL | threshold >100, not a value
+470 | TRUE
+471 | REL | view advice, not a limit
+472 | REL | time window, not a value
+473 | TRUE
+474 | REL | proposed metric, does not produce it
+475 | TRUE
+476 | TRUE
+477 | TRUE
+478 | REL | proposed metric, does not produce it
+479 | REL | raised problem, proposed smoothing window
+480 | TRUE
+481 | REL | she suggested TTL, not her value
+482 | TRUE
+483 | TRUE
+484 | TRUE
+485 | REL | proposed it, not carried out
+486 | TRUE
+487 | TRUE
+488 | TRUE
+489 | TRUE
+490 | REL | he defined mode, not his value
+491 | TRUE

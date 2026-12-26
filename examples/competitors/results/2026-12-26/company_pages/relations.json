@@ -1,0 +1,356 @@
+{
+ "entity_types": [
+  {
+   "name": "DataItem",
+   "description": "Data set, record, field, message or signal",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Document",
+   "description": "Page, ticket, file, report or link",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Event",
+   "description": "Something that happened: incident, change, meeting",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Location",
+   "description": "Place, region or environment",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Metric",
+   "description": "Something measured or counted",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Organization",
+   "description": "Company, customer, vendor or public body",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Person",
+   "description": "One human, by name or by job",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Policy",
+   "description": "Rule, standard, contract or requirement",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Process",
+   "description": "Procedure, project, task or way of working",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Product",
+   "description": "Something a company sells or offers",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "System",
+   "description": "Software, service, tool, component or machine",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Team",
+   "description": "Group, department or role inside a company",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  },
+  {
+   "name": "Value",
+   "description": "Number, amount, date, state or setting",
+   "synonyms": [],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "keys": [
+    "name"
+   ]
+  }
+ ],
+ "relation_types": [
+  {
+   "name": "AFFECTS",
+   "description": "X has an effect on Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "APPLIES_TO",
+   "description": "the rule, setting or offer X holds for Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "APPROVED",
+   "description": "X has approved Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "CARRIED_OUT",
+   "description": "person or team X did, made, wrote or changed Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "CAUSES",
+   "description": "X makes Y happen or starts it",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "CHECKS",
+   "description": "X tests, measures or watches Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "DOCUMENTED_IN",
+   "description": "X is described or tracked in the document or ticket Y The source is one of: System, Product, Document, DataItem, Policy, Process, Event, Metric, Value, Location. The target is one of: System, Product, Document, DataItem, Policy, Process, Event, Metric, Value, Location.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "HAPPENED_ON",
+   "description": "X happened or started at the date or time Y",
+   "source": "*",
+   "target": "Value"
+  },
+  {
+   "name": "HAS_DURATION",
+   "description": "X takes or lasts Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "HAS_ROLE",
+   "description": "person X has the job or role Y",
+   "source": "Person",
+   "target": "*"
+  },
+  {
+   "name": "HAS_STATUS",
+   "description": "X is in the state Y now",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "HAS_TARGET_OR_LIMIT",
+   "description": "Y is the target, limit or threshold for X",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "HAS_VALUE",
+   "description": "X was measured as Y or is set to Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "KIND_OF",
+   "description": "X is a kind or an example of Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "LOCATED_IN",
+   "description": "X is, runs or is stored in or on Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "MEMBER_OF",
+   "description": "person or team X works in or belongs to the team or company Y The source is one of: Person, Team. The target is one of: Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "PART_OF",
+   "description": "X is a part, step or item of Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "PREVENTS",
+   "description": "X keeps the problem Y from happening or makes it smaller",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "PRODUCES",
+   "description": "system or process X puts out, emits or returns Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "PROPOSED",
+   "description": "X suggested or recommended Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "PROVIDES",
+   "description": "X offers or supplies Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "REPLACES",
+   "description": "X took the place of Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "REQUESTED",
+   "description": "X asked for Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "REQUIRES",
+   "description": "X needs Y and cannot work or go on without it",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "RESPONSIBLE_FOR",
+   "description": "person or team X owns or is in charge of Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "REVIEWED",
+   "description": "X has reviewed Y The source is one of: Person, Team, Organization.",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "SENDS_TO",
+   "description": "X sends data, work or messages to Y",
+   "source": "*",
+   "target": "*"
+  },
+  {
+   "name": "USES",
+   "description": "X uses Y",
+   "source": "*",
+   "target": "*"
+  }
+ ]
+}
