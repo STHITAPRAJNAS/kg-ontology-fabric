@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 
+from enterprise_kg_fabric.core_relations import add_core_relations
 from enterprise_kg_fabric.llm_claude import ClaudeError
 from enterprise_kg_fabric.llm_extractor import ExtractionUnavailableError, StructuredLLMExtractorAdapter
 from enterprise_kg_fabric.models import (
@@ -82,6 +83,7 @@ def main(args: list[str]) -> int:
         },
     )
     facts = 0
+    add_core_relations(tbox)  # as in every build: the fixed first part is then long enough for the cache
     for i, text in enumerate(PASSAGES):
         try:
             res = llm.extract_from_chunk(VectorChunkRecord(chunk_id=f"s{i}", kb_id="smoke", doc_id="smoke", text=text), tbox)

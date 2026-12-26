@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import time
-import json
 from typing import Any
 
 import pytest
@@ -1239,15 +1238,12 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     class _Messages:
         def create(self, **kwargs: Any) -> Any:
             content = str(kwargs["messages"][0]["content"])
-            extraction = content.startswith("Text:")
+            extraction = content.startswith("Text:") and "Names:" not in content
             if extraction:
                 seen.update(kwargs)
-                fact = {
-                    "subject": "payment-router-01", "subject_class": "Service", "predicate": "DEPENDS_ON",
-                    "object": "ledger-db-01", "object_class": "Database",
-                    "evidence_quote": "payment-router-01 depends on ledger-db-01.",
-                }  # fmt: skip
-                text = json.dumps({"triples": [fact]})
+                text = "payment-router-01 | DEPENDS_ON | ledger-db-01 | 1"
+            elif "Names:" in content:
+                text = "1 | Service\n2 | Database"
             else:
                 text = direction_answers(content) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}'
             return SimpleNamespace(
@@ -1276,8 +1272,8 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
         ("payment-router-01", "DEPENDS_ON", "ledger-db-01")
     ]
     assert seen["model"] == "claude-haiku-5-5" and "temperature" not in seen
-    assert "Allowed Classes" in seen["system"][0]["text"] and seen["messages"][0]["content"].startswith("Text:")
-    assert llm.llm_usage == {"calls": 3, "input_tokens": 700, "output_tokens": 150}
+    assert "DEPENDS_ON" in seen["system"][0]["text"] and seen["messages"][0]["content"].startswith("Text:")
+    assert llm.llm_usage == {"calls": 4, "input_tokens": 700, "output_tokens": 150}
 
     # "auto" must never pick Anthropic just because a key is present in the environment
     assert StructuredLLMExtractorAdapter(provider="auto", use_live_llm=True).active_backend == (

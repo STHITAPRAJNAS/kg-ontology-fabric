@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core_relations import add_core_relations
 from ..adapters.graph_stores import InMemoryOpenCypherGraphEmulator, PropertyGraphStorePort
 from ..adapters.pgvector_store import (
     InMemoryPgVectorStoreEmulator,
@@ -1650,6 +1651,9 @@ class GraphIngestionAndBuildService:
                             tbox_version=tbox.version or "1.0.0",
                             kb_ids=uncovered_with_chunks,
                         )
+            has_ontology = bool(tbox.classes or tbox.relations)
+            if live_llm_active and scope != "okf" and add_core_relations(tbox):
+                await self.governance.save_and_publish_tbox(tbox)
             schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
 
             from ..llm_budget import LLMBudget
@@ -1839,7 +1843,7 @@ class GraphIngestionAndBuildService:
                         tbox_version=tbox.version or "1.0.0",
                     )
                     schema_epoch = tbox.extraction_schema_epoch or "1.0.0"
-                elif not tbox.classes and not tbox.relations:
+                elif not has_ontology:
                     tbox, _ = await self.governance.induce_and_align_ontology(
                         tenant_id=safe_tenant, kb_ids=kb_ids
                     )

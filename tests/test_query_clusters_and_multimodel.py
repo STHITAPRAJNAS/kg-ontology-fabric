@@ -515,7 +515,7 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
     """
     Unit tests for native Ollama (`qwen3:8b` + `nomic-embed-text`) adapters:
       - `OllamaEmbeddingProvider` batch `/api/embed`, dimension fitting, caching, and fail-loud errors.
-      - `StructuredLLMExtractorAdapter(provider='ollama')` grammar-constrained JSON extraction,
+      - `StructuredLLMExtractorAdapter(provider='ollama')` extraction as plain lines, grammar-constrained JSON checks,
         `think: False`, `<think>...</think>` stripping, token accounting, grounding filter,
         and `KGQualityAuditor` LLM-as-a-judge integration.
     """
@@ -595,25 +595,16 @@ async def test_ollama_llm_and_embedding_adapters_unit(monkeypatch: pytest.Monkey
                         "message": {"content": '{"verdicts": [{"index": 0, "verdict": "supports"}]}'},
                     }
                 )
-            if "format" in json:
+            if "You list the facts" in prompt_blob:
                 return _FakeResp(
                     {
                         "prompt_eval_count": 120,
                         "eval_count": 45,
                         "message": {
                             "content": (
-                                '{"triples": ['
-                                '{"subject": "payment-router-01", "subject_class": "Microservice", '
-                                '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
-                                '"object_class": "DatabaseCluster", '
-                                '"evidence_quote": "Microservice payment-router-01 depends on aurora-ledger-01 in production.", '
-                                '"confidence": 0.96, "qualifiers": {}},'
-                                '{"subject": "invented-hallucination-99", "subject_class": "Microservice", '
-                                '"predicate": "DEPENDS_ON", "object": "aurora-ledger-01", '
-                                '"object_class": "DatabaseCluster", '
-                                '"evidence_quote": "Microservice payment-router-01 depends on aurora-ledger-01 in production.", '
-                                '"confidence": 0.80, "qualifiers": {}}'
-                                "]}"
+                                "<think>two facts</think>\n"
+                                "payment-router-01 | DEPENDS_ON | aurora-ledger-01 | 1\n"
+                                "invented-hallucination-99 | DEPENDS_ON | aurora-ledger-01 | 1"
                             )
                         },
                     }

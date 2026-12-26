@@ -60,6 +60,14 @@ class Claim:
     quote: str
     # False for free text checked against its quote, where subject and object cannot change places
     has_direction: bool = True
+    # Title of the page, for a fact whose quote leaves one end to the title ("Owner: Kim")
+    title: str = ""
+    # The heading or "...:" line the quote stands under: "Next steps:" makes an item a plan
+    heading: str = ""
+
+    def place(self) -> dict[str, str]:
+        """Where the quote stands, for the checks that a model does."""
+        return {k: v for k, v in (("page_title", self.title), ("heading", self.heading)) if v}
 
 
 class ClaimChecker(Protocol):
@@ -154,6 +162,9 @@ _DIRECTION_PROMPT = (
     "- 'neither': the quote states something else, or only says that it may, might, could, "
     "should or will happen.\n"
     "Read passive sentences with care: 'X is used by Y' means Y uses X.\n"
+    "'Kim (Sales): ...' and 'Kim (Sales), Lee (Legal)' state that Kim works in Sales.\n"
+    "An item with page_title has a quote that speaks about the thing in that title. heading is the line the "
+    "quote stands under: below 'Next steps', 'Proposal' or 'To do' an item is a plan, so 'neither'.\n"
     'Return ONLY JSON: {"answers": [{"index": 0, "stated": "1|2|both|denied|neither"}]}.'
 )
 
@@ -188,11 +199,13 @@ class LLMClaimChecker:
         "additionalProperties": False,
     }
 
-    # Small models mix up the items of a longer list. See docs/scale_results.md.
-    _DIRECTION_GROUP = 2
-
-    def __init__(self, generate_text_sync: Callable[..., str | None]) -> None:
+    def __init__(self, generate_text_sync: Callable[..., str | None], group: int = 2) -> None:
+        """
+        `group` is the number of claims in one question about direction, 0 for all of them. Small models
+        mix up the items of a longer list. See docs/scale_results.md.
+        """
         self._generate = generate_text_sync
+        self._group = group
         sig = inspect.signature(generate_text_sync)
         self._supports_json_format = "json_format" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -218,8 +231,9 @@ class LLMClaimChecker:
         out = self._check_shown(claims)
         passed = [i for i, v in enumerate(out) if v == ClaimVerdict.SUPPORTS and claims[i].has_direction]
         if passed:
-            for start in range(0, len(passed), self._DIRECTION_GROUP):
-                group = passed[start : start + self._DIRECTION_GROUP]
+            size = self._group or len(passed)
+            for start in range(0, len(passed), size):
+                group = passed[start : start + size]
                 for i, verdict in zip(group, self._check_direction([claims[i] for i in group])):
                     out[i] = verdict
         return out
@@ -251,6 +265,7 @@ class LLMClaimChecker:
                     "relation_meaning": c.predicate_description or relation,
                     "statement_1": f"{a} {relation} {b}",
                     "statement_2": f"{b} {relation} {a}",
+                    **c.place(),
                 }
             )
         parsed = self._ask(items, f"Judge all {len(items)} items:", _DIRECTION_PROMPT, _DIRECTION_SCHEMA)
@@ -281,6 +296,7 @@ class LLMClaimChecker:
                 "predicate_meaning": c.predicate_description or c.predicate,
                 "object": c.object,
                 "quote": c.quote,
+                **c.place(),
             }
             for idx, c in enumerate(claims)
         ]
@@ -294,8 +310,13 @@ class LLMClaimChecker:
             "- 'contradicts': The quote negates the relation (e.g. 'does not', 'never', 'without') "
             "OR states the reverse direction (`object` -> `subject` for an asymmetric relation).\n"
             "- 'unclear': The quote states a different relation not matching `predicate_meaning`, "
-            "is speculative/hedged/future ('may', 'might', 'could', 'planned to', 'will replace'), "
+            "is speculative/hedged/future ('may', 'might', 'could', 'planned to', 'the plan is', 'will replace'), "
+            "is a task or an instruction and not something that happened ('Add X', 'Expand Y', 'we need Z'), "
             "or does not link `subject` to `object`.\n"
+            "'Kim (Sales): ...' and 'Kim (Sales), Lee (Legal)' state that Kim works in Sales.\n"
+            "An item with `page_title` has a quote that speaks about the thing in that title. `heading` is "
+            "the line the quote stands under: below 'Next steps', 'Proposal' or 'To do' an item is a plan, so "
+            "'unclear'.\n"
             'Return ONLY JSON: {"verdicts": [{"index": 0, "verdict": "supports|contradicts|unclear"}]}.'
         )
         parsed = self._ask(

@@ -41,7 +41,7 @@ MODEL = "us.anthropic.claude-sonnet-5-6"
 Reply = tuple[int, dict[str, Any]]
 
 
-def ok(text: str = '{"triples": []}', stop: str = "end_turn", **usage: int) -> Reply:
+def ok(text: str = "NONE", stop: str = "end_turn", **usage: int) -> Reply:
     content: list[dict[str, Any]] = [{"type": "thinking", "thinking": "", "signature": "c2ln"}]
     if text:
         content.append({"type": "text", "text": text})
@@ -143,9 +143,9 @@ def test_a_request_has_what_sonnet_5_6_accepts_and_nothing_it_refuses(bedrock: F
     path, body, headers = bedrock.seen[0]
     assert path == f"/model/{MODEL}/invoke"
     assert not {"temperature", "top_p", "top_k", "tool_choice", "thinking"} & set(body)
-    assert body["output_config"]["effort"] == "low" and body["output_config"]["format"]["type"] == "json_schema"
+    assert body["output_config"] == {"effort": "low"}
     assert body["max_tokens"] == 8000
-    assert "Allowed Classes" in body["system"][0]["text"] and SECRET not in body["system"][0]["text"]
+    assert "DEPENDS_ON" in body["system"][0]["text"] and SECRET not in body["system"][0]["text"]
     assert body["messages"][0]["content"].startswith("Text:\n") and SECRET in body["messages"][0]["content"]
     signature = headers["Authorization"]
     assert signature.startswith("AWS4-HMAC-SHA256") and "/us-east-1/bedrock/" in signature, "signed with the AWS chain"
@@ -154,15 +154,15 @@ def test_a_request_has_what_sonnet_5_6_accepts_and_nothing_it_refuses(bedrock: F
 @pytest.mark.parametrize(
     "reply",
     [
-        ok('{"triples": [{"subject": "' + SECRET, stop="max_tokens"),
+        ok("payment-router | DEPENDS_ON | " + SECRET, stop="max_tokens"),
         ok("", stop="max_tokens"),  # thinking used up all of the output
         ok("", stop="refusal"),
         ok("", stop="end_turn"),
-        ok('{"triples": []}', stop="schema_enforcement_failed"),
+        ok(stop="some_new_reason"),
         ok("I found nothing about " + SECRET),
-        ok('{"triples": [{"subject": "' + SECRET + '"}]}'),
+        ok("payment-router | DEPENDS_ON | " + SECRET),
     ],
-    ids=["cut", "only thinking", "refused", "empty", "schema failed", "no json", "fields missing"],
+    ids=["cut", "only thinking", "refused", "empty", "unknown reason", "prose", "no line number"],
 )
 def test_an_incomplete_answer_fails_the_passage_and_keeps_the_breaker_closed(
     bedrock: FakeBedrock, reply: Reply, caplog: pytest.LogCaptureFixture
@@ -258,7 +258,7 @@ def test_only_a_repeated_first_part_is_cached_and_usage_is_counted(bedrock: Fake
 def test_threads_share_one_client_and_reuse_its_connections(bedrock: FakeBedrock) -> None:
     c = caller()
     with ThreadPoolExecutor(16) as pool:
-        assert set(pool.map(lambda i: c.ask(f"p{i}"), range(160))) == {'{"triples": []}'}
+        assert set(pool.map(lambda i: c.ask(f"p{i}"), range(160))) == {"NONE"}
     assert len(bedrock.connections) <= 16
     assert c.usage["calls"] == 160
 
@@ -324,7 +324,6 @@ def test_every_schema_of_the_app_fits_the_rules_of_bedrock() -> None:
                 walk(v)
 
     for schema in (
-        StructuredLLMExtractorAdapter._OLLAMA_EXTRACTION_SCHEMA,
         claim_checker.LLMClaimChecker._VERDICT_SCHEMA,
         claim_checker._DIRECTION_SCHEMA,
         page_kind_resolver._SCHEMA,
@@ -348,14 +347,14 @@ def test_the_smoke_script_sends_nothing_unless_asked_and_then_stops_at_its_limit
 
     from llm_fakes import direction_answers
 
-    fact = {"subject": "ledger-db", "subject_class": "Database", "predicate": "DEPENDS_ON", "object": "ledger-db", "object_class": "Database"}
-
     def answer(body: dict[str, Any]) -> Reply:
         text = body["messages"][0]["content"]
         read = 900 if "cache_control" in body["system"][0] else 0
+        if "Names:" in text:
+            return ok("1 | Service\n2 | Database", cache_read_input_tokens=read)
         if text.startswith("Text:"):
-            quote = text.removeprefix("Text:\n").split(". ")[0]
-            return ok(json.dumps({"triples": [{**fact, "subject": quote.split(" ")[1], "object": quote.split(" ")[-1], "evidence_quote": quote}]}), cache_read_input_tokens=read)
+            words = text.split("[1] ")[1].split(". ")[0].split(" ")
+            return ok(f"{words[1]} | DEPENDS_ON | {words[-1]} | 1", cache_read_input_tokens=read)
         return ok(direction_answers(text) or '{"verdicts": [{"index": 0, "verdict": "supports"}]}', cache_read_input_tokens=read)
 
     bedrock.answer = answer

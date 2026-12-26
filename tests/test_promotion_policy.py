@@ -223,7 +223,7 @@ async def test_build_loop_holds_unapproved_predicates_counts_generic_endpoints_a
                         subject_class="PointOfSaleSystem",
                         predicate="DEPENDS_ON",
                         object="oms-allocation-svc",
-                        object_class="OrderManagementSystem",
+                        object_class="WarehouseManagementSystem",
                         evidence_quote="pos-checkout-svc depends on oms-allocation-svc for stock reservation.",
                         confidence=0.95,
                         qualifiers={},
@@ -231,10 +231,10 @@ async def test_build_loop_holds_unapproved_predicates_counts_generic_endpoints_a
                     # 2. Generic endpoint ("the team") -> REJECTED & COUNTED (not in graph, not in held_facts)
                     SimpleNamespace(
                         subject="the team",
-                        subject_class="MerchandisingTeam",
+                        subject_class="PointOfSaleSystem",  # allowed by the pack, so only the name is at fault
                         predicate="DEPENDS_ON",
                         object="oms-allocation-svc",
-                        object_class="OrderManagementSystem",
+                        object_class="WarehouseManagementSystem",
                         evidence_quote="the team depends on oms-allocation-svc during peak events.",
                         confidence=0.88,
                         qualifiers={},
@@ -245,7 +245,7 @@ async def test_build_loop_holds_unapproved_predicates_counts_generic_endpoints_a
                         subject_class="PointOfSaleSystem",
                         predicate="SHADOW_CALLS",
                         object="oms-allocation-svc",
-                        object_class="OrderManagementSystem",
+                        object_class="WarehouseManagementSystem",
                         evidence_quote="pos-checkout-svc shadow-calls oms-allocation-svc in canary mode.",
                         confidence=0.82,
                         qualifiers={},

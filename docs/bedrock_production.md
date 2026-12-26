@@ -129,7 +129,7 @@ cost per passage = (uncached input x I + cache writes x W + cache reads x R + ou
 
 The first row is the mean of 14 passages. The other 16 of that run got no complete answer from the small model.
 
-**Caching works only if the first part of the prompt is the same for many passages.** The app marks it for the cache from the second use on, so a part that never repeats costs nothing extra. With up to 36 classes and 36 relations it is the same for all passages. In a larger ontology the app picks the classes that suit each passage: in our test ontology (768 classes) all 30 passages had a different first part, so **nothing would be cached**. The minimum length is 512 tokens for Sonnet 5.6 and 5.5, and 1,024 for Sonnet 5 and 4.6.
+**The instructions and the core relations are the same for every passage of a tenant**, so they are read from the prompt cache from the third passage on. Relations that suit only one passage stand in the part that is not cached. The minimum length is 512 tokens for Sonnet 5.6 and 5.5, and 1,024 for Sonnet 5 and 4.6. The figures above come from the version before this change.
 
 ## First live test
 
