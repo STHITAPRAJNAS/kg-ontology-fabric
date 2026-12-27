@@ -1198,7 +1198,10 @@ class SyncJobRecord(BaseModel):
         self.chunks_done += chunks
         self.batches_done += 1
         if chunks:
-            self.attempts_before_progress = max(0, self.attempts - 1)
+            self.got_on()
+
+    def got_on(self) -> None:
+        self.attempts_before_progress = max(0, self.attempts - 1)
 
 
 class EvalTestCase(BaseModel):

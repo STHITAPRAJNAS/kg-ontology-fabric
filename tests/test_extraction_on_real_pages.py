@@ -482,11 +482,11 @@ def test_things_are_kept_that_no_fact_is_stated_about() -> None:
     )
 
 
-def test_no_answer_about_the_names_leaves_the_passage_for_the_next_build() -> None:
+def test_without_names_nothing_is_read_where_the_reader_needs_them() -> None:
     model = _Names()
     model.names = None  # type: ignore[assignment]
     with pytest.raises(ExtractionUnavailableError):
-        model.extract_from_chunk(_chunk(), _big_ontology())
+        model.extract_from_chunk(_chunk("Westmere lies in Guilderland."), _places())
 
 
 def _places() -> EnterpriseCompiledTBox:

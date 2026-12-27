@@ -50,7 +50,7 @@ Two numbers are the counts of two judges. In brackets: the judges who compared t
 1. **The rule came first.** A win needs at least as many true facts *and* fewer wrong ones, for each judge. It was written down before the run.
 2. **Unseen passages.** 30 passages were used for tuning. The result comes from 30 others that nobody had tuned on.
 3. **The code was frozen.** It was committed (`95669f5`) before the run, and nothing was changed after it.
-4. **The same for both:** the model (`qwen3:8b` on Ollama), the 28 relations, the passages and the computer. Each tool used its own prompts, checks and default strategy.
+4. **The same for both:** the model (`qwen3:8b` on Ollama), the 28 relations, the passages and the computer. The relations are this project's own core set, and almost all of them allow any kind of thing at both ends. A check that finds a wrong direction by the kinds at the ends, as ontology-anything has one, gets little to work with from such a set. Each tool used its own prompts, checks and default strategy.
 5. **Blind judges.** All facts went into one shuffled list without the name of the tool. Two judges per comparison worked apart. In the first comparison they agreed on true or not true for 468 of 481 facts.
 6. **Run twice.** The second run gave nearly the same facts.
 7. **The other tool got its best chance.** Its slower thinking mode was tested too.
@@ -94,14 +94,14 @@ In the HotpotQA test the graph was built only from the articles that belong to t
 
 The data, labels and rules come from ontology-anything. F1 is from 0 to 1, higher is better.
 
-| Second run, code `965c4fb`, 110 other texts | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
+| Second run, code `965c4fb`, 110 texts of `datasets/open`, split `test` | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
 |---|---|---|---|---|
 | Re-DocRED, 60 texts | **0.675** | 0.607 | 0.184 | 0.126 (not decided) |
 | CrossRE, 50 texts | **0.670** | 0.516 | **0.193** | 0.024 |
 | Time, all texts | **25 minutes** | | | 107 minutes |
 
 
-| First run, code `95669f5` | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
+| First run, code `95669f5`, 160 texts of `datasets/open-holdout` | Names: this project | Names: ontology-anything | Facts: this project | Facts: ontology-anything |
 |---|---|---|---|---|
 | Re-DocRED, 60 texts | 0.430 | **0.585** | 0.064 | 0.110 (not decided) |
 | CrossRE, 50 texts | 0.377 | **0.553** | **0.085** | 0.017 |
@@ -118,6 +118,8 @@ The data, labels and rules come from ontology-anything. F1 is from 0 to 1, highe
 - The texts in other languages were not run again. There the first run stands.
 - Facts are still hard for both tools with this small model. In Re-DocRED half of the facts of this project match a label, and it finds one in nine. The other tool finds almost half of them, but 93 of 100 of its facts match no label.
 - 20 of the 2,123 answers of this project were not found word by word in the text, and none of the other tool's.
+- The two runs used different texts, so compare the tools within a run, not one run with the other.
+- This project reads a long article in pieces of 650 characters, as it does with company pages. The other tool reads it whole. Facts that join distant paragraphs are therefore harder to find for this project. How much that costs was not measured.
 - In both runs this project was tuned with this model, and the other tool was not.
 
 ## Check it yourself

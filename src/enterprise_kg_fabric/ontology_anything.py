@@ -43,6 +43,10 @@ class ServiceTriple(_LLMStructuredTriple):
     held_reason: str = ""  # set when the service itself did not trust the fact
 
 
+class ServicePayload(_LLMStructuredExtractionPayload):
+    names: dict[str, str] = Field(default_factory=dict)  # everything it found, also what is in no fact
+
+
 # The parts of its `property_graph` answer that are used here (contract 1.x, docs/output-formats.md there)
 class _Quote(BaseModel):
     evidence: str | None = None
@@ -204,7 +208,8 @@ class OntologyAnythingClient:
             raise OntologyAnythingError("ontology-anything could not read all of the passage")
         if answer.meta.provider == "offline":
             raise OntologyAnythingError("ontology-anything runs without a model (provider 'offline')")
-        return _LLMStructuredExtractionPayload(triples=self._triples(answer))
+        names = {str(e.properties.get("name") or ""): e.type for e in answer.entities}
+        return ServicePayload(triples=self._triples(answer), names=names)
 
     def _ask(self, text: str, title: str, schema: dict[str, Any]) -> _Answer:
         # The service keeps every answer, also an incomplete one, and repeats it for an equal request.

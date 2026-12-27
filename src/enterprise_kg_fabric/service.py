@@ -398,6 +398,16 @@ class EnterpriseKGOntologyService:
     def from_env(cls) -> EnterpriseKGOntologyService:
         canonical_dim = int(os.getenv("KG_FABRIC_CANONICAL_DIM", "256"))
         embedding_provider = create_embedding_provider_from_env(default_dim=canonical_dim)
+        pii_mode_raw = os.getenv("PII_REDACTION_MODE", "replace_tag").strip().lower()
+        try:
+            pii_mode = PIIRedactionMode(pii_mode_raw)
+        except ValueError:
+            pii_mode = PIIRedactionMode.REPLACE_TAG
+        pii_redactor = PresidioPIIRedactor(
+            mode=pii_mode,
+            hmac_secret_key=os.getenv("PII_HMAC_SECRET_KEY") or None,
+            entities=[e.strip().upper() for e in os.getenv("PII_ENTITIES", "").split(",") if e.strip()] or None,
+        )
         auto_resolve_models = os.getenv("KG_FABRIC_AUTO_RESOLVE_MODELS", "true").strip().lower() in {
             "1",
             "true",
@@ -406,6 +416,7 @@ class EnterpriseKGOntologyService:
         model_router = FederatedEmbeddingModelRouter(
             embedding_provider,
             auto_resolve_known_models=auto_resolve_models,
+            masker=pii_redactor,
         )
         primary_model_name = getattr(embedding_provider, "model_name", None)
         if isinstance(primary_model_name, str) and primary_model_name.strip():
@@ -418,17 +429,6 @@ class EnterpriseKGOntologyService:
         llm_concurrency = int(os.getenv("KG_FABRIC_LLM_CONCURRENCY", "8"))
         min_kb_support = int(os.getenv("KG_FABRIC_MIN_KB_SUPPORT", "2"))
         min_chunk_support = int(os.getenv("KG_FABRIC_MIN_CHUNK_SUPPORT", "2"))
-
-        pii_mode_raw = os.getenv("PII_REDACTION_MODE", "replace_tag").strip().lower()
-        try:
-            pii_mode = PIIRedactionMode(pii_mode_raw)
-        except ValueError:
-            pii_mode = PIIRedactionMode.REPLACE_TAG
-        pii_redactor = PresidioPIIRedactor(
-            mode=pii_mode,
-            hmac_secret_key=os.getenv("PII_HMAC_SECRET_KEY") or None,
-            entities=[e.strip().upper() for e in os.getenv("PII_ENTITIES", "").split(",") if e.strip()] or None,
-        )
 
         pg_dsn = (
             os.getenv("PGVECTOR_DSN")

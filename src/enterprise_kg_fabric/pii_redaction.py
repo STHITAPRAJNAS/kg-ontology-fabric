@@ -4,6 +4,10 @@ Masks personal data and secrets in what leaves the service.
 Documents and tables are stored and searched as their source holds them. Card numbers, social security
 numbers, bank accounts and secrets are replaced in every answer of the REST API and the MCP server, in
 exports and on the command line, and in every request to a language model or a hosted embedding model.
+
+A password or a number of nine digits is only known by the words before it. What is taken out of a text
+(a name, a quote, a claim, an answer of a model) loses these words, and the last step would not find it.
+So such parts are covered with what the whole text shows, before they are stored: see `cover`.
 """
 from __future__ import annotations
 
@@ -130,6 +134,32 @@ def _presidio_analyzer() -> Any:
     return AnalyzerEngine()
 
 
+class Cover:
+    """Replaces the values that one text was found to hold, in anything taken from it. False if there are none."""
+
+    def __init__(self, tags: dict[str, str], tag_names_one: bool) -> None:
+        self._tags = {v.lower(): t for v, t in tags.items()}
+        self._one = tag_names_one
+        longest_first = sorted(self._tags, key=len, reverse=True)
+        self._any = re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, longest_first))})(?!\w)", re.I) if tags else None
+
+    def __bool__(self) -> bool:
+        return self._any is not None
+
+    def __call__(self, part: Any) -> Any:
+        if self._any is None:
+            return part
+        if isinstance(part, str):
+            return self._any.sub(lambda m: self._tags[m.group().lower()], part)
+        if isinstance(part, dict):
+            return {k: self(v) for k, v in part.items()}
+        return [self(v) for v in part] if isinstance(part, (list, tuple)) else part
+
+    def hides(self, name: str) -> bool:
+        """The name holds a value, and its tag does not say which one: `<US_SSN>` is not a thing in a graph."""
+        return not self._one and self(name) != name
+
+
 class PresidioPIIRedactor:
     """
     Finds and replaces personal data and secrets in a text or in an answer.
@@ -211,6 +241,7 @@ class PresidioPIIRedactor:
     def _find_spans(self, text: str, protected_spans: list[tuple[int, int]]) -> list[PIIDetectionSpan]:
         """What has to be replaced in the text, in order and without overlaps."""
         detected: list[PIIDetectionSpan] = []
+        by_words: set[tuple[str, str]] = set()  # known only by the words before them
         for kind, pattern in _PATTERNS:
             if kind not in self.entities:
                 continue
@@ -219,6 +250,11 @@ class PresidioPIIRedactor:
                 if any(a <= start and end <= b for a, b in protected_spans):
                     continue
                 detected.append(PIIDetectionSpan(entity_type=kind, start=start, end=end, score=1.0))
+                if "v" in pattern.groupindex:
+                    by_words.add((kind, text[start:end].rstrip(".-_/+")))
+        for kind, value in by_words:  # the same value, further on in the text without these words
+            for m in re.finditer(rf"(?<!\w){re.escape(value)}(?!\w)", text):
+                detected.append(PIIDetectionSpan(entity_type=kind, start=m.start(), end=m.end(), score=1.0))
         if self._analyzer is not None:
             for res in self._analyzer.analyze(
                 text=text, entities=self._free_form, language=self.language, score_threshold=self.score_threshold
@@ -263,11 +299,30 @@ class PresidioPIIRedactor:
     def scrub(self, text: str) -> str:
         return self.analyze_and_redact(text).scrubbed_text
 
-    def hide(self, *texts: str) -> tuple[list[str], Callable[[str], str]]:
+    def _stays_out(self, kind: str, value: str) -> bool:
+        """Not to be kept outside of its document: a secret, or data that nothing recognizes without its sentence."""
+        if kind in self.DEFAULT_ENTITIES:
+            return True
+        return kind not in _FIXED_FORM and not self._find_spans(value, [])
+
+    def cover(self, source: str) -> Cover:
+        """For what is taken out of `source` and stored elsewhere: names, quotes and claims."""
+        tags: dict[str, str] = {}
+        for span in self._find_spans(source, self._find_protected_spans(source)) if source else []:
+            value = source[span.start : span.end]
+            if self._stays_out(span.entity_type, value):
+                tag = self._format_replacement(span.entity_type, value)
+                # A quote may hold one line of a long key
+                tags |= {v: tag for part in (value, *value.split("\n")) if len(v := part.strip().rstrip(".")) > 5}
+        return Cover(tags, self.mode == PIIRedactionMode.HMAC_PSEUDONYMIZE)
+
+    def hide(self, *texts: str) -> tuple[list[str], Callable[..., str]]:
         """
         For a request to a model: the texts with a numbered tag such as `<US_SSN_1>` for each value, and a
         function that puts the values back into the reply. So the model never sees them, while quotes still
         match their source and two numbers stay two things. The same value has the same tag in all texts.
+
+        With `secrets=False` the reply gets back only what may leave its document. Secrets stay tags.
         """
         tags: dict[tuple[str, str], str] = {}
         numbers: Counter[str] = Counter()
@@ -285,14 +340,17 @@ class PresidioPIIRedactor:
                 at = span.end
             hidden.append("".join([*out, text[at:]]))
         values = {tag: value for (_, value), tag in tags.items()}
+        kinds = {tag: kind for (kind, _), tag in tags.items()}
 
-        def restore(reply: str) -> str:
+        def restore(reply: str, secrets: bool = True) -> str:
             if not values or not reply:
                 return reply
             is_json = reply.lstrip()[:1] in ("{", "[")
 
             def original(m: re.Match[str]) -> str:
                 value = values[m.group()]
+                if not secrets and self._stays_out(kinds[m.group()], value):
+                    return self._format_replacement(kinds[m.group()], value)
                 if is_json:
                     return json.dumps(value, ensure_ascii=False)[1:-1]
                 return m.group() if "\n" in value else value  # a key of many lines would break up the reply

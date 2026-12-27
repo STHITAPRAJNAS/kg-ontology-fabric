@@ -1832,7 +1832,7 @@ class OntologyGovernanceService:
         safe_tenant, safe_acls = self.security.enforce_principal(
             tenant_id, caller_acl_groups, required_role="reader"
         )
-        tbox = await self.load_or_get_tbox(safe_tenant)
+        tbox = await self._tbox_for(safe_tenant, safe_acls)
         entities = await self.graph_store.get_all_entities(safe_tenant)
         active_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
         return export_osi_semantic_model_yaml(
@@ -2057,7 +2057,9 @@ class OntologyGovernanceService:
         bases the caller cannot read is left out: its name and description come from their text. What a
         reviewed file or a domain pack defines is for the whole tenant.
         """
-        safe_tenant, acls = self.security.enforce_principal(tenant_id, caller_acl_groups)
+        return await self._tbox_for(*self.security.enforce_principal(tenant_id, caller_acl_groups))
+
+    async def _tbox_for(self, safe_tenant: str, acls: list[str] | None) -> EnterpriseCompiledTBox:
         tbox = await self.load_or_get_tbox(safe_tenant)
         if acls is None:
             return tbox
@@ -2098,7 +2100,7 @@ class OntologyGovernanceService:
         safe_tenant, safe_acls = self.security.enforce_principal(
             tenant_id, caller_acl_groups, required_role="reader"
         )
-        tbox = await self.load_or_get_tbox(safe_tenant)
+        tbox = await self._tbox_for(safe_tenant, safe_acls)
         entities = dict(await self.graph_store.get_all_entities(safe_tenant))
         active_edges = list(await self.graph_store.get_all_edges(safe_tenant, active_only=True))
         if include_shared and safe_tenant != SHARED_TENANT_ID:
@@ -2108,7 +2110,7 @@ class OntologyGovernanceService:
             active_edges.extend(
                 await self.graph_store.get_all_edges(SHARED_TENANT_ID, active_only=True)
             )
-            shared_tbox = await self.load_or_get_tbox(SHARED_TENANT_ID)
+            shared_tbox = await self._tbox_for(SHARED_TENANT_ID, safe_acls)
             if shared_tbox.classes or shared_tbox.relations:
                 tbox = tbox.model_copy(deep=True)
                 for cname, cdef in shared_tbox.classes.items():

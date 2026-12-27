@@ -1,4 +1,4 @@
-"""No request to a model holds personal data or secrets, and nothing is lost by it: what comes back is complete."""
+"""No request to a model holds personal data or secrets. Facts are read as before, and answers bring no secret back."""
 from __future__ import annotations
 
 import io
@@ -87,7 +87,7 @@ def test_claude_gets_tags_and_the_app_the_values(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(llm, "_claude_caller", lambda: caller)
     read = llm._call_claude_structured(VectorChunkRecord(chunk_id="c", kb_id="k", doc_id="d", text=PASSAGE), _tbox())
     assert read.triples[0].object == CARD
-    assert llm.generate_text_sync(PASSAGE, "Answer.") == f"refund job | USES | {CARD} | 1"
+    assert llm.generate_text_sync(PASSAGE, "Answer.") == "refund job | USES | <CREDIT_CARD> | 1"
     assert len(asked) == 2 and not any(v in str(a) for a in asked for v in (SSN, CARD))
 
 

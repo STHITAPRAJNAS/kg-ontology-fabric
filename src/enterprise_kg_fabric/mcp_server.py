@@ -23,6 +23,7 @@ from .ontology_governance import (
 )
 from .mcp_tools import enabled_tools, register_fastmcp
 from .okf_bundles import OKFBundleIngestionRequest
+from .ontology_inducer import OWLSHACLCompiler
 from .schema_ontology_inducer import SchemaOntologyInductionRequest
 from .models import (
     AnswerabilityCheckRequest,
@@ -1185,6 +1186,9 @@ class KGFabricMcpServer:
         raise ValueError(f"Unknown MCP tool: {tool_name}")
 
     async def read_resource(self, uri: str) -> dict[str, Any]:
+        return self.service.pii_redactor.mask(await self._read_resource(uri))
+
+    async def _read_resource(self, uri: str) -> dict[str, Any]:
         if uri == "kg://fabric/health":
             return {
                 "uri": uri,
@@ -1222,16 +1226,18 @@ class KGFabricMcpServer:
         m_ttl = re.match(r"^kg://ontology/([^/]+)/shapes\.ttl$", uri)
         if m_ttl:
             tenant_id = self._enforcer.enforce_tenant(get_current_principal(), m_ttl.group(1))
-            await self.service.load_or_get_tbox(tenant_id)
             return {
                 "uri": uri,
                 "mimeType": "text/turtle",
-                "text": self.service.export_ontology_turtle(tenant_id),
+                "text": OWLSHACLCompiler.export_turtle(await self.service.visible_tbox(tenant_id)),
             }
 
         raise ValueError(f"Unknown MCP resource URI: {uri}")
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.service.pii_redactor.mask(await self._get_prompt(name, arguments))
+
+    async def _get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = arguments or {}
         tenant_id = self._enforcer.enforce_tenant(
             get_current_principal(), args.get("tenant_id", "enterprise_default")
@@ -1263,7 +1269,7 @@ class KGFabricMcpServer:
 
         if name == "ontology_cypher_analyst":
             question = args.get("question", "")
-            tbox = self.service.get_tbox(tenant_id)
+            tbox = await self.service.visible_tbox(tenant_id)
             classes_list = list(tbox.classes.keys())
             rels_list = list(tbox.relations.keys())
             return {

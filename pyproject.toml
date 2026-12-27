@@ -41,6 +41,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "asyncpg>=0.29.0",
     "datasketch>=1.6.5",
+    "numpy>=1.26",
     "neo4j>=5.20.0",
     "rdflib>=7.0.0",
     "pyshacl>=0.26.0",

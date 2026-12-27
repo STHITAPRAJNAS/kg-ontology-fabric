@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -33,6 +33,7 @@ from ..okf_bundles import _is_acl_visible
 from ..page_assembler import PageRecord
 from ..page_kind_resolver import ResolvedKind, resolve_unclear_kinds
 from ..page_reader import PageReader
+from ..pii_redaction import PresidioPIIRedactor
 from ..page_scorer import PageKind, PageScore
 from ..promotion_policy import PromotionPolicy
 from ..provenance_verifier import _locate_verbatim_or_ws_normalized
@@ -102,6 +103,7 @@ class ConceptService:
         self.save_every = 10
         self.llm_concurrency = max(1, int(llm_concurrency))
         self.progress: dict[str, str] = {}  # what a build of this tenant does now
+        self.new_saved: Counter[str] = Counter()  # tenant -> concepts stored for the first time, in this process
 
     async def _written_here(self, tenant_id: str) -> list[ConceptRecord]:
         """All concepts that builds wrote. Those of a team's own OKF bundle change only with the bundle."""
@@ -539,6 +541,7 @@ class ConceptService:
                 if len(written) > saved:
                     _save(self.vector_store.save_concepts(written[saved:]))
                     standing.update(c.concept_id for c in written[saved:])
+                    self.new_saved[tenant_id] += sum(c.concept_id not in existing_by_id for c in written[saved:])
                     saved = len(written)
                 ready = [c for c in conflicts if set(c.concept_ids) <= standing - unwritten and c.conflict_id not in told]
                 if ready:
@@ -947,6 +950,7 @@ class ConceptService:
             for clm in sec.claims:
                 known_quotes.setdefault(clm.source_id, []).append(clm.quote)
         bodies = await self._source_bodies(concept)
+        cover = (getattr(self.llm_extractor, "masker", None) or PresidioPIIRedactor()).cover("\n\n".join(bodies.values()))
         checked: list[ConceptSection] = []
         for sec in sections:
             claims: list[ConceptClaim] = []
@@ -969,7 +973,7 @@ class ConceptService:
                         f"Claim and quote disagree on a negation (such as 'not'): {text[:120]}"
                     )
                 claims.append(
-                    ConceptClaim(text=text, source_id=clm.source_id, quote=verbatim)
+                    ConceptClaim(text=cover(text), source_id=clm.source_id, quote=cover(verbatim))
                 )
             if claims:
                 checked.append(

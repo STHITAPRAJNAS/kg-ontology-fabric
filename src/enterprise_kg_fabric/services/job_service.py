@@ -10,7 +10,8 @@ A job is stored with everything needed to run it, so any process can pick it up:
 One tenant has at most one RUNNING job, which the database enforces. A worker proves it is alive with
 heartbeats. When they stop, the job goes back to the queue, and the `attempts` counter keeps the old
 worker from writing over the new one if it was only slow. A job may fail or lose its worker three times
-in a row. A finished batch starts that count again, so a build of many hours outlives many restarts.
+in a row. A finished batch and a new concept start that count again, so a build of many hours outlives
+many restarts.
 """
 from __future__ import annotations
 
@@ -222,12 +223,16 @@ class JobService:
         finally:
             reset_current_principal(token)
         lost = False
+        concepts = self.ing.concepts_saved(job.tenant_id)  # `work` has not begun yet: it runs at the next await
 
         async def beat() -> None:
-            nonlocal lost
+            nonlocal lost, concepts
             while True:
                 await asyncio.sleep(self.ing.job_heartbeat_interval_sec)
                 try:
+                    if job.kind == "build" and (now := self.ing.concepts_saved(job.tenant_id)) > concepts:
+                        concepts = now
+                        job.got_on()
                     job.progress = self.ing.progress_of(job.tenant_id) if job.kind == "build" else ""
                     alive = await self.store.beat_sync_job(job)
                 except Exception as exc:  # the database may be back before the job counts as lost

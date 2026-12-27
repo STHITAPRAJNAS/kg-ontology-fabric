@@ -48,6 +48,7 @@ from .llm_budget import LLMBudget, LLMStage
 from .models import SourceLocator, utc_now_iso
 from .page_assembler import PageRecord
 from .page_scorer import PageKind
+from .pii_redaction import PresidioPIIRedactor
 from .provenance_verifier import _locate_verbatim_or_ws_normalized
 
 _NEG_POLARITY_RE = re.compile(
@@ -465,13 +466,11 @@ class ConceptWriter:
             + "\n"
             + "\n\n".join(src_blocks)
         )
-        supports_json_fmt = "json_format" in inspect.signature(gen).parameters
+        takes = inspect.signature(gen).parameters
+        # Secrets come back in the reply, or its quotes could not be found. `write` covers them right after that.
+        more = {k: v for k, v in {"json_format": schema_dict, "secrets": True}.items() if k in takes}
         try:
-            raw = (
-                gen(prompt, sys_prompt, json_format=schema_dict)
-                if supports_json_fmt
-                else gen(prompt, sys_prompt)
-            )
+            raw = gen(prompt, sys_prompt, **more)
         except Exception:
             return None
         if not raw:
@@ -555,6 +554,9 @@ class ConceptWriter:
 
         is_runbook = group.kind == PageKind.RUNBOOK
 
+        masker = getattr(self.llm_extractor, "masker", None) or PresidioPIIRedactor()
+        cover = masker.cover("\n\n".join(f"{p.title}\n{txt}" for _, p, txt in sources_with_text))
+
         # Step 1: Collect every proposed claim and locate its quote verbatim in its declared source
         # Tuple: (sec_idx, claim_idx_in_sec, is_first_main_claim, heading, ordered, text, sid, matched_quote, locator)
         located_candidates: list[
@@ -623,9 +625,9 @@ class ConceptWriter:
                         is_main,
                         heading,
                         ordered,
-                        c_text,
+                        cover(c_text),
                         c_sid,
-                        verbatim_slice,
+                        cover(verbatim_slice),
                         locator,
                     )
                 )
@@ -742,8 +744,8 @@ class ConceptWriter:
             tenant_id=group_pages[0].tenant_id,
             domain_path=group.domain_path,
             kind=group.kind,
-            title=group.title,
-            aliases=list(group.aliases),
+            title=cover(group.title),
+            aliases=cover(list(group.aliases)),
             description=safe_desc,
             sections=built_sections,
             sources=sources,

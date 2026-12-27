@@ -25,12 +25,17 @@ class WatchedLLM:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._llm, name)
 
-    def generate_text_sync(self, prompt: str, system_prompt: str = "", *, json_format: Any = None) -> str | None:
+    def generate_text_sync(
+        self, prompt: str, system_prompt: str = "", *, json_format: Any = None, secrets: bool = False
+    ) -> str | None:
         gen = self._llm.generate_text_sync
         params = inspect.signature(gen).parameters
         takes_format = "json_format" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+        more: dict[str, Any] = {"json_format": json_format} if takes_format else {}
+        if secrets and "secrets" in params:
+            more["secrets"] = True
         try:
-            raw = gen(prompt, system_prompt, json_format=json_format) if takes_format else gen(prompt, system_prompt)
+            raw = gen(prompt, system_prompt, **more)
         except Exception:
             self._watch.unanswered += 1
             raise

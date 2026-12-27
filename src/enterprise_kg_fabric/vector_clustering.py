@@ -678,7 +678,9 @@ class FederatedEmbeddingModelRouter:
         default_provider: EmbeddingProvider,
         *,
         auto_resolve_known_models: bool = False,
+        masker: PresidioPIIRedactor | None = None,
     ):
+        self.masker = masker  # for the hosted models that are made here
         self.default_provider = default_provider
         self.auto_resolve_known_models = auto_resolve_known_models
         self._providers_by_model: dict[str, tuple[EmbeddingProvider, int]] = {}
@@ -692,8 +694,14 @@ class FederatedEmbeddingModelRouter:
     ) -> None:
         self._providers_by_model[embedding_model_id] = (provider, embedding_dim)
 
+    def _build_provider_strict(self, provider_kind: str, model_name: str, dim: int) -> EmbeddingProvider:
+        made = self._make_provider(provider_kind, model_name, dim)
+        if isinstance(made, HostedEmbeddingProvider):
+            made.masker = self.masker
+        return made
+
     @staticmethod
-    def _build_provider_strict(provider_kind: str, model_name: str, dim: int) -> EmbeddingProvider:
+    def _make_provider(provider_kind: str, model_name: str, dim: int) -> EmbeddingProvider:
         kind = provider_kind.strip().lower()
         if kind in {"sentence_transformers", "sentence-transformers", "st", "huggingface", "hf", "local"}:
             return SentenceTransformerEmbeddingProvider(

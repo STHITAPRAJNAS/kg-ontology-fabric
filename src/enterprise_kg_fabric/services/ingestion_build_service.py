@@ -273,6 +273,9 @@ class GraphIngestionAndBuildService:
         if self._concepts_service is not None:
             self._concepts_service.progress[tenant_id] = what
 
+    def concepts_saved(self, tenant_id: str) -> int:
+        return self._concepts_service.new_saved[tenant_id] if self._concepts_service is not None else 0
+
     def progress_of(self, tenant_id: str) -> str:
         """For the job list: the stage of a running build, and how many LLM calls this process has made."""
         stage = self._concepts_service.progress.get(tenant_id, "") if self._concepts_service is not None else ""

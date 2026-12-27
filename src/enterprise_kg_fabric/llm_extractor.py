@@ -46,7 +46,7 @@ from .models import (
     VectorChunkRecord,
 )
 from .vector_clustering import run_blocking
-from .pii_redaction import PresidioPIIRedactor
+from .pii_redaction import Cover, PresidioPIIRedactor
 from .provenance_verifier import (
     QuoteProvenanceVerifier,
     _entity_grounded_in_span,
@@ -378,7 +378,7 @@ class StructuredLLMExtractorAdapter:
         return _LLMStructuredExtractionPayload.model_validate_json(restore(resp.text or "{}"))
 
     def _local_chat(
-        self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, max_tokens: int = 0
+        self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, max_tokens: int = 0, secrets: bool = True
     ) -> tuple[str, Literal["", "answer", "prompt"]]:
         """
         One question to Ollama or to an OpenAI-compatible server (vLLM, llama.cpp, LM Studio), with the
@@ -404,7 +404,7 @@ class StructuredLLMExtractorAdapter:
             self.llm_usage["output_tokens"] += used_out
             if cut:
                 self.llm_usage["truncated"] = self.llm_usage.get("truncated", 0) + 1
-        return restore(re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S).strip()), cut
+        return restore(re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S).strip(), secrets), cut
 
     def _openai_chat(
         self, messages: list[dict[str, str]], json_format: dict[str, Any] | str | None, limit: int, num_ctx: int
@@ -478,9 +478,9 @@ class StructuredLLMExtractorAdapter:
             self._claude = ClaudeCaller(self.provider, self.model_name, usage=self.llm_usage)
         return self._claude
 
-    def _ask_claude(self, prompt: str, system_prompt: str, schema: dict[str, Any] | None = None) -> str:
+    def _ask_claude(self, prompt: str, system_prompt: str, schema: dict[str, Any] | None = None, secrets: bool = True) -> str:
         (system_prompt, prompt), restore = self.masker.hide(system_prompt, prompt)
-        return restore(self._claude_caller().ask(prompt, system_prompt, schema))
+        return restore(self._claude_caller().ask(prompt, system_prompt, schema), secrets)
 
     def _call_claude_structured(
         self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, named: dict[str, str] | None = None
@@ -496,17 +496,16 @@ class StructuredLLMExtractorAdapter:
             triples=[_LLMStructuredTriple(subject=s, predicate=p, object=o, line=n) for s, p, o, n in facts]
         )
 
-    def _named_things(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox, budget: LLMBudget | None) -> dict[str, str]:
-        """{name: class} of what the passage names, also when it states no fact about it."""
+    def _named_things(self, chunk: VectorChunkRecord, tbox: EnterpriseCompiledTBox) -> dict[str, str] | None:
+        """{name: class} of what the passage names, also when it states no fact about it. None without an answer."""
         kinds = {c.lower(): c for c in shown_ontology(tbox, chunk)[0].all}
         if not kinds:
             return {}
-        if budget is not None and not budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag):
-            raise ExtractionBudgetExhaustedError(f"LLM budget ran out before the names of chunk '{chunk.chunk_id}'.")
         raw = self.generate_text_sync(passage_text(chunk), system_for_names(tbox, chunk))
-        if raw is None:
-            raise ExtractionUnavailableError(f"No answer about the names of chunk '{chunk.chunk_id}'.")
-        found = read_names(raw, strip_contextual_prefix(chunk.text)[0], kinds)
+        return None if raw is None else self._names_in(chunk, raw, kinds)
+
+    def _names_in(self, chunk: VectorChunkRecord, lines: str, kinds: dict[str, str]) -> dict[str, str]:
+        found = read_names(lines, strip_contextual_prefix(chunk.text)[0], kinds)
         return {n: c for n, c in found.items() if len(n.split()) <= self._MAX_NAME_WORDS}
 
     def _classes_of_names(
@@ -539,6 +538,40 @@ class StructuredLLMExtractorAdapter:
         allow_dynamic_emergent: bool = True,
         verifier_mode: str | None = None,
         budget: LLMBudget | None = None,
+    ) -> ChunkExtractionResult:
+        """What the passage says, without the secrets it holds: those stay in the document."""
+        cover = self.masker.cover(f"{chunk.section_path}\n{chunk.text}")
+        out = self._read_chunk(chunk, tbox, allow_dynamic_emergent, verifier_mode, budget, cover)
+        if not cover:
+            return out
+        out.entities = [
+            e.model_copy(update={"surface_name": cover(e.surface_name), "summary": cover(e.summary), "attributes": cover(e.attributes)})
+            for e in out.entities if not cover.hides(e.surface_name)
+        ]
+        out.triples = [
+            t.model_copy(
+                update={
+                    "subject_name": cover(t.subject_name), "object_name": cover(t.object_name),
+                    "evidence_snippet": cover(t.evidence_snippet),
+                    "qualifiers": {k: v if k == "source_locator" else cover(v) for k, v in t.qualifiers.items()},
+                }
+            )
+            for t in out.triples if not (cover.hides(t.subject_name) or cover.hides(t.object_name))
+        ]
+        out.held_triples = [
+            h.model_copy(update={f: cover(getattr(h, f)) for f in ("subject_name", "object_name", "evidence_quote")})
+            for h in out.held_triples
+        ]
+        return out
+
+    def _read_chunk(
+        self,
+        chunk: VectorChunkRecord,
+        tbox: EnterpriseCompiledTBox,
+        allow_dynamic_emergent: bool,
+        verifier_mode: str | None,
+        budget: LLMBudget | None,
+        cover: Cover,
     ) -> ChunkExtractionResult:
         eff_verifier = (verifier_mode or self.default_verifier_mode or "exact").strip().lower()
         verifier = QuoteProvenanceVerifier(mode=eff_verifier)
@@ -581,7 +614,11 @@ class StructuredLLMExtractorAdapter:
             )
 
         if live_caller is not None:
-            if budget is not None and not budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag):
+            # The call for the names is paid for now, so that facts are not lost for want of it later
+            asks_names = self.extraction_service is None and bool(shown_ontology(tbox, chunk)[0].all)
+            if budget is not None and not all(
+                budget.reserve(LLMStage.EXTRACTION, chunk.domain_tag) for _ in range(1 + asks_names)
+            ):
                 raise ExtractionBudgetExhaustedError(
                     f"LLM extraction budget exhausted before chunk '{chunk.chunk_id}'."
                 )
@@ -589,15 +626,20 @@ class StructuredLLMExtractorAdapter:
             # relation more often. The core relations join almost anything. There the names come last and only
             # as names: used for the facts, 70 of 218 were wrong instead of 54 of 211 (docs/scale_results.md).
             names_first = self.extraction_service is None and _joins_given_classes(tbox)
-            named = self._named_things(chunk, tbox, budget) if names_first else {}
+            named: dict[str, str] | None = {}
+            if names_first and (named := self._named_things(chunk, tbox)) is None:
+                raise ExtractionUnavailableError(f"No answer about the names of chunk '{chunk.chunk_id}'.")
             if named:
                 live_caller = partial(live_caller, named=named)
+            from_service = ""
             try:
                 payload = live_caller(chunk, tbox)
+                from_service = "\n".join(f"{n} | {tbox.resolve_class(c)}" for n, c in getattr(payload, "names", {}).items())
                 payload = _LLMStructuredExtractionPayload(
                     triples=[t if isinstance(t, _LLMStructuredTriple) else _LLMStructuredTriple.model_validate(t, from_attributes=True) for t in payload.triples]
                 )
                 self._quote_cited_lines(chunk, payload)
+                payload.triples = [t for t in payload.triples if not (cover.hides(t.subject) or cover.hides(t.object))]
                 breaker.record_success()
             except Exception as exc:
                 if not getattr(exc, "service_is_up", False):
@@ -694,7 +736,7 @@ class StructuredLLMExtractorAdapter:
                                     tbox.relations[pred].description if pred in tbox.relations else pred
                                 ),
                                 object=t.object,
-                                quote=v_out.matched_quote or t.evidence_quote,
+                                quote=cover(v_out.matched_quote or t.evidence_quote),
                                 title=_title_if_needed(t, v_out.matched_quote or t.evidence_quote),
                                 heading=t.heading,
                             )
@@ -811,8 +853,13 @@ class StructuredLLMExtractorAdapter:
                             source_locator=v_out.locator,
                         )
                     )
-            if not names_first:
-                named = self._named_things(chunk, tbox, budget)
+            if self.extraction_service is not None:
+                named = self._names_in(chunk, from_service, {c.lower(): c for c in tbox.classes})
+            elif not names_first:
+                named = self._named_things(chunk, tbox)
+                if named is None:
+                    named = {}
+                    logger.warning("No answer about the names of chunk '%s'. Its facts are kept.", chunk.chunk_id)
             of_facts = {e.surface_name.lower() for e in entities}
             entities.extend(
                 ExtractedEntityMention(surface_name=n, proposed_class=c, confidence=0.8)
@@ -858,8 +905,8 @@ class StructuredLLMExtractorAdapter:
 
         return base_result
 
-    def _local_text(self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None) -> str | None:
-        text, cut = self._local_chat(system_prompt, prompt, json_format)
+    def _local_text(self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, secrets: bool) -> str | None:
+        text, cut = self._local_chat(system_prompt, prompt, json_format, secrets=secrets)
         self.circuit_breaker.record_success()
         if cut and json_format is not None:
             return None  # half a JSON document is not an answer
@@ -871,18 +918,22 @@ class StructuredLLMExtractorAdapter:
         system_prompt: str = "",
         *,
         json_format: dict[str, Any] | str | None = None,
+        secrets: bool = False,
     ) -> str | None:
         """
         Shared live LLM text-generation primitive (Ollama / Gemini / OpenAI / Anthropic / Bedrock)
         used for optional grounded answer synthesis, LLM-assisted ontology induction, steward
         comment revision, and LLM text-to-OpenCypher. When `json_format` is set (`"json"` or a
         JSON Schema dict), grammar-constrained JSON output is enabled on providers that support it.
+
+        The model sees tags in place of personal data and secrets. In the answer, secrets stay tags. Only a
+        caller that has to find a quote in its source asks for `secrets`, and covers them again after that.
         """
         if not self.use_live_llm or self.circuit_breaker.state == "OPEN":
             return None
         try:
             if self.provider == "ollama":
-                return self._local_text(system_prompt, prompt, json_format)
+                return self._local_text(system_prompt, prompt, json_format, secrets)
             if self.provider in ("gemini", "auto") and self.api_key:
                 from google import genai
 
@@ -897,12 +948,12 @@ class StructuredLLMExtractorAdapter:
                     config=g_cfg,
                 )
                 self.circuit_breaker.record_success()
-                return restore((getattr(resp, "text", None) or "").strip()) or None
+                return restore((getattr(resp, "text", None) or "").strip(), secrets) or None
             if self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
-                return self._local_text(system_prompt, prompt, json_format)
+                return self._local_text(system_prompt, prompt, json_format, secrets)
             if self.provider == "bedrock" or (self.provider == "anthropic" and self.anthropic_key):
                 schema = json_format if isinstance(json_format, dict) and json_format else None
-                answer = self._ask_claude(prompt, system_prompt, schema)
+                answer = self._ask_claude(prompt, system_prompt, schema, secrets)
                 self.circuit_breaker.record_success()
                 return answer
         except Exception as exc:
