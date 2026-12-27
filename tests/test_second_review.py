@@ -215,6 +215,22 @@ def test_facts_stay_when_the_names_do_not_come() -> None:
     assert len(llm.extract_from_chunk(_chunk(), _tbox()).triples) == 1
 
 
+def test_an_answer_that_repeats_itself_is_stopped_early_and_its_names_are_kept() -> None:
+    limits: list[int] = []
+
+    class Loops(_Model):
+        def _ollama_chat(self, messages: Any, json_format: Any, limit: int, num_ctx: int) -> tuple[str, int, int, bool]:
+            text, used_in, _, _ = super()._ollama_chat(messages, json_format, limit, num_ctx)
+            if "name | kind" in messages[0]["content"]:
+                limits.append(limit)
+                return text + "\nrefund-api | System" * 200 + "\nrefund-", used_in, limit, True
+            return text, used_in, 10, False
+
+    out = Loops(names="refund-api | System\nAna Ruiz | Person", facts="refund-api | USES | ledger-db | 2", claim_checker=_Yes()).extract_from_chunk(_chunk(), _tbox())
+    assert limits == [600]
+    assert [e.surface_name for e in out.entities].count("refund-api") == 1 and "Ana Ruiz" in {e.surface_name for e in out.entities}
+
+
 def test_a_passage_is_not_begun_when_the_budget_cannot_pay_for_its_names() -> None:
     llm = _Model(facts="refund-api | USES | ledger-db | 2", claim_checker=_Yes())
     with pytest.raises(ExtractionBudgetExhaustedError):

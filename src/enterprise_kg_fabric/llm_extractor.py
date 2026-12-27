@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
+import inspect
 import logging
 import os
 import re
@@ -471,6 +472,8 @@ class StructuredLLMExtractorAdapter:
         )
 
     _MAX_NAME_WORDS = 12
+    # Room for about 60 names. A small model that reaches this has begun to repeat itself.
+    _MAX_NAMES_TOKENS = 600
     _call_ollama_structured = _call_openai_structured = _call_local_model
 
     def _claude_caller(self) -> ClaudeCaller:
@@ -501,7 +504,10 @@ class StructuredLLMExtractorAdapter:
         kinds = {c.lower(): c for c in shown_ontology(tbox, chunk)[0].all}
         if not kinds:
             return {}
-        raw = self.generate_text_sync(passage_text(chunk), system_for_names(tbox, chunk))
+        # A model of your own may override this method without the limit
+        takes_limit = "max_tokens" in inspect.signature(self.generate_text_sync).parameters
+        limit = {"max_tokens": self._MAX_NAMES_TOKENS} if takes_limit else {}
+        raw = self.generate_text_sync(passage_text(chunk), system_for_names(tbox, chunk), **limit)
         return None if raw is None else self._names_in(chunk, raw, kinds)
 
     def _names_in(self, chunk: VectorChunkRecord, lines: str, kinds: dict[str, str]) -> dict[str, str]:
@@ -905,8 +911,10 @@ class StructuredLLMExtractorAdapter:
 
         return base_result
 
-    def _local_text(self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, secrets: bool) -> str | None:
-        text, cut = self._local_chat(system_prompt, prompt, json_format, secrets=secrets)
+    def _local_text(
+        self, system_prompt: str, prompt: str, json_format: dict[str, Any] | str | None, secrets: bool, max_tokens: int
+    ) -> str | None:
+        text, cut = self._local_chat(system_prompt, prompt, json_format, max_tokens, secrets)
         self.circuit_breaker.record_success()
         if cut and json_format is not None:
             return None  # half a JSON document is not an answer
@@ -919,6 +927,7 @@ class StructuredLLMExtractorAdapter:
         *,
         json_format: dict[str, Any] | str | None = None,
         secrets: bool = False,
+        max_tokens: int = 0,
     ) -> str | None:
         """
         Shared live LLM text-generation primitive (Ollama / Gemini / OpenAI / Anthropic / Bedrock)
@@ -933,7 +942,7 @@ class StructuredLLMExtractorAdapter:
             return None
         try:
             if self.provider == "ollama":
-                return self._local_text(system_prompt, prompt, json_format, secrets)
+                return self._local_text(system_prompt, prompt, json_format, secrets, max_tokens)
             if self.provider in ("gemini", "auto") and self.api_key:
                 from google import genai
 
@@ -950,7 +959,7 @@ class StructuredLLMExtractorAdapter:
                 self.circuit_breaker.record_success()
                 return restore((getattr(resp, "text", None) or "").strip(), secrets) or None
             if self.provider in ("openai", "auto") and (self.openai_key or self.openai_base_url):
-                return self._local_text(system_prompt, prompt, json_format, secrets)
+                return self._local_text(system_prompt, prompt, json_format, secrets, max_tokens)
             if self.provider == "bedrock" or (self.provider == "anthropic" and self.anthropic_key):
                 schema = json_format if isinstance(json_format, dict) and json_format else None
                 answer = self._ask_claude(prompt, system_prompt, schema, secrets)
