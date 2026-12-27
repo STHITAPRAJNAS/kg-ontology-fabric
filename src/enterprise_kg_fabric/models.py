@@ -1183,10 +1183,22 @@ class SyncJobRecord(BaseModel):
     chunks_done: int = 0
     progress: str = Field(default="", description="What a running job does now, in words.")
     batches_done: int = 0
+    attempts_before_progress: int = Field(default=0, description="Tries that no longer count, because the job got on since.")
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     heartbeat_at: str | None = None
     completed_at: str | None = None
+
+    @property
+    def tries(self) -> int:
+        """Tries since the job last got on. `attempts` itself never goes back: it tells workers apart."""
+        return self.attempts - self.attempts_before_progress
+
+    def batch_done(self, chunks: int) -> None:
+        self.chunks_done += chunks
+        self.batches_done += 1
+        if chunks:
+            self.attempts_before_progress = max(0, self.attempts - 1)
 
 
 class EvalTestCase(BaseModel):

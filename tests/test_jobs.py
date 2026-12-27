@@ -200,6 +200,79 @@ async def test_a_job_that_kills_every_worker_ends_as_failed(monkeypatch: pytest.
     assert (await svc.get_sync_job_async(job.job_id)).status == FAILED
 
 
+class _Batches:
+    """Every batch reads two passages. After each one the worker may die, or the model may be down."""
+
+    def __init__(self, svc: EnterpriseKGOntologyService, batches: int, fail_before: tuple[int, ...] = ()) -> None:
+        self.left, self.fails, self.calls = batches, set(fail_before), 0
+        svc.ingestion.build_batch_chunks = 2
+        svc.ingestion._invoke_build = self  # type: ignore[method-assign]
+
+    async def __call__(self, **kw: Any) -> KGGraphBuildReport:
+        self.calls += 1
+        if self.calls in self.fails:
+            raise RuntimeError("model down")
+        self.left -= 1
+        n = 2 if self.left else 1
+        return _report(tenant_id=kw["tenant_id"], delta_chunks_attempted=n, delta_chunks_extracted=n)
+
+
+@pytest.mark.asyncio
+async def test_a_long_job_that_gets_on_survives_any_number_of_lost_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KG_FABRIC_JOB_WORKER", "external")
+    svc = _svc()
+    job = await svc.submit_async_build_job("a")
+    store, jobs = svc.vector_store, svc.ingestion.jobs
+    real = store.beat_sync_job
+    batches = _Batches(svc, batches=7)
+
+    async def dies_after_a_batch(j):
+        await real(j)
+        lost = await store.get_sync_job(j.job_id)
+        lost.heartbeat_at = "2020-01-01T00:00:00+00:00"
+        await store.finish_sync_job(lost, lost.attempts)
+        return False  # this process is gone and saves nothing more
+
+    monkeypatch.setattr(store, "beat_sync_job", dies_after_a_batch)
+    for n in range(1, 6):
+        assert await jobs.run_next()
+        await store.recover_lost_sync_jobs(1)
+        now = await store.get_sync_job(job.job_id)
+        assert (now.status, now.attempts, now.chunks_done) == (Q, n, 2 * n)
+    monkeypatch.setattr(store, "beat_sync_job", real)
+    assert await jobs.run_next()
+    done = await store.get_sync_job(job.job_id)
+    assert (done.status, done.attempts, done.chunks_done, batches.left) == (DONE, 6, 13, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_got_on_and_then_kills_every_worker_still_ends_as_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KG_FABRIC_JOB_WORKER", "external")
+    svc = _svc()
+    job = await svc.submit_async_build_job("a")
+    store = svc.vector_store
+    got = await store.claim_sync_job("w", ["build"])
+    got.batch_done(200)
+    assert got.tries == 1, "the try that got on counts as the first one"
+    for _ in range(js.MAX_ATTEMPTS):
+        assert got is not None
+        got.heartbeat_at = "2020-01-01T00:00:00+00:00"
+        await store.finish_sync_job(got, got.attempts)
+        await store.recover_lost_sync_jobs(1)
+        got = await store.claim_sync_job("w", ["build"])
+    assert got is None and (await svc.get_sync_job_async(job.job_id)).status == FAILED
+
+
+@pytest.mark.asyncio
+async def test_errors_far_apart_do_not_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(js, "RETRY_WAIT_SEC", 0.0)
+    svc = _svc()
+    _Batches(svc, batches=6, fail_before=(2, 4, 6, 8))
+    job = await svc.submit_async_build_job("a", if_busy="queue")
+    done = await _until(svc, job.job_id, DONE, FAILED)
+    assert (done.status, done.attempts, done.chunks_done) == (DONE, 5, 11)
+
+
 @pytest.mark.asyncio
 async def test_a_slow_worker_stops_when_its_job_was_given_away() -> None:
     svc = _svc()

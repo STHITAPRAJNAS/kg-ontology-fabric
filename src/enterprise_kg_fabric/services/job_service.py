@@ -9,7 +9,8 @@ A job is stored with everything needed to run it, so any process can pick it up:
 
 One tenant has at most one RUNNING job, which the database enforces. A worker proves it is alive with
 heartbeats. When they stop, the job goes back to the queue, and the `attempts` counter keeps the old
-worker from writing over the new one if it was only slow.
+worker from writing over the new one if it was only slow. A job may fail or lose its worker three times
+in a row. A finished batch starts that count again, so a build of many hours outlives many restarts.
 """
 from __future__ import annotations
 
@@ -261,8 +262,8 @@ class JobService:
         except Exception as exc:
             logger.warning("Job %s (%s, tenant %s) failed on try %d: %s", job.job_id, job.kind, job.tenant_id, job.attempts, exc)
             job.error = str(exc) or type(exc).__name__
-            if job.retry_on_error and job.attempts < MAX_ATTEMPTS:
-                job.status, job.run_after = SyncJobStatus.QUEUED, _later(RETRY_WAIT_SEC * 2 ** (job.attempts - 1))
+            if job.retry_on_error and job.tries < MAX_ATTEMPTS:
+                job.status, job.run_after = SyncJobStatus.QUEUED, _later(RETRY_WAIT_SEC * 2 ** (job.tries - 1))
             else:
                 job.status, job.completed_at = SyncJobStatus.FAILED, utc_now_iso()
         finally:
@@ -314,8 +315,7 @@ class JobService:
             report = await self.ing._invoke_build(
                 tenant_id=job.tenant_id, incremental=True, refresh_communities=False, max_chunks=size, **params
             )
-            job.chunks_done += report.delta_chunks_extracted
-            job.batches_done += 1
+            job.batch_done(report.delta_chunks_extracted)
             job.llm_calls_used = used_before + (budget.snapshot()["total_used"] if budget else 0)
             if not await self.store.beat_sync_job(job):
                 raise _JobLostError

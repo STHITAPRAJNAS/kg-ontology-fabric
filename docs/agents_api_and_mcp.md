@@ -60,7 +60,7 @@ Approving a concept, settling a disagreement and accepting a held fact are decis
 Builds, topic clusters and source syncs run as jobs in a PostgreSQL queue.
 
 - One job of a tenant runs at a time. Others wait (`if_busy: "queue"`) or are refused (`"refuse"`).
-- If a worker dies, another one takes the job over. A job that fails is tried up to three times.
+- If a worker dies, another one takes the job over. A job is given up after three tries in a row in which it did not finish a single batch. A batch is 200 passages for each model call that may run at the same time, 2,000 at most (`KG_FABRIC_BUILD_BATCH_CHUNKS`). A long build can therefore outlive any number of restarts.
 - Follow a job with `GET /v1/jobs/{id}` or `get_job`.
 - By default the web server runs the jobs itself. For production, set `KG_FABRIC_JOB_WORKER=external` on the web servers and run `kg-fabric worker`. See `deploy/eks/deployment-worker.yaml`.
 

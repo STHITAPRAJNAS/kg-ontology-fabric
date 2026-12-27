@@ -351,7 +351,7 @@ def is_job_heartbeat_stale(job: SyncJobRecord, stale_timeout_sec: float = 45.0) 
         return False
 
 
-MAX_JOB_ATTEMPTS = 3
+MAX_JOB_ATTEMPTS = 3  # in a row, without a finished batch in between
 
 
 def same_job(a: SyncJobRecord, b: SyncJobRecord) -> bool:
@@ -377,7 +377,7 @@ def is_job_lost(job: SyncJobRecord, stale_timeout_sec: float) -> bool:
 
 def settle_lost_job(job: SyncJobRecord) -> None:
     job.error = "Worker heartbeat expired / interrupted by process restart"
-    if job.resumable and job.attempts < MAX_JOB_ATTEMPTS:
+    if job.resumable and job.tries < MAX_JOB_ATTEMPTS:
         job.status, job.run_after = SyncJobStatus.QUEUED, utc_now_iso()
     else:
         job.status, job.completed_at = SyncJobStatus.FAILED, utc_now_iso()
