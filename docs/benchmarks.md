@@ -100,7 +100,8 @@ In the HotpotQA test the graph was built only from the articles that belong to t
 | Usual time of an answer | 350 ms | 510 ms | |
 
 - **The first try made search worse:** 78.5% instead of 86.5% on all 470 questions. Common words such as "model" or "customer" are names in a large graph, and a passage about each of them was placed before the best results. That is fixed, and a test keeps it so.
-- **About half of the graph's facts are right.** Two judges, who did not know where the facts came from, found 52 and 53 of 100 random facts true. The kinds "part of", "kind of" and "responsible for" are good (30 of 34). "Has value" is not (2 of 17).
+- **Between half and three quarters of the facts are right,** with this small model. Two judges found 52 and 53 of 100 random facts of this graph true. On 60 other passages, two other judges found 72% and 73% of 397 true. The two judges of a pair agree on 94 to 96 of 100 facts, but pairs differ from each other, so read these numbers as a range.
+- **Not all kinds are equally good.** In the 60 passages, "member of" and "causes" were mostly right, and "carried out" was right in half of the cases, often because the text only plans the work.
 - **So for plain document search, build the graph for tables, definitions and links between things, not for a better hit rate.**
 
 ## Names and facts from public texts: a loss, a fix and a win

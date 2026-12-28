@@ -99,6 +99,17 @@ All are fixed, and each has a test.
 - **Graph names pushed the right passages down.** See [Benchmarks](./benchmarks.md#where-the-graph-helps).
 - **Known limit:** facts are stored once per batch, so a lost worker costs the model calls of its current batch.
 
+### Tried and left out: a rule for "has value" (2026-12-28)
+
+"Has value" is the most frequent relation (1,182 of 7,379 facts), and the model also uses it for contacts, headings and explanations. A rule that accepts only settings (`key: value`) and measured amounts was tuned on 158 judged facts and then checked once on 100 fresh ones.
+
+| 100 fresh facts, mean of two judges | Without the rule | With the rule |
+|---|---|---|
+| Right among the accepted | 60% | 81% |
+| Right facts in the graph | about 60 | about 21, and 2 or 3 as a limit |
+
+It held back 37 right facts for 33 wrong ones, so it was not built in. Another wording of the relation for the model did not help either (67% and 70% of all facts right, instead of 72% and 73%).
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.
