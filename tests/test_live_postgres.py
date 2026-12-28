@@ -574,3 +574,18 @@ async def test_keyword_weights_know_the_words_of_the_shared_tenant() -> None:
         await st._lexical_plan("a", "refund", include_shared=True)
         async with st._scoped_conn("*") as conn:
             assert await conn.fetchval("SELECT max(updated_at) FROM kg_search_stats") == first, "not counted again for every question"
+
+
+@pytest.mark.asyncio
+async def test_servers_that_start_together_do_not_block_each_other() -> None:
+    import asyncio
+
+    async with _Db() as db:
+        for _ in range(3):  # on an empty database, and on one that is set up
+            stores = [
+                PostgresPgVectorStoreAdapter(dsn=_dsn(db.name), embedding_provider=SemanticFeatureHashEmbeddingProvider(default_dim=64), canonical_dim=64)
+                for _ in range(4)
+            ]
+            db.stores += stores
+            found = await asyncio.gather(*(st.list_registered_kbs(tenant_id="t") for st in stores for _ in range(3)))
+            assert found == [[]] * 12

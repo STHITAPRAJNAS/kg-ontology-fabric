@@ -1,6 +1,6 @@
 # Benchmarks: How We Tested, and Against Whom
 
-Last changed on 2026-12-26. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
+Last changed on 2026-12-28. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
 
 ## Results at a glance
 
@@ -88,7 +88,20 @@ These tests compare this project with itself, with and without the graph.
 | All tables for a question that needs several, with the join (502 questions, 113 tables) | 31.4% | **91.0%** |
 | Both articles for a HotpotQA question in the first five (60 questions, 2.1 million passages) | 6.7% | **31.7%** |
 
-In the HotpotQA test the graph was built only from the articles that belong to the 60 questions, right and misleading ones. That helps the graph. **Whether it helps to find company documents is not measured yet.** That run comes next.
+In the HotpotQA test the graph was built only from the articles that belong to the 60 questions, right and misleading ones. That helps the graph.
+
+**For finding company documents, the gain is small and not proven.** These are the 5,722 documents and 470 questions of EnterpriseRAG-Bench, asked over MCP. The graph was built by `qwen3:8b` from the passages that a budget of LLM calls allowed (202 pages, 7,379 facts).
+
+| 235 questions that no choice was made on | Without the graph | With the graph | Difference (95%) |
+|---|---|---|---|
+| Right documents in the first five | 85.4% | 87.0% | +1.6 points (-0.5 to +3.9) |
+| Right documents in the whole answer | 88.1% | 89.7% | +1.6 points (-0.2 to +3.5) |
+| Facts of the expected answer in it | 27.2% | 26.9% | -0.3 points (-1.5 to +0.8) |
+| Usual time of an answer | 350 ms | 510 ms | |
+
+- **The first try made search worse:** 78.5% instead of 86.5% on all 470 questions. Common words such as "model" or "customer" are names in a large graph, and a passage about each of them was placed before the best results. That is fixed, and a test keeps it so.
+- **About half of the graph's facts are right.** Two judges, who did not know where the facts came from, found 52 and 53 of 100 random facts true. The kinds "part of", "kind of" and "responsible for" are good (30 of 34). "Has value" is not (2 of 17).
+- **So for plain document search, build the graph for tables, definitions and links between things, not for a better hit rate.**
 
 ## Names and facts from public texts: a loss, a fix and a win
 

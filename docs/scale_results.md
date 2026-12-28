@@ -92,6 +92,13 @@ All are fixed, and each has a test.
 | Reversed facts accepted by qwen3:8b | 24 to 32 of 43 | 0 of 43 |
 | Ollama cut long prompts | no error | refused, logged, counted |
 
+### Found by the build on 5,722 documents (2026-12-28)
+
+- **A long build was given up after three lost workers,** even when it had got on in between. Now only three tries in a row without progress end it. The build then survived hard stops, a crash of the computer and a move of the model to another machine.
+- **Servers that started at the same moment blocked each other** while they created the search index. They take turns now.
+- **Graph names pushed the right passages down.** See [Benchmarks](./benchmarks.md#where-the-graph-helps).
+- **Known limit:** facts are stored once per batch, so a lost worker costs the model calls of its current batch.
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.

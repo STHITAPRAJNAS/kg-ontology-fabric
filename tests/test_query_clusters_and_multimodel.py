@@ -862,3 +862,28 @@ async def test_standalone_cli_env_multi_model_router_and_rest_mcp_parity(
     await svc.close()
 
 
+def _ranked(texts: list[str]) -> list:
+    from enterprise_kg_fabric.models import RetrievedChunkContext
+
+    out = []
+    for n, text in enumerate(texts):
+        kw = {"chunk_id": f"c{n}", "kb_id": "k", "doc_id": f"d{n}", "text": text, "domain_tag": "general", "rrf_score": 0.09 - 0.002 * n}
+        out.append(RetrievedChunkContext(**{k: v for k, v in kw.items() if k in RetrievedChunkContext.model_fields}))
+    return out
+
+
+def test_common_words_that_are_names_in_the_graph_do_not_push_the_best_passage_down() -> None:
+    from enterprise_kg_fabric.adaptive_router import PluggableCrossEncoderReranker
+
+    names = ["model", "error", "customer", "limit", "status", "owner"]
+    chunks = _ranked(["The refund window closes after ninety days"] + [f"filler {w} number{n}" for n, w in enumerate(["alpha", "beta", "gamma"])] + [f"about the {w} thing{w}" for w in names])
+    top = PluggableCrossEncoderReranker().rerank_chunks("when does the refund window close for a customer", chunks, top_k=6, seed_entity_names=names)
+    assert top[0].chunk_id == "c0" and len(top) == 6
+
+
+def test_each_thing_that_is_compared_still_gets_a_passage() -> None:
+    from enterprise_kg_fabric.adaptive_router import PluggableCrossEncoderReranker
+
+    chunks = _ranked([f"payment-router detail number{n} word{n}" for n in range(6)] + ["the ledger-db keeps balances"])
+    top = PluggableCrossEncoderReranker().rerank_chunks("compare payment-router and ledger-db", chunks, top_k=4, seed_entity_names=["payment-router", "ledger-db"])
+    assert len(top) == 4 and any("ledger-db" in c.text for c in top)

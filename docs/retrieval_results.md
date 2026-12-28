@@ -124,7 +124,7 @@ Measured over MCP (`get_context`) with 5,722 documents and 470 questions. A loca
 
 ## Not measured
 
-- **Whether the graph helps on documents.** That needs an LLM to extract the facts, and the run on this data is not finished. A [published study](https://arxiv.org/abs/2607.26497) on the same benchmark found graph methods below BM25 at every size where it could compare them. Read a claim of a gain with that in mind.
+- **Whether the graph helps on documents.** On 235 unseen questions it found 1.6 points more of the right documents, which may be chance (see [Benchmarks](./benchmarks.md#where-the-graph-helps)). A [published study](https://arxiv.org/abs/2607.26497) on the same benchmark found graph methods below BM25 at every size where it could compare them.
 - Real Confluence or SharePoint sites, questions from real users, and answers written by a model.
 
 ## Run it yourself

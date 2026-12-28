@@ -36,6 +36,7 @@ CHARS_PER_TOKEN = 4
 CATALOG_DOMAIN = "data_catalog"
 MAX_MATCHING_TABLES = 5
 TABLE_SHARE = 0.3  # of the pack, so that tables do not push out the text
+MAX_FACTS = 8  # The best ones. More of them take the room of the passages that hold the answer
 ONLY_TABLES = "only_tables"  # no text is about it, but a table fits
 _TABLE_PAGE = re.compile(r"\bTable (\S+)$")
 
@@ -189,6 +190,10 @@ class ContextService:
         if pack.tables and not pack.answerable:
             pack.answerable, pack.reason = True, ONLY_TABLES
         pack.ontology = terms
+        if req.depth != "wide":
+            facts = [e for e in evidence if e.kind == "graph_fact"]
+            evidence = [e for e in evidence if e.kind != "graph_fact" or e in facts[:MAX_FACTS]]
+            pack.left_out += max(0, len(facts) - MAX_FACTS)
         self._fill(pack, await self._read_on(tenant, acls, req, evidence) if pack.answerable else evidence, req.max_tokens)
         return pack
 

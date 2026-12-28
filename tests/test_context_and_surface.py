@@ -287,3 +287,21 @@ async def test_get_context_never_calls_a_model() -> None:
     assert asked == []
     await svc.query_graph_rag(GraphRAGQueryRequest(tenant_id="a", query="How many teams own a service?", use_adaptive_routing=True))
     assert asked  # the same question through the older call does ask, so this test can fail
+
+
+@pytest.mark.asyncio
+async def test_many_facts_do_not_take_the_room_of_the_passages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from enterprise_kg_fabric.services.context_service import MAX_FACTS, ContextService
+
+    real = ContextService._judge
+
+    def with_many(self, query, resp, also_named=()):
+        found = real(self, query, resp, also_named)
+        fact = next(e for e in found if e.kind == "graph_fact")
+        return [*(fact.model_copy(update={"text": f"settlement-engine DEPENDS_ON queue-{i}"}) for i in range(20)), *found]
+
+    monkeypatch.setattr(ContextService, "_judge", with_many)
+    svc, q = await _service(False), "What does settlement-engine depend on?"
+    p = await _ctx(svc, q)
+    assert sum(i.kind == "fact" for i in p.items) == MAX_FACTS and p.left_out >= 12
+    assert sum(i.kind == "fact" for i in (await _ctx(svc, q, depth="wide")).items) > MAX_FACTS, "who asks for more gets more"

@@ -520,6 +520,27 @@ class PluggableCrossEncoderReranker:
     def _tokenize(text: str) -> set[str]:
         return set(re.findall(r"[a-z0-9_\-\.]{2,}", text.lower()))
 
+    @staticmethod
+    def _cover_all(
+        selected: list[int], remaining: set[int], names: Sequence[str], texts: list[str], scores: list[float], limit: int
+    ) -> list[int]:
+        """
+        A question that compares several things gets a passage about each. Such a passage takes a place at the
+        end of the list, never at its head: a large graph has a name for almost every word of a question.
+        """
+        if len(names) < 2:
+            return selected
+        added: list[int] = []
+        for name in names:
+            if len(added) >= max(1, limit // 4):
+                break
+            word = re.compile(rf"(?<!\w){re.escape(name.lower().strip())}(?!\w)")
+            if len(name.strip()) < 3 or any(word.search(texts[i]) for i in (*selected, *added)):
+                continue
+            if matching := [i for i in remaining if i not in added and word.search(texts[i])]:
+                added.append(max(matching, key=lambda i: scores[i]))
+        return [*selected[: limit - len(added)], *added]
+
     def rerank_chunks(
         self,
         query: str,
@@ -566,21 +587,7 @@ class PluggableCrossEncoderReranker:
             selected: list[int] = []
             remaining = set(range(len(chunks)))
 
-            # Phase 1: Multi-Entity Seed Coverage Guarantee (for comparative / multi-entity queries)
-            if seed_entity_names and len(seed_entity_names) >= 2:
-                for seed_name in seed_entity_names:
-                    if len(selected) >= limit or not remaining:
-                        break
-                    s_low = seed_name.lower().strip()
-                    if len(s_low) < 3:
-                        continue
-                    matching = [i for i in remaining if s_low in chunks[i].text.lower()]
-                    if matching:
-                        best_i = max(matching, key=lambda i: raw_scores[i])
-                        selected.append(best_i)
-                        remaining.remove(best_i)
-
-            # Phase 2: Maximal Marginal Relevance (MMR) greedy selection
+            # Maximal Marginal Relevance (MMR) greedy selection
             lam = self.mmr_lambda
             # Highest word overlap with anything selected so far. Only the newest pick can raise it.
             closest = [0.0] * len(chunks)
@@ -591,8 +598,6 @@ class PluggableCrossEncoderReranker:
                     shared = len(token_sets[i] & new)
                     closest[i] = max(closest[i], shared / max(1, len(token_sets[i]) + len(new) - shared))
 
-            for s_idx in selected:
-                _compare_with(s_idx)
             while len(selected) < limit and remaining:
                 if not selected:
                     best_i = max(remaining, key=lambda i: raw_scores[i])
@@ -602,7 +607,7 @@ class PluggableCrossEncoderReranker:
                 remaining.remove(best_i)
                 if len(selected) < limit:
                     _compare_with(best_i)
-            order = selected
+            order = self._cover_all(selected, remaining, seed_entity_names or (), [c.text.lower() for c in chunks], raw_scores, limit)
 
         result: list[RetrievedChunkContext] = []
         for idx in order:

@@ -3212,6 +3212,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             else:
                 self.dsn_aliases = {}
         self._pool: Any = None
+        self._pool_lock = asyncio.Lock()
         self._alias_pools: dict[str, Any] = {}
         self._advisory_lock_conns: dict[int, Any] = {}
         self.write_parallel = max(1, min(16, int(os.getenv("KG_FABRIC_WRITE_PARALLEL", "4"))))
@@ -3254,20 +3255,33 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 yield conn
 
     async def _get_pool(self) -> Any:
-        if self._pool is None:
-            import asyncpg
+        if self._pool is not None:
+            return self._pool
+        async with self._pool_lock:  # the first requests come together, and only one of them sets up
+            if self._pool is None:
+                import asyncpg
 
-            self._pool = await asyncpg.create_pool(dsn=self.dsn, min_size=1, max_size=10)
-            if self.auto_init_schema:
-                async with self._pool.acquire() as conn:
+                pool = await asyncpg.create_pool(dsn=self.dsn, min_size=1, max_size=10)
+                if self.auto_init_schema:
                     try:
-                        await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
-                        await self._ensure_bm25_index(conn)
+                        async with pool.acquire() as conn:
+                            await self._create_schema(conn)
                     except Exception as exc:
                         # Non-superuser runtime roles (`NOBYPASSRLS`) rely on pre-migrated schema
                         if "InsufficientPrivilege" not in type(exc).__name__ and "permission denied" not in str(exc).lower():
+                            await pool.close()
                             raise
+                self._pool = pool
         return self._pool
+
+    async def _create_schema(self, conn: Any) -> None:
+        """Servers and workers often start together. They take turns, or their index and extension locks cross."""
+        await conn.execute("SELECT pg_advisory_lock(hashtextextended('kg_schema', 0))", timeout=None)
+        try:
+            await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
+            await self._ensure_bm25_index(conn)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(hashtextextended('kg_schema', 0))")
 
     @asynccontextmanager
     async def _scoped_conn(self, tenant_id: str | None = "*") -> AsyncIterator[Any]:
@@ -3307,8 +3321,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         """Idempotently applies schema tables, `acl_groups` column, RLS policies, and optional `NOBYPASSRLS` role."""
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(get_production_pgvector_ddl(self.canonical_dim))
-            await self._ensure_bm25_index(conn)
+            await self._create_schema(conn)
             if app_role_name:
                 await conn.execute(get_rls_app_role_ddl(app_role_name, app_role_password))
 
