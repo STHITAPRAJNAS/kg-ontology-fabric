@@ -110,7 +110,7 @@ All are fixed, and each has a test.
 
 It held back 37 right facts for 33 wrong ones, so it was not built in. Another wording of the relation for the model did not help either (67% and 70% of all facts right, instead of 72% and 73%).
 
-### Three local models on the same passages (2026-12-28)
+### Local models on the same passages (2026-12-28)
 
 Is the model or the code the limit for the quality of the graph? The same code read the same 60 passages of EnterpriseRAG-Bench with three models, each doing all steps (reading and claim checking). The facts of all three were mixed, without model names, and judged blind by two independent judges. The judges agree on 95% of the 1,281 facts.
 
@@ -125,8 +125,23 @@ Is the model or the code the limit for the quality of the graph? The same code r
 - **`qwen2.5:32b` against `qwen3:8b`:** 18 points more facts right (95% interval over passages: 12 to 24) and 1.15 to 1.68 times as many right facts.
 - **`qwen3-coder:30b` against `qwen3:8b`:** no difference in the share of right facts (-6 to +6 points), but 1.36 to 1.98 times as many right facts, and more wrong ones too.
 - "Has value" was right in 71%, 55% and 95% of the cases, and "carried out" in 66%, 60% and 89%. The better model does what the rule above could not.
-- For a graph built with a local model, use `qwen2.5:32b` if its speed is acceptable. The default stays `qwen3:8b`, which fits on a small graphics card.
 - **Limits:** 60 passages of one made-up company, one run per model, judges that are language models too. Neither Claude Sonnet nor the effect of better facts on retrieval was tested.
+
+**A second round with `qwen3.8:27b`.** Same passages, same code. Its facts were mixed with those of two models of the first round and judged by two new judges, who agree on 98% of the 1,156 facts.
+
+| | `qwen3:8b` | `qwen2.5:32b` | `qwen3.8:27b` |
+|---|---|---|---|
+| Facts accepted | 397 | 433 | 537 |
+| Of these right (judge A / judge B) | 69.0% / 69.5% | 87.1% / 88.9% | **96.6% / 96.6%** |
+| Right facts, mean of both judges | 275 | 381 | **519** |
+| Wrong facts, mean of both judges | 122 | 52 | **18** |
+| Time for the 60 passages on a Mac Studio | **73 min** | 128 min | 83 min |
+
+- Against `qwen3:8b` that is 27 points more facts right (95% interval over passages: 21 to 34) and 1.5 to 2.3 times as many right facts.
+- **Best local choice so far: `qwen3.8:27b`** (18 GB). The default stays `qwen3:8b`, which fits on a small graphics card.
+- It is strict with plans and acceptance criteria, as the rules ask. It was not counted how many right facts it held back.
+- In 8 of the 60 passages an answer reached the length limit, so facts at the end of these answers are missing.
+- Requests at the same time did not make it faster in Ollama 0.40 (about 19 tokens a second with one or four). `qwen3:8b` doubles its speed with four.
 
 The test waited up to 900 seconds for an answer (`KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC`; the default is 120). To repeat it: `examples/competitors/real_pages.py --model ...`, then `examples/competitors/blind_judge.py`.
 
