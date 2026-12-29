@@ -45,7 +45,7 @@ def read_questions(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-async def score_context(svc: Any, tenant_id: str, questions: list[dict[str, Any]], max_tokens: int = 2000) -> dict[str, Any]:
+async def score_context(svc: Any, tenant_id: str, questions: list[dict[str, Any]], max_tokens: int = 6000) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for q in questions:
         t0 = time.perf_counter()

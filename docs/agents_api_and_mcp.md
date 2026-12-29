@@ -7,7 +7,7 @@ This service builds and serves context. It writes no answer and runs no query on
 REST `POST /v1/context`, MCP tool `get_context`.
 
 ```json
-{"tenant_id": "acme", "query": "When is the wire cutoff?", "max_tokens": 2000, "depth": "focused"}
+{"tenant_id": "acme", "query": "When is the wire cutoff?", "max_tokens": 6000, "depth": "focused"}
 ```
 
 The reply holds, for this caller's permissions only:
@@ -19,7 +19,17 @@ The reply holds, for this caller's permissions only:
 | `conflicts` | Two teams define this differently, with both quotes |
 | `tables` | Tables that hold the data: name, address, columns. Your agent runs the query |
 | `ontology` | Classes and relations in the question, with their rules |
+| `hint` | Filled when more passages fit the question than the pack could hold |
 | `text` | All of this as Markdown, ready for a prompt |
+
+**`max_tokens` decides how much of the answer arrives.** The default is 6,000. Take 12,000 or more when the answer is likely spread over several documents or teams, or when `hint` is filled and a part is missing:
+
+| Facts of the expected answer that are in the pack | 2,000 | 6,000 | 12,000 |
+|---|---|---|---|
+| Questions that need one knowledge base | 64% | **86%** | not measured |
+| Questions that need several | 35% | **59%** | **69%** |
+
+[How this was measured](./scale_results.md#how-much-of-the-answer-reaches-the-agent-2026-12-29).
 
 `depth: "wide"` adds related facts and passages. `include_drafts: false` leaves out concepts that no steward approved. No LLM is called.
 

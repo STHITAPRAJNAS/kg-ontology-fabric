@@ -174,13 +174,29 @@ Source tables have vectors only. Now the 40 nearest passages of each chosen KB a
 | Right documents in the first 5 passages | 52.2% | 55.5% | **70.6%** | 74.4% |
 | The same, questions that need several KBs | 49.7% | 61.1% | **72.9%** | 75.3% |
 | Right documents in the pack | 54.8% | 59.9% | **72.0%** | 75.9% |
-| Expected facts in the pack | 14.4% | 16.1% | **20.3%** | 20.3% |
+| Expected facts in the pack, by their words (far too strict, see below) | 14.4% | 16.1% | **20.3%** | 20.3% |
 | Median time | 313 ms | 564 ms | 547 ms | 1,575 ms |
 
 - Now against before, both with 16 KBs: +18 points for the first five (+13 to +24) and +6 points for the facts (+3 to +9).
 - Searching all 70 finds 4 points more documents than 16 (0.5 to 7) and no more facts, and takes three times as long.
 - On the development half, the app's own full index, which does store the text, found 70% and 80% of the right documents (several KBs, one KB), against 65% and 74% for source tables with 16 KBs.
-- **Limits:** one made-up company, one small embedding model (`bge-small-en-v1.5`), one PC without its graphics card. Only one fifth of the expected facts reach the agent. That is the next thing to improve.
+- **Limits:** one made-up company, one small embedding model (`bge-small-en-v1.5`), one PC without its graphics card.
+
+### How much of the answer reaches the agent (2026-12-29)
+
+An earlier version of this page said that one fifth of the expected facts reach the agent. **That was an error of the check, which looks for the words of a fact.** Even in the complete documents that hold the answer, it finds only 24% (one KB) and 34% (several KBs) of the facts.
+
+So the packs were judged by meaning. `qwen3.8:27b` read each pack and decided for each expected fact whether the pack holds it. 100 questions of the development half: 44 that need several KBs, 56 that need one. Same 70 source tables, 16 searched.
+
+| Facts held | 2,000 tokens | 6,000 tokens | 12,000 tokens |
+|---|---|---|---|
+| Questions that need one KB (209 facts) | 64% | **86%** (+22, 95% interval +9 to +35) | not measured |
+| Questions that need several KBs (553 facts) | 35% | **59%** (+25, +18 to +32) | **69%** (+9 more, +5 to +14) |
+| Questions with every fact in the pack: one KB / several KBs | 62% / 9% | 79% / 30% | – / 41% |
+
+- **So the default size went from 2,000 to 6,000 tokens,** and a pack now says when more passages fit than it could hold.
+- **How far to trust the judge:** two independent judges (Claude) read 151 of its decisions blind. They agree with it on 90% and 91%, and with each other on 150. Its errors go both ways (8 facts too many, 6 or 7 too few). In packs made for another question it still saw 8 of 99 facts.
+- **Tried without gain,** in a simulation on the same questions: 18 other ways to fill the pack (more documents with fewer passages each, passages cut to the best sentences, and others), and a search for each part of the question. Reading on in the two best documents stayed best.
 
 ## Claim checking with real models
 

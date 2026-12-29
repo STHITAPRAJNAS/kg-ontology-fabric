@@ -205,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ev.add_argument("--tenant", required=True, help="Tenant ID")
     p_ev.add_argument("--questions", required=True, help='JSON lines: {"q": ..., "answer": ... or null, "page": optional, "groups": optional}')
-    p_ev.add_argument("--max-tokens", type=int, default=2000)
+    p_ev.add_argument("--max-tokens", type=int, default=6000)
     p_ev.add_argument("--out", default="", help="Write every question with its result to this JSON file")
     p_ev.add_argument("--baseline", default="", help="Result of an earlier run (its --out file). Exit code 2 if this run is worse")
     p_ev.add_argument("--max-drop", type=float, default=0.0, help="Percentage points the share of right results may fall (default: 0)")

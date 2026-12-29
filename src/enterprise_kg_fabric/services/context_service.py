@@ -44,7 +44,10 @@ _TABLE_PAGE = re.compile(r"\bTable (\S+)$")
 class ContextRequest(BaseModel):
     tenant_id: str = "enterprise_default"
     query: str = Field(min_length=1, max_length=4000)
-    max_tokens: int = Field(default=2000, ge=200, le=32000, description="Upper limit for the text of the pack.")
+    max_tokens: int = Field(
+        default=6000, ge=200, le=32000,
+        description="Upper limit for the text of the pack. Take 12000 or more when the answer is likely spread over several documents or teams.",
+    )
     depth: Literal["focused", "wide"] = Field(
         default="focused",
         description="focused: stop at the concept that answers the question. wide: also add related facts and passages.",
@@ -117,6 +120,7 @@ class ContextPack(BaseModel):
     ontology: list[OntologyTerm] = Field(default_factory=list)
     knowledge_bases: list[str] = Field(default_factory=list)
     left_out: int = Field(default=0, description="Items dropped to stay under max_tokens.")
+    hint: str = Field(default="", description="What to do if the pack does not hold the whole answer.")
     approx_tokens: int = 0
     text: str = Field(default="", description="The same pack as Markdown, ready for a prompt.")
 
@@ -398,6 +402,7 @@ class ContextService:
         kinds: dict[str, Any] = {"concept": "definition", "graph_fact": "fact", "community": "theme", "chunk": "passage"}
         order = {"concept": 0, "graph_fact": 1, "community": 2, "chunk": 3}
         seen: set[str] = set()
+        passages_left_out = 0
         pack.text = render_pack(pack)
         for e in sorted(evidence, key=lambda x: order[x.kind]):
             body = " ".join(e.text.split()) if e.kind != "chunk" else e.text.strip()
@@ -417,9 +422,16 @@ class ContextService:
                 else:
                     pack.items.pop()
                     pack.left_out += 1
+                    passages_left_out += e.kind == "chunk"
                 continue
             pack.text = text
         pack.knowledge_bases = sorted({s.kb_id for i in pack.items for s in i.sources if s.kb_id})
+        documents = {(s.kb_id, s.page_id) for i in pack.items if i.kind == "passage" for s in i.sources[:1]}
+        if passages_left_out and len(documents) > 1:
+            pack.hint = (
+                f"{passages_left_out} more passages fit the question and did not fit into max_tokens={max_tokens}. "
+                "If a part of the answer is missing, ask again with a higher max_tokens."
+            )
         pack.approx_tokens = (len(pack.text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 

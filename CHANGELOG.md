@@ -10,6 +10,7 @@ Measured on 70 KBs: [`docs/scale_results.md`](docs/scale_results.md#many-knowled
 - The words of a question now count in source tables, among the nearest passages of each. Their text is read for the question and not stored. `KG_FABRIC_SOURCE_KEYWORD_POOL`, default 40.
 - `POST /v1/discover` and MCP `discover_knowledge` say why a KB fits: `topic` and `matched_terms`.
 - New table `kg_kb_profiles` with hashes and counts, no text.
+- **Changed:** `get_context` returns up to 6,000 tokens by default, before 2,000. With 2,000, a third of the expected facts was missing for simple questions and two thirds for those that need several knowledge bases. Set `max_tokens` to keep the old size. The new field `hint` says when more passages fit.
 
 ### Added: wait time for local models (2026-12-28)
 - `KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC` sets how long one answer of a local model may take. It was fixed at 120 seconds, which can be too short for a 30b model on one machine.
