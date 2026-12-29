@@ -110,6 +110,26 @@ All are fixed, and each has a test.
 
 It held back 37 right facts for 33 wrong ones, so it was not built in. Another wording of the relation for the model did not help either (67% and 70% of all facts right, instead of 72% and 73%).
 
+### Three local models on the same passages (2026-12-28)
+
+Is the model or the code the limit for the quality of the graph? The same code read the same 60 passages of EnterpriseRAG-Bench with three models, each doing all steps (reading and claim checking). The facts of all three were mixed, without model names, and judged blind by two independent judges. The judges agree on 95% of the 1,281 facts.
+
+| | `qwen3:8b` | `qwen3-coder:30b` | `qwen2.5:32b` |
+|---|---|---|---|
+| Facts accepted | 397 | 647 | 433 |
+| Of these right (judge A / judge B) | 70.0% / 69.5% | 68.9% / 70.9% | **87.5% / 88.0%** |
+| Right facts, mean of both judges | 277 | **452.5** | 380 |
+| Wrong facts, mean of both judges | 120 | 194.5 | **53** |
+| Time for the 60 passages on a Mac Studio | 73 min | **29 min** | 128 min |
+
+- **`qwen2.5:32b` against `qwen3:8b`:** 18 points more facts right (95% interval over passages: 12 to 24) and 1.15 to 1.68 times as many right facts.
+- **`qwen3-coder:30b` against `qwen3:8b`:** no difference in the share of right facts (-6 to +6 points), but 1.36 to 1.98 times as many right facts, and more wrong ones too.
+- "Has value" was right in 71%, 55% and 95% of the cases, and "carried out" in 66%, 60% and 89%. The better model does what the rule above could not.
+- For a graph built with a local model, use `qwen2.5:32b` if its speed is acceptable. The default stays `qwen3:8b`, which fits on a small graphics card.
+- **Limits:** 60 passages of one made-up company, one run per model, judges that are language models too. Neither Claude Sonnet nor the effect of better facts on retrieval was tested.
+
+The test waited up to 900 seconds for an answer (`KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC`; the default is 120). To repeat it: `examples/competitors/real_pages.py --model ...`, then `examples/competitors/blind_judge.py`.
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.

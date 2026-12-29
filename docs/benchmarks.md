@@ -102,6 +102,7 @@ In the HotpotQA test the graph was built only from the articles that belong to t
 - **The first try made search worse:** 78.5% instead of 86.5% on all 470 questions. Common words such as "model" or "customer" are names in a large graph, and a passage about each of them was placed before the best results. That is fixed, and a test keeps it so.
 - **Between half and three quarters of the facts are right,** with this small model. Two judges found 52 and 53 of 100 random facts of this graph true. On 60 other passages, two other judges found 72% and 73% of 397 true. The two judges of a pair agree on 94 to 96 of 100 facts, but pairs differ from each other, so read these numbers as a range.
 - **Not all kinds are equally good.** In the 60 passages, "member of" and "causes" were mostly right, and "carried out" was right in half of the cases, often because the text only plans the work.
+- **A better model makes the facts better.** On the same 60 passages, `qwen2.5:32b` got 88% of its facts right, and `qwen3:8b` 70%. Size alone does not do it: `qwen3-coder:30b` also got 70%. See [three local models](./scale_results.md#three-local-models-on-the-same-passages-2026-12-28). Claude Sonnet was not tested.
 - **So for plain document search, build the graph for tables, definitions and links between things, not for a better hit rate.**
 
 ## Names and facts from public texts: a loss, a fix and a win

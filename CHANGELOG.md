@@ -3,6 +3,9 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Added: wait time for local models (2026-12-28)
+- `KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC` sets how long one answer of a local model may take. It was fixed at 120 seconds, which can be too short for a 30b model on one machine.
+
 ### Changed: Claude on Amazon Bedrock for production (2026-12-25)
 Guide: [`docs/bedrock_production.md`](docs/bedrock_production.md). Tested against a fake server only, not against AWS.
 

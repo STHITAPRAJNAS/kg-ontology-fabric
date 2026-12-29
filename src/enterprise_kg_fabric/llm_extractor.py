@@ -213,6 +213,18 @@ SMALL_MODEL = ModelProfile(check_group=2, turns_ends=True)
 LARGE_MODEL = ModelProfile(check_group=0, turns_ends=False)
 
 
+def _local_wait_sec() -> float:
+    """How long one answer of a local model may take. Large models on one machine need more than the default."""
+    raw = (os.environ.get("KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC") or "120").strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise ValueError(f"KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC must be a number of seconds above 0, not {raw!r}.")
+    return seconds
+
+
 class StructuredLLMExtractorAdapter:
     """
     Reuses best-in-class Structured-Output LLM SDKs (`google-genai`, `openai`,
@@ -239,7 +251,7 @@ class StructuredLLMExtractorAdapter:
         use_live_llm: bool = False,
         fallback_extractor: LlamaIndexSchemaAndDynamicExtractor | None = None,
         ollama_base_url: str | None = None,
-        ollama_timeout_sec: float = 120.0,
+        ollama_timeout_sec: float | None = None,
         default_verifier_mode: str | None = None,
         claim_checker: ClaimChecker | None = None,
         extraction_service: Any | None = None,
@@ -275,7 +287,7 @@ class StructuredLLMExtractorAdapter:
         ).rstrip("/")
         if not self.ollama_base_url.startswith(("http://", "https://")):
             self.ollama_base_url = f"http://{self.ollama_base_url}"
-        self.ollama_timeout_sec = float(ollama_timeout_sec)
+        self.ollama_timeout_sec = _local_wait_sec() if ollama_timeout_sec is None else float(ollama_timeout_sec)
         # Anthropic is used only when asked for by name, so an ANTHROPIC_API_KEY that happens to be
         # in the environment never silently changes which model an "auto" deployment calls.
         self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")

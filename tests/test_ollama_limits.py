@@ -38,3 +38,31 @@ def test_cut_json_is_refused_logged_and_counted(monkeypatch: pytest.MonkeyPatch,
         assert llm.generate_text_sync("p", "s", json_format={}) is None
     assert llm.llm_usage["truncated"] == 10 and "KG_FABRIC_OLLAMA_NUM_CTX" in caplog.text
     assert llm.circuit_breaker.state != "OPEN", "the model is up; only this request was too long"
+
+
+@pytest.mark.parametrize("setting, seconds", [(None, 120.0), ("", 120.0), ("900", 900.0)])
+def test_the_wait_for_a_local_model_can_be_set(monkeypatch, setting, seconds):
+    """A 30b model on one machine can need longer than two minutes for a long answer."""
+    if setting is None:
+        monkeypatch.delenv("KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC", raising=False)
+    else:
+        monkeypatch.setenv("KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC", setting)
+    waits = []
+
+    def post(url, json=None, timeout=None, **_):
+        waits.append(timeout)
+        reply = {"message": {"content": "ok"}, "prompt_eval_count": 1, "eval_count": 1}
+        return httpx.Response(200, json=reply, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    llm = StructuredLLMExtractorAdapter(provider="ollama", use_live_llm=True)
+    llm._ollama_chat([{"role": "user", "content": "x"}], None, 10, 2048)
+    assert waits == [seconds]
+    assert StructuredLLMExtractorAdapter(provider="ollama", ollama_timeout_sec=5).ollama_timeout_sec == 5.0
+
+
+@pytest.mark.parametrize("setting", ["0", "-1", "two minutes", "nan", "inf"])
+def test_a_wait_that_makes_no_sense_stops_the_start(monkeypatch, setting):
+    monkeypatch.setenv("KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC", setting)
+    with pytest.raises(ValueError, match="KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC"):
+        StructuredLLMExtractorAdapter(provider="ollama")
