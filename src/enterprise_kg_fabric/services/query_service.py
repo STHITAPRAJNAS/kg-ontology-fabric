@@ -9,13 +9,14 @@ import random
 import re
 import time
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..adapters.graph_stores import InMemoryOpenCypherGraphEmulator, PropertyGraphStorePort
 from ..adapters.pgvector_store import InMemoryPgVectorStoreEmulator, PgVectorStorePort
 from ..adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
 from ..auth import get_current_principal
+from ..kb_profiles import KBProfile, ProfileBuilder, WordCounts, add_passages, count_words, fuse_ranks, rank_by_words
 from ..chunk_clusters import (
     ChunkClusterBuildReport,
     ChunkClusterRecord,
@@ -127,6 +128,7 @@ class GraphQueryAndRetrievalService:
             10.0, float(os.getenv("KG_FABRIC_CLUSTER_CACHE_TTL_SEC", "3600"))
         )
         self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any], set[str]]] = {}
+        self._profile_cache: dict[str, tuple[float, dict[str, list[KBProfile]]]] = {}
         self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "16"))
         self.cluster_retrain_drift = float(os.getenv("KG_FABRIC_CLUSTER_RETRAIN_DRIFT", "0.3"))
 
@@ -154,6 +156,8 @@ class GraphQueryAndRetrievalService:
         )
         if hasattr(self.vector_store, "kb_router"):
             self.vector_store.kb_router = self._route_existing_kbs
+        if hasattr(self.vector_store, "word_counts"):
+            self.vector_store.word_counts = self._word_counts
         self.graph_store = graph_store or InMemoryOpenCypherGraphEmulator()
         self.kg_extractor = kg_extractor or StructuredLLMExtractorAdapter(
             use_live_llm=False,
@@ -215,8 +219,10 @@ class GraphQueryAndRetrievalService:
     def invalidate_cluster_cache(self, tenant_id: str) -> None:
         if tenant_id == SHARED_TENANT_ID:
             self._cluster_cache.clear()
+            self._profile_cache.clear()
         else:
             self._cluster_cache.pop(tenant_id, None)
+            self._profile_cache.pop(tenant_id, None)
 
     def evict_tenant_telemetry(self, tenant_id: str) -> None:
         self._last_quality_scores.pop(tenant_id, None)
@@ -248,7 +254,9 @@ class GraphQueryAndRetrievalService:
                 touched = True
             if touched:
                 await self.graph_store.replace_chunk_clusters(tenant_id, kb_id, recs)
-        self._cluster_cache.pop(tenant_id, None)
+                # Counted under the old permissions. The next cluster update counts again, topics decide until then
+                await self.vector_store.replace_kb_profiles(tenant_id, kb_id, [])
+        self.invalidate_cluster_cache(tenant_id)
 
     # -------------------------------------------------------------------------
     # Adaptive Hybrid GraphRAG, Router Evaluation & Answerability
@@ -428,6 +436,23 @@ class GraphQueryAndRetrievalService:
     # In-Place `:ChunkCluster` Indexing, Warmup, Readiness & Latency Budgets
     # -------------------------------------------------------------------------
 
+    async def _count_words(self, tenant_id: str, kb_id: str, readers: Mapping[str, Sequence[str]]) -> list[KBProfile]:
+        """Reads the passages once, text of source tables included, and keeps counts only. `readers` maps chunk id to its groups."""
+        builder, ids = ProfileBuilder(kb_id), list(readers)
+        for start in range(0, len(ids), 1000):
+            chunks = await self.vector_store.fetch_chunks_by_ids(tenant_id, ids[start : start + 1000])
+
+            def count(chunks: Sequence[Any] = chunks) -> None:
+                for c in chunks:
+                    if c.text:
+                        builder.add(c.text, readers[c.chunk_id])
+
+            await run_blocking(count)
+        return builder.finish()
+
+    async def _profile_kb(self, tenant_id: str, kb_id: str, readers: Mapping[str, Sequence[str]]) -> None:
+        await self.vector_store.replace_kb_profiles(tenant_id, kb_id, await self._count_words(tenant_id, kb_id, readers))
+
     async def rebuild_chunk_clusters(
         self,
         tenant_id: str = "enterprise_default",
@@ -472,7 +497,9 @@ class GraphQueryAndRetrievalService:
 
             t0 = time.perf_counter()
             members: dict[tuple[str, int], list[tuple[float, str]]] = {}
+            readers: dict[str, list[str]] = {}
             async for ids, vecs, acls in self.vector_store.iter_kb_vectors(kb):
+                readers.update(zip(ids, acls))
                 idx, sim = assign_to_centroids(normalize_rows(vecs), centroids)
                 for cid, i, s, acl in zip(ids, idx.tolist(), sim.tolist(), acls):
                     sig = ",".join(sorted({str(g).lower() for g in acl})) or "public"
@@ -502,6 +529,7 @@ class GraphQueryAndRetrievalService:
                 for _, cid in rows:
                     chunk_to_cluster[cid] = rec.cluster_id
             report.seconds_assigning += time.perf_counter() - t0
+            await self._profile_kb(safe_tenant, kb.kb_id, readers)
             built[kb.kb_id] = records
             report.per_kb[kb.kb_id] = {"chunks": seen, "clusters": len(records)}
             report.chunks_clustered += seen
@@ -562,15 +590,12 @@ class GraphQueryAndRetrievalService:
 
         for kb_id, records in built.items():
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, records)
-        if safe_tenant == SHARED_TENANT_ID:
-            self._cluster_cache.clear()
-        elif not kb_ids:
+        self.invalidate_cluster_cache(safe_tenant)
+        if safe_tenant != SHARED_TENANT_ID and not kb_ids:
             shared_clusters = await self.graph_store.list_chunk_clusters(
                 SHARED_TENANT_ID, include_shared=False
             )
             self._prime_cluster_cache(safe_tenant, [*all_records, *shared_clusters])
-        else:
-            self._cluster_cache.pop(safe_tenant, None)
         report.kbs_clustered = len(built)
         report.seconds_total = round(time.perf_counter() - t_all, 2)
         return report
@@ -602,8 +627,10 @@ class GraphQueryAndRetrievalService:
             joined: dict[int, list[str]] = {}
             homeless: dict[str, list[tuple[str, list[float]]]] = {}
             seen: set[str] = set()
+            readers: dict[str, list[str]] = {}
             async for ids, vecs, acls in self.vector_store.iter_kb_vectors(kb):
                 seen.update(ids)
+                readers.update(zip(ids, acls))
                 fresh = [j for j, cid in enumerate(ids) if cid not in known]
                 if not fresh:
                     continue
@@ -620,6 +647,12 @@ class GraphQueryAndRetrievalService:
                     sums[best] += unit[row]
             added = sum(len(v) for v in joined.values()) + sum(len(v) for v in homeless.values())
             removed = len(known - seen)
+            profiles = await self.vector_store.list_kb_profiles(safe_tenant, kb.kb_id)
+            if not profiles:  # topic groups from before the word statistics
+                await self._profile_kb(safe_tenant, kb.kb_id, readers)
+            elif added:  # what was removed stays counted until the KB is grouped anew
+                fresh_words = await self._count_words(safe_tenant, kb.kb_id, {c: g for c, g in readers.items() if c not in known})
+                await self.vector_store.replace_kb_profiles(safe_tenant, kb.kb_id, add_passages(profiles, fresh_words))
             if not added and not removed:
                 continue
             moved = normalize_rows(sums)
@@ -732,31 +765,63 @@ class GraphQueryAndRetrievalService:
         )
         return rep.chunks_clustered
 
-    async def _route_existing_kbs(self, tenant_id: str, query: str, kbs: list[Any]) -> list[Any]:
+    async def _load_profiles(self, tenant_id: str) -> dict[str, list[KBProfile]]:
+        cached = self._profile_cache.get(tenant_id)
+        if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
+            return cached[1]
+        out: dict[str, list[KBProfile]] = {}
+        for p in await self.vector_store.list_kb_profiles(tenant_id, include_shared=True):
+            out.setdefault(p.kb_id, []).append(p)
+        self._profile_cache[tenant_id] = (time.monotonic(), out)
+        return out
+
+    async def _word_counts(self, tenant_id: str, query: str, caller_acl_groups: list[str] | None = None) -> WordCounts | None:
+        profiles = await self._load_profiles(tenant_id)
+        return count_words(query, (p for ps in profiles.values() for p in ps if _is_acl_allowed(p.acl_groups, caller_acl_groups)))
+
+    async def _match_kbs(
+        self, tenant_id: str, query: str, caller_acl_groups: list[str] | None, among: set[str] | None = None
+    ) -> tuple[list[dict[str, float]], dict[str, str], dict[str, list[tuple[str, int]]]]:
+        """
+        Three rankings of the KBs, made from statistics without a search: by nearest topic group, by words, and
+        by pairs of words. Also the label of the nearest topic, and the pairs found, of each KB.
+        """
+        clusters, groups = await self._load_chunk_clusters(tenant_id)
+        np = _np()
+        topics: dict[str, float] = {}
+        labels: dict[str, str] = {}
+        for (model_id, dim), (idxs, matrix) in groups.items():
+            q = normalize_rows([await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)])[0]
+            order: list[str] = []
+            for j in np.argsort(-(matrix @ q)):
+                c = clusters[idxs[int(j)]]
+                if c.kb_id in labels or (among is not None and c.kb_id not in among) or not _is_acl_allowed(c.acl_groups, caller_acl_groups):
+                    continue
+                labels[c.kb_id] = c.label
+                order.append(c.kb_id)
+            # Similarities of two embedding models cannot be compared, so the place within the model counts
+            topics.update({kb: -place / len(order) for place, kb in enumerate(order)})
+        profiles = {
+            kb: allowed
+            for kb, ps in (await self._load_profiles(tenant_id)).items()
+            if (among is None or kb in among) and (allowed := [p for p in ps if _is_acl_allowed(p.acl_groups, caller_acl_groups)])
+        }
+        words, pairs, found = await run_blocking(rank_by_words, query, profiles)
+        return [topics, words, pairs], labels, found
+
+    async def _route_existing_kbs(
+        self, tenant_id: str, query: str, kbs: list[Any], caller_acl_groups: list[str] | None = None
+    ) -> list[Any]:
+        """With more source tables than the limit, only those that fit the question best. A KB without topic groups is always searched."""
         limit = self.fanout_max_kbs
         if limit <= 0 or len(kbs) <= limit:
             return kbs
-        clusters, groups = await self._load_chunk_clusters(tenant_id)
+        await self._load_chunk_clusters(tenant_id)
         clustered = self._cluster_cache[tenant_id][3]
         candidates = {kb.kb_id for kb in kbs if kb.kb_id in clustered}
-        np = _np()
-        ranked: list[list[str]] = []
-        for (model_id, dim), (idxs, matrix) in groups.items():
-            q = normalize_rows(
-                [await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)]
-            )[0]
-            order: list[str] = []
-            for j in np.argsort(-(matrix @ q)):
-                kb_id = clusters[idxs[int(j)]].kb_id
-                if kb_id in candidates and kb_id not in order:
-                    order.append(kb_id)
-                    if len(order) >= limit:
-                        break
-            ranked.append(order)
-        sizes = [len(idxs) for idxs, _ in groups.values()]
-        keep: set[str] = set()
-        for order, size in zip(ranked, sizes):
-            keep.update(order[: max(1, round(limit * size / max(1, sum(sizes))))])
+        rankings, _, _ = await self._match_kbs(tenant_id, query, caller_acl_groups, candidates)
+        fused = fuse_ranks((r, 1.0) for r in rankings)
+        keep = set(sorted(fused, key=lambda kb: (-fused[kb], kb))[:limit])
         return [kb for kb in kbs if kb.kb_id in keep or kb.kb_id not in clustered]
 
     def _prime_cluster_cache(
@@ -1011,6 +1076,11 @@ class GraphQueryAndRetrievalService:
                 unavailable[name] = f"{type(res).__name__}: {res}"
                 res = []
             parts[name] = res
+        votes: Counter[str] = Counter()
+        for place, p in enumerate(parts["passages"]):
+            votes[p.kb_id] += 1.0 / (10 + place)  # type: ignore[assignment]
+        rankings, labels, found = await self._match_kbs(safe_tenant, query, safe_acls)
+        fused = fuse_ranks([*((r, 1.0) for r in rankings), (votes, 3.0)])
         hits: Counter[str] = Counter()
         hits.update(t["kb_id"] for t in parts["topics"])
         hits.update(kb for e in parts["entities"] for kb in e.source_kb_ids)
@@ -1047,14 +1117,16 @@ class GraphQueryAndRetrievalService:
             "knowledge_bases": [
                 {
                     "kb_id": kb_id,
-                    "hits": n,
+                    "hits": hits[kb_id],
                     "domain_tag": regs[kb_id].domain_tag,
                     "shared_across_tenants": regs[kb_id].shared_across_tenants,
                     "source_type": regs[kb_id].source_type.value,
                     "embedding_model_id": regs[kb_id].embedding_model_id,
+                    "topic": labels.get(kb_id, ""),
+                    "matched_terms": [{"term": t, "passages": n} for t, n in found.get(kb_id, [])[:5]],
                 }
-                for kb_id, n in hits.most_common()
-                if kb_id in regs
+                for place, kb_id in enumerate(sorted(fused, key=lambda kb: (-fused[kb], kb)))
+                if kb_id in regs and (place < max(top_k, 5) or hits[kb_id])
             ],
             "unavailable": unavailable,
         }

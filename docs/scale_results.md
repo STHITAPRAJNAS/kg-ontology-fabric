@@ -145,6 +145,43 @@ Is the model or the code the limit for the quality of the graph? The same code r
 
 The test waited up to 900 seconds for an answer (`KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC`; the default is 120). To repeat it: `examples/competitors/real_pages.py --model ...`, then `examples/competitors/blind_judge.py`.
 
+## Many knowledge bases: which ones to search, and how (2026-12-29)
+
+**The test.** EnterpriseRAG-Bench split along its own folders into 70 knowledge bases: 17 wiki spaces, 21 chat channels, 7 mailboxes, 7 shared drives, 6 groups of repositories, and tickets, plans, calls and customer records. Together 124,208 passages, 23,768 documents, 94 to 500 per KB. All 70 are tables of somebody else: the app stores pointers, no text and no vectors. 470 questions name their documents, and 84 of them need 2 to 8 KBs. Half of the questions were used for development. The numbers below come from the other half (40 questions that need several KBs, 193 that need one), used once.
+
+### Choosing the KBs
+
+Above `KG_FABRIC_FANOUT_MAX_KBS` (16) source tables, only the best fitting ones are searched.
+
+| 16 of 70 KBs picked | Before: topic groups | Now: topic groups, words and word pairs |
+|---|---|---|
+| Needed KBs among them, questions that need several | 69% | **89%** (+20, 95% interval +12 to +29) |
+| All needed KBs among them | 40% | **65%** |
+| Needed KB among them, questions that need one | 85% | **90%** (+5, +0.5 to +9) |
+
+- The words are ranked with CORI, a known method for choosing among search indexes. The pairs are neighbouring words such as "proxima bank" or "retry budget".
+- It takes 6 ms, no LLM, and 11 MB for these 124,208 passages. Pairs that stand in one passage only are left out. That saves three quarters of the size and cost up to 3 points on the development half.
+- The counts are kept per set of readers. Nobody can learn from the choice that a hidden passage exists.
+
+**Graph and OKF do not choose the KBs, because they did not help.** On the development half, topics and words found 84% of the needed KBs, with the names of the graph 85%, with OKF concepts 88%, and with plain word pairs 93%. Adding graph or OKF to the pairs brought nothing. The graph of that test was built by `qwen3:8b` and had read 176 of the 23,768 pages, so a larger graph from a better model could change this.
+
+### Words count in source tables too
+
+Source tables have vectors only. Now the 40 nearest passages of each chosen KB are read, ranked by the words of the question (BM25), merged with the vector ranking, and forgotten. `KG_FABRIC_SOURCE_KEYWORD_POOL` sets the number, 0 turns it off.
+
+| 233 unused questions, `get_context`, 6,000 tokens | Before, 16 KBs | Before, all 70 | **Now, 16 KBs** | Now, all 70 |
+|---|---|---|---|---|
+| Right documents in the first 5 passages | 52.2% | 55.5% | **70.6%** | 74.4% |
+| The same, questions that need several KBs | 49.7% | 61.1% | **72.9%** | 75.3% |
+| Right documents in the pack | 54.8% | 59.9% | **72.0%** | 75.9% |
+| Expected facts in the pack | 14.4% | 16.1% | **20.3%** | 20.3% |
+| Median time | 313 ms | 564 ms | 547 ms | 1,575 ms |
+
+- Now against before, both with 16 KBs: +18 points for the first five (+13 to +24) and +6 points for the facts (+3 to +9).
+- Searching all 70 finds 4 points more documents than 16 (0.5 to 7) and no more facts, and takes three times as long.
+- On the development half, the app's own full index, which does store the text, found 70% and 80% of the right documents (several KBs, one KB), against 65% and 74% for source tables with 16 KBs.
+- **Limits:** one made-up company, one small embedding model (`bge-small-en-v1.5`), one PC without its graphics card. Only one fifth of the expected facts reach the agent. That is the next thing to improve.
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.

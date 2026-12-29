@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Iterable, NamedTuple, Sequence
 
+from ..kb_profiles import KBProfile, keyword_scores
 from ..models import (
     SHARED_TENANT_ID,
     CommunitySummaryRecord,
@@ -55,6 +56,7 @@ _FORBIDDEN_LEGACY_TABLES = {
     "kg_sync_jobs",
     "kg_dlq_chunks",
     "kg_community_summaries",
+    "kg_kb_profiles",
     "kg_warehouse_connectors",
     "kg_content_sources",
     "kg_source_items",
@@ -672,6 +674,19 @@ CREATE TABLE IF NOT EXISTS kg_community_summaries (
     PRIMARY KEY (tenant_id, community_id)
 );
 
+CREATE TABLE IF NOT EXISTS kg_kb_profiles (
+    tenant_id TEXT NOT NULL,
+    kb_id TEXT NOT NULL,
+    readers TEXT NOT NULL,
+    acl_groups JSONB NOT NULL,
+    passages BIGINT NOT NULL,
+    words BIGINT NOT NULL,
+    keys BYTEA NOT NULL,
+    counts BYTEA NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, kb_id, readers)
+);
+
 CREATE TABLE IF NOT EXISTS kg_ontology_proposals (
     tenant_id TEXT NOT NULL,
     proposal_id TEXT NOT NULL,
@@ -832,6 +847,8 @@ ALTER TABLE enterprise_tbox_registry ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_sync_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_dlq_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_community_summaries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_kb_profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kg_kb_profiles FORCE ROW LEVEL SECURITY;
 ALTER TABLE kg_warehouse_connectors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_lexeme_stats ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kg_lexeme_stats FORCE ROW LEVEL SECURITY;
@@ -960,6 +977,25 @@ CREATE POLICY rls_community_summaries_tenant ON kg_community_summaries
 
 DROP POLICY IF EXISTS rls_community_summaries_shared_read ON kg_community_summaries;
 CREATE POLICY rls_community_summaries_shared_read ON kg_community_summaries
+    FOR SELECT
+    USING (
+        NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
+        AND tenant_id = '__shared__'
+    );
+
+DROP POLICY IF EXISTS rls_kb_profiles_tenant ON kg_kb_profiles;
+CREATE POLICY rls_kb_profiles_tenant ON kg_kb_profiles
+    USING (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    )
+    WITH CHECK (
+        current_setting('app.current_tenant_id', true) = '*'
+        OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')
+    );
+
+DROP POLICY IF EXISTS rls_kb_profiles_shared_read ON kg_kb_profiles;
+CREATE POLICY rls_kb_profiles_shared_read ON kg_kb_profiles
     FOR SELECT
     USING (
         NULLIF(current_setting('app.current_tenant_id', true), '') IS NOT NULL
@@ -1667,6 +1703,13 @@ class PgVectorStorePort(ABC):
         """Knowledge bases, shared ones included, of which the caller may read at least one passage."""
         return set()
 
+    async def replace_kb_profiles(self, tenant_id: str, kb_id: str, profiles: Sequence[KBProfile]) -> None:
+        """Word statistics of one KB, one entry per set of readers."""
+        return None
+
+    async def list_kb_profiles(self, tenant_id: str, kb_id: str | None = None, include_shared: bool = False) -> list[KBProfile]:
+        return []
+
     async def best_passage_of_pages(
         self, tenant_id: str, pages: Sequence[tuple[str, str]], query_embedding: Sequence[float], *,
         domain_filter: list[str] | None = None, caller_acl_groups: list[str] | None = None,
@@ -1744,6 +1787,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._tboxes: dict[str, EnterpriseCompiledTBox] = {}
         self._sync_jobs: dict[str, SyncJobRecord] = {}
         self._dlq_records: list[DLQFailedChunkRecord] = []
+        self._kb_profiles: dict[tuple[str, str], list[KBProfile]] = {}
         self._communities: dict[str, list[CommunitySummaryRecord]] = {}
         self._legacy_cursors: dict[str, str] = {}
         self._advisory_locks: set[int] = set()
@@ -2583,6 +2627,13 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
     ) -> None:
         self._communities[tenant_id] = list(summaries)
 
+    async def replace_kb_profiles(self, tenant_id: str, kb_id: str, profiles: Sequence[KBProfile]) -> None:
+        self._kb_profiles[(tenant_id, kb_id)] = list(profiles)
+
+    async def list_kb_profiles(self, tenant_id: str, kb_id: str | None = None, include_shared: bool = False) -> list[KBProfile]:
+        tids = _read_tenant_ids(tenant_id, include_shared)
+        return [p for (tid, kid), ps in self._kb_profiles.items() if tid in tids and kb_id in (None, kid) for p in ps]
+
     async def load_community_summaries(
         self, tenant_id: str, include_shared: bool = False
     ) -> list[CommunitySummaryRecord]:
@@ -2614,6 +2665,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
             raise PermissionError(f"KB '{kb_id}' belongs to another tenant.")
         del self._kb_registry[kb_id]
         removed_ids = list(self._kb_tables.pop(kb_id, {}).keys())
+        self._kb_profiles.pop((tenant_id, kb_id), None)
         for key in [k for k in self._watermarks if k[0] == kb_id]:
             del self._watermarks[key]
         for key in [k for k, r in self._held_facts.items() if k[0] == tenant_id and r.kb_id == kb_id]:
@@ -3224,8 +3276,13 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._source_id_types: dict[str, str] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
         self.source_search_failures_total = 0
-        # async (tenant_id, query_text, existing_kbs) -> the existing KBs worth searching; set by the service
+        # async (tenant_id, query_text, existing_kbs, caller_acl_groups) -> the existing KBs worth searching; set by the service
         self.kb_router: Any = None
+        # async (tenant_id, query_text, caller_acl_groups) -> WordCounts | None; set by the service
+        self.word_counts: Any = None
+        # Source tables have vectors only. So many of the nearest passages of each KB are also ranked by the words
+        # of the question. 0 turns it off. See docs/scale_results.md
+        self.source_keyword_pool = max(0, int(os.getenv("KG_FABRIC_SOURCE_KEYWORD_POOL", "40")))
         self.fanout_concurrency = max(1, int(os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "8")))
 
     async def _get_pool_for_alias(self, alias: str | None = None) -> Any:
@@ -3473,6 +3530,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 tenant_id,
                 kb_id,
             )
+            await conn.execute("DELETE FROM kg_kb_profiles WHERE tenant_id = $1 AND kb_id = $2", tenant_id, kb_id)
             await conn.execute(
                 "DELETE FROM kg_page_metadata WHERE tenant_id = $1 AND kb_id = $2",
                 tenant_id,
@@ -3948,6 +4006,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 "DELETE FROM kg_community_summaries WHERE tenant_id = $1",
                 tenant_id,
             )
+            await conn.execute("DELETE FROM kg_kb_profiles WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_warehouse_connectors WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_source_items WHERE tenant_id = $1", tenant_id)
             await conn.execute("DELETE FROM kg_lexeme_stats WHERE tenant_id = $1", tenant_id)
@@ -4337,6 +4396,31 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     """,
                     rows,
                 )
+
+    async def replace_kb_profiles(self, tenant_id: str, kb_id: str, profiles: Sequence[KBProfile]) -> None:
+        async with self._scoped_conn(tenant_id) as conn:
+            await conn.execute("DELETE FROM kg_kb_profiles WHERE tenant_id = $1 AND kb_id = $2", tenant_id, kb_id)
+            await conn.executemany(
+                "INSERT INTO kg_kb_profiles (tenant_id, kb_id, readers, acl_groups, passages, words, keys, counts) "
+                "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)",
+                [(tenant_id, kb_id, ",".join(p.acl_groups), json.dumps(p.acl_groups), p.passages, p.words, p.keys, p.counts) for p in profiles],
+            )
+
+    async def list_kb_profiles(self, tenant_id: str, kb_id: str | None = None, include_shared: bool = False) -> list[KBProfile]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT kb_id, acl_groups, passages, words, keys, counts FROM kg_kb_profiles "
+                "WHERE tenant_id = ANY($1::text[]) AND ($2::text IS NULL OR kb_id = $2) ORDER BY kb_id, readers",
+                _read_tenant_ids(tenant_id, include_shared),
+                kb_id,
+            )
+        return [
+            KBProfile(
+                kb_id=r["kb_id"], acl_groups=self._parse_json_safe(r["acl_groups"]), passages=r["passages"], words=r["words"],
+                keys=bytes(r["keys"]), counts=bytes(r["counts"]),
+            )
+            for r in rows
+        ]
 
     async def load_community_summaries(
         self, tenant_id: str, include_shared: bool = False
@@ -6365,7 +6449,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 and (domain_filter is None or domain_matches_filter(kb.domain_tag, domain_filter))
             ]
             if legacy_kbs and kb_filter is None and self.kb_router is not None:
-                legacy_kbs = await self.kb_router(tenant_id, query_text, legacy_kbs)
+                legacy_kbs = await self.kb_router(tenant_id, query_text, legacy_kbs, caller_acl_groups)
             if legacy_kbs:
                 fused_map: dict[str, RetrievedChunkContext] = {r.chunk_id: r for r in results}
                 model_groups = {(kb.embedding_model_id, kb.embedding_dim) for kb in legacy_kbs}
@@ -6379,7 +6463,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 sem = asyncio.Semaphore(self.fanout_concurrency)
                 # Source tables do not hold the fabric's permissions, so hits are filtered after this
                 # read. Fetch more for a restricted caller, or hidden rows would crowd out visible ones.
-                fetch_k = top_k if caller_acl_groups is None else top_k * 10
+                per_kb = max(top_k, self.source_keyword_pool)
+                fetch_k = per_kb if caller_acl_groups is None else max(per_kb, top_k * 10)
 
                 def _legacy_select(kb: VectorKBRegistration, k: int) -> str:
                     cm = kb.column_mapping
@@ -6498,7 +6583,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     else (
                         o[0],
                         [lr for lr in o[1] if f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}" in pointer_acls][
-                            :top_k
+                            :per_kb
                         ],
                     )
                     for o in leg_outcomes
@@ -6516,6 +6601,21 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         ).append((float(lr["dist"]), f"{outcome[0].tenant_id}::{outcome[0].kb_id}::{lr['cid']}"))
                 model_rank = rank_hits_across_models(by_model)
                 common_text: dict[str, str] = {}
+                word_rank: dict[str, int] = {}
+                if self.source_keyword_pool:
+                    pool = [
+                        RetrievedChunkContext(chunk_id=f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}", kb_id=o[0].kb_id, domain_tag="", doc_id="", text="", rrf_score=0.0)
+                        for o in leg_outcomes
+                        if not isinstance(o, BaseException)
+                        for lr in o[1]
+                    ]
+                    await self._resolve_reference_text(pool, tenant_id=tenant_id, kbs=kbs)
+                    pool = [c for c in pool if c.text]
+                    known = await self.word_counts(tenant_id, query_text, caller_acl_groups) if self.word_counts else None
+                    scores = await run_blocking(keyword_scores, query_text, [c.text for c in pool], known)
+                    best = sorted((-s, c.chunk_id) for s, c in zip(scores, pool) if s > 0)
+                    word_rank = {cid: pos for pos, (_, cid) in enumerate(best, start=1)}
+                    common_text = {c.chunk_id: c.text for c in pool}
                 if len(by_model) > 1:
                     # Distances from different embedding models are not comparable, and ranking each
                     # model separately gives a model holding 10% of the data half of every result
@@ -6542,7 +6642,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         vecs = await run_blocking(
                             self.embedding_provider.embed_batch, [c.text for c in shortlist], len(query_embedding)
                         )
-                        common_text = {c.chunk_id: c.text for c in shortlist}
+                        common_text.update({c.chunk_id: c.text for c in shortlist})
                         model_rank = rank_hits_across_models(
                             by_model,
                             {c.chunk_id: cosine_similarity(query_embedding, v) for c, v in zip(shortlist, vecs)},
@@ -6558,6 +6658,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         # (so POST /v1/acls/sync also governs source-table hits).
                         l_acls = pointer_acls[cid]
                         boost = 1.0 / (60.0 + model_rank[cid])
+                        if word_rank:
+                            boost *= weight_vector
+                            if cid in word_rank:
+                                boost += weight_words / (60.0 + word_rank[cid])
                         if cid in fused_map:
                             fused_map[cid].rrf_score = round(fused_map[cid].rrf_score + boost, 5)
                             if chan_name not in fused_map[cid].retrieval_channels:

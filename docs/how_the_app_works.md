@@ -108,7 +108,7 @@ flowchart LR
 
 Running an LLM on every chunk of a 1,000,000-passage estate takes hours and money. To make large estates useful **immediately**:
 - **`POST /v1/clusters/rebuild`** streams existing KB vectors in two bounded-memory passes on CPU, groups similar chunks with identical `acl_groups` via spherical k-means into `(:ChunkCluster)` nodes in Neo4j, links neighboring topics (`[:NEAR]`) and extracted entities (`[:MENTIONS]`), and optionally summarizes each cluster with **one** LLM call per cluster (`summarize_with_llm=true` — e.g., `47` `qwen3:8b` summaries for `2,986` chunks in `46 s`).
-- **200-KB Centroid Routing & Cross-Model Ranking**: When a tenant has more than `KG_FABRIC_FANOUT_MAX_KBS` (default `16`) legacy KBs across different embedding models, queries automatically route to the best-matching KBs via cluster centroids (`~47 ms` median across `1,000,000` passages in `200` KBs) and re-score shortlisted hits in the canonical embedding space so no model dominates result lists.
+- **200-KB Centroid Routing & Cross-Model Ranking**: When a tenant has more than `KG_FABRIC_FANOUT_MAX_KBS` (default `16`) legacy KBs across different embedding models, queries automatically go to the KBs that fit best by topic group, words and word pairs (topic groups alone: `~47 ms` median across `1,000,000` passages in `200` KBs) and re-score shortlisted hits in the canonical embedding space so no model dominates result lists.
 - **One-Call Agent Discovery (`POST /v1/discover`, MCP `discover_knowledge`)**: Returns matching topic clusters, graph entities, passages, and contributing KBs in one ABAC-filtered call.
 
 ---
@@ -234,7 +234,7 @@ A concept can be seen only by people who can see **all** of its sources. If two 
 ### Limits
 
 - The evidence threshold was set on generated questions. Set it again on about 30 real ones (`examples/scale/calibrate_threshold.py`, `policies/retrieval.yaml`).
-- Tables in reference mode have vector search only, no keyword search.
+- In tables in reference mode, the words of a question count only among the 40 nearest passages of each searched KB. There is no keyword index over the whole table.
 - A build keeps about 5 KB for each page of the tenant, and the full text of the picked ones. See [`scale_results.md`](./scale_results.md#memory-with-200000-pages) for the largest size tested.
 
 ---

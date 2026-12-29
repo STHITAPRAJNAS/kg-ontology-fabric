@@ -1272,8 +1272,8 @@ class EnterpriseKGOntologyService:
             incremental=incremental,
         )
 
-    async def _route_existing_kbs(self, tenant_id: str, query: str, kbs: list[Any]) -> list[Any]:
-        return await self.query._route_existing_kbs(tenant_id, query, kbs)
+    async def _route_existing_kbs(self, tenant_id: str, query: str, kbs: list[Any], caller_acl_groups: list[str] | None = None) -> list[Any]:
+        return await self.query._route_existing_kbs(tenant_id, query, kbs, caller_acl_groups)
 
     def get_route_latency_stats(self) -> dict[str, dict[str, Any]]:
         return self.query.get_route_latency_stats()

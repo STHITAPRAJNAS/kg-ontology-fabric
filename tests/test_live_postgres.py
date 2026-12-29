@@ -242,6 +242,53 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
 
 
 @pytest.mark.asyncio
+async def test_words_of_the_question_count_in_a_source_table_that_has_vectors_only() -> None:
+    """The nearest passages are read from the table, scored by the words of the question, and forgotten again."""
+    import json
+
+    from enterprise_kg_fabric.models import ChunkSearchRequest, KBSourceType, VectorKBColumnMapping, VectorKBRegistration
+
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        query = "Why did job ZX4417 fail?"
+        near = emb.embed_text(query)
+        adm = await db.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await adm.execute("CREATE TABLE data_wiki (id BIGSERIAL PRIMARY KEY, text VARCHAR NOT NULL, metadata_ JSONB, node_id VARCHAR, embedding vector(64))")
+        texts = [f"Some job did fail, report {i}." for i in range(20)]
+        texts[15] = "Report of ZX4417: the disk was full."
+        texts[16] = "Report of ZX4417 for the board only: we lost the contract."
+        for i, text in enumerate(texts):  # the higher the number, the farther from the question
+            vec = [x + 0.01 * i * (1 if k % 2 else -1) for k, x in enumerate(near)]
+            meta = {"page_id": f"p{i}", "title": "", "acl_groups": ["board"] if i == 16 else ["public"], "ref_doc_id": f"d{i}"}
+            await adm.execute(
+                "INSERT INTO data_wiki (text, metadata_, node_id, embedding) VALUES ($1, $2::jsonb, $3, $4::vector)",
+                text, json.dumps(meta), f"n{i}", "[" + ",".join(f"{x:.6f}" for x in vec) + "]",
+            )
+        await adm.close()
+        store = await db.app_store(allowed_legacy_tables=["public.data_wiki"])
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        await svc.register_vector_kb(
+            VectorKBRegistration(kb_id="wiki", tenant_id="t1", domain_tag="finance", source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name="data_wiki", embedding_dim=64, embedding_model_id="hash", column_mapping=VectorKBColumnMapping(layout="llamaindex"))
+        )
+        await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+
+        async def pages(acls: list[str], top_k: int = 3) -> list[str]:
+            hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query=query, caller_acl_groups=acls, top_k=top_k))
+            return [h.metadata["page_id"] for h in hits]
+
+        assert "p15" in await pages(["public"]) and "p16" not in await pages(["public"])
+        await svc.rebuild_chunk_clusters("t1")  # with word statistics the rare word weighs more than "job" and "fail"
+        assert {"p15", "p16"} <= set(await pages(["public", "board"], top_k=6))
+        assert await store.list_kb_profiles("t2") == [] and {tuple(p.acl_groups) for p in await store.list_kb_profiles("t1")} == {("public",), ("board",)}
+        adm = await db.admin()
+        assert await adm.fetchval("SELECT count(*) FROM unified_rag_chunks WHERE text <> ''") == 0, "no text of the table is kept"
+        await adm.close()
+        store.source_keyword_pool = 0
+        assert "p15" not in await pages(["public"])
+
+
+@pytest.mark.asyncio
 async def test_concept_reviews_are_kept_per_tenant() -> None:
     from enterprise_kg_fabric.models import OntologyAuditEntry
 

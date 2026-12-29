@@ -63,7 +63,7 @@ curl -X POST http://127.0.0.1:8080/v1/rag/query \
 
 ## Highlights
 
-* **Zero-Copy Multi-Model `pgvector` Federation**: Register hundreds of existing `pgvector` tables (`384d` MiniLM/BGE, `768d` Nomic/Gemini, `1024d` Cohere, `1536d` OpenAI) in Reference Mode (`611.5 MB` pointer rows vs `8,440.8 MB` source tables = **`92.8%` storage reduction** at `2.12M` passages, `9,018 rows/s`), routed via Neo4j `:ChunkCluster` centroids and re-scored in a common space.
+* **Zero-Copy Multi-Model `pgvector` Federation**: Register hundreds of existing `pgvector` tables (`384d` MiniLM/BGE, `768d` Nomic/Gemini, `1024d` Cohere, `1536d` OpenAI) in Reference Mode (`611.5 MB` pointer rows vs `8,440.8 MB` source tables = **`92.8%` storage reduction** at `2.12M` passages, `9,018 rows/s`), sent to the KBs that fit best by topic, words and word pairs, and re-scored in a common space.
 * **Proof-Before-Output Quote Verifier & `held` Quarantine (`--verifier exact|fuzzy|off`)**: Model-extracted triples require a verifiable supporting quote and grounded endpoints in the source passage. Claims that fail verification never pollute the graph and never drop silently—they route into an RLS- and ABAC-protected `kg_held_facts` quarantine (`GET /v1/graph/held-facts`, `POST /v1/graph/held-facts/{id}/resolve`) with an explicit `hold_reason`.
 * **Grounded Sub-Chunk Coordinates (`SourceLocator`)**: Every chunk and verified relation tracks exact document-level `char_start..char_end`, `line_start..line_end`, PDF `page_number` / slide indices, spreadsheet `row_index` & `cell_ref` (`R2C4`), AST `symbol_path`, or audio/video transcript `media_t_start_ms..media_t_end_ms`.
 * **Bidirectional OKF Knowledge Bundles (`Inputs <-> Outputs`) & Native Data Warehouse Adapters**:

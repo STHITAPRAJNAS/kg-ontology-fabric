@@ -3,6 +3,14 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Added: finding the right knowledge bases among many (2026-12-29)
+Measured on 70 KBs: [`docs/scale_results.md`](docs/scale_results.md#many-knowledge-bases-which-ones-to-search-and-how-2026-12-29).
+
+- Source tables are chosen by topic group, words and word pairs, for what the caller may read. Before, only topic groups counted. After an update, run `POST /v1/clusters/rebuild` once, or wait for the next cluster update. Until then the old way is used.
+- The words of a question now count in source tables, among the nearest passages of each. Their text is read for the question and not stored. `KG_FABRIC_SOURCE_KEYWORD_POOL`, default 40.
+- `POST /v1/discover` and MCP `discover_knowledge` say why a KB fits: `topic` and `matched_terms`.
+- New table `kg_kb_profiles` with hashes and counts, no text.
+
 ### Added: wait time for local models (2026-12-28)
 - `KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC` sets how long one answer of a local model may take. It was fixed at 120 seconds, which can be too short for a 30b model on one machine.
 

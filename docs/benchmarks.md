@@ -1,6 +1,6 @@
 # Benchmarks: How We Tested, and Against Whom
 
-Last changed on 2026-12-28. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
+Last changed on 2026-12-29. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
 
 ## Results at a glance
 
@@ -10,6 +10,7 @@ Last changed on 2026-12-28. This page gives the results, how each test was made 
 | The same, slower thinking mode for the other tool | The same | ontology-anything | **Win.** 185 true facts against 57 to 60 |
 | **Finding documents** | EnterpriseRAG-Bench, 470 questions, up to 511,958 documents | LlamaIndex | **Win at all three sizes**, by 7 to 10 points |
 | | | Plain BM25 | **Level.** Ahead by about 1 to 2 points at 5,722 and 50,722 documents, behind by 1 with all of them |
+| **Finding documents in 70 outside tables**, without storing their text | EnterpriseRAG-Bench, 233 unused questions | Our own version of the day before | **Better:** 71% instead of 52% of the right documents in the first five. [Details](./scale_results.md#many-knowledge-bases-which-ones-to-search-and-how-2026-12-29). Not compared with another tool |
 | Names and facts from encyclopedia and news texts, **first run** | Re-DocRED, CrossRE, RED-FM, 160 texts | ontology-anything | **Loss on names.** Facts: one set won, one not decided, one without a right fact from either |
 | **The same after a fix**, on texts not used before | Re-DocRED, CrossRE, 110 texts | ontology-anything | **Win on names in both sets, and on facts in CrossRE.** Facts in Re-DocRED: ahead, not decided |
 | Facts from short sentences | Our own 60 to 120 sentences | ontology-anything | **Mixed.** It finds more true facts, this project lets fewer false ones through |
