@@ -2,11 +2,11 @@
 
 Short version, with how each test was made fair: [Benchmarks](./benchmarks.md).
 
-Last changed on 2026-12-26. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
+Last changed on 2026-12-30. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
 
 ## ontology-anything: measured on company pages
 
-**With the same local model, this project found six to seven times as many true facts and let fewer than half as many wrong ones through.** 30 passages that nobody had used for tuning, qwen3:8b for both, the same 28 relations for both, 2026-12-26.
+**With the same small local model (qwen3:8b), this project found six to seven times as many true facts and let fewer than half as many wrong ones through.** 30 passages that nobody had used for tuning, qwen3:8b for both, the same 28 relations for both, 2026-12-26.
 
 | | This project | ontology-anything |
 |---|---|---|
@@ -40,6 +40,25 @@ Last changed on 2026-12-26. One comparison was **measured** (ontology-anything).
 | Time | **455 s** | 3,000 s |
 
 Passages, answers and verdicts: [`examples/competitors/results`](../examples/competitors/results/README.md).
+
+### The same passages with a larger model (2026-12-30)
+
+| 30 passages, `qwen3.8:27b` for both | This project | ontology-anything |
+|---|---|---|
+| Facts given | 306 | 671 |
+| True, judge A / B | 287 / 287 | **393 / 381** |
+| Wrong, judge A / B | **19 / 19** | 278 / 290 |
+| Share of its facts that is right | **94%** | 57 to 59% |
+| Facts of the answer key found, of 306 | 114 | **146** |
+| Traps let through, of 91 | **1** | 20 |
+| Time | 147 minutes | **67 minutes** |
+
+- **By the rule of the first test this is not a win:** this project has 15 times fewer wrong facts, but also fewer true ones. The lead of ontology-anything in true facts is 2 to 211 for judge A and -8 to 195 for judge B, when passages are drawn again at random (95%).
+- **What fits which use:** where a wrong fact does harm, 94% against 57 to 59% matters more. Where a person checks the facts anyway, the other tool brings more to check.
+- **Most wrong facts of ontology-anything** connect two things that do belong together, with the wrong relation or the wrong way round (201 to 229 of 278 to 290).
+- **Judges:** two separate runs of a hosted language model, blind as before. They agreed on true or not true for 907 of 922 facts.
+- **Not equal to the first test:** these 30 passages had been seen in the first test, and this project changed after it. Nothing was tuned on them for this run. Both tools ran once. ontology-anything ran without thinking.
+- **A failed first try:** on 2026-12-29 the wrong Docker image was started and ontology-anything gave no answers. That run was thrown away.
 
 ## ontology-anything: measured on its own public benchmark
 

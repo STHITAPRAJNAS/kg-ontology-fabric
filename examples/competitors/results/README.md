@@ -13,6 +13,8 @@ The results are explained in [Benchmarks](../../../docs/benchmarks.md). Here is 
 
 `2026-12-26/public_texts_run1` holds the scores of the 160 public texts for each text, and the settings of both tools. The texts are not copied here, because one of the sets has another license. They are part of ontology-anything (`datasets/open-holdout`). `public_texts_run2` is the same for the second run, with 110 texts of the test split of `datasets/open`.
 
+`2026-12-30/company_pages_qwen38` holds the same test with `qwen3.8:27b`, on the same passages, key and relations: the answers of both tools and the two judges' verdicts.
+
 Recount the verdicts:
 
 ```bash

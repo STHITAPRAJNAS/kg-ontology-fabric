@@ -1,13 +1,14 @@
 # Benchmarks: How We Tested, and Against Whom
 
-Last changed on 2026-12-29. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
+Last changed on 2026-12-30. This page gives the results, how each test was made fair, and what is not proven. Details are in [Comparison With Other Tools](./competitor_results.md), [Retrieval Results](./retrieval_results.md) and [Scale Results](./scale_results.md).
 
 ## Results at a glance
 
 | Test | Public data | Compared with | Result |
 |---|---|---|---|
-| **Facts from company pages** | EnterpriseRAG-Bench, 30 unseen passages | ontology-anything | **Win.** 180 to 188 true facts against 26 to 29, and fewer than half as many wrong ones |
+| **Facts from company pages, small model** (qwen3:8b) | EnterpriseRAG-Bench, 30 unseen passages | ontology-anything | **Win.** 180 to 188 true facts against 26 to 29, and fewer than half as many wrong ones |
 | The same, slower thinking mode for the other tool | The same | ontology-anything | **Win.** 185 true facts against 57 to 60 |
+| **Facts from company pages, larger model** (qwen3.8:27b) | The same | ontology-anything | **Not won.** 94% of this project's facts are right against 57 to 59%, but ontology-anything finds a third more true ones: 381 to 393 against 287 |
 | **Finding documents** | EnterpriseRAG-Bench, 470 questions, up to 511,958 documents | LlamaIndex | **Win at all three sizes**, by 7 to 10 points |
 | | | Plain BM25 | **Level.** Ahead by about 1 to 2 points at 5,722 and 50,722 documents, behind by 1 with all of them |
 | **Finding documents in 70 outside tables**, without storing their text | EnterpriseRAG-Bench, 233 unused questions | Our own version of the day before | **Better:** 71% instead of 52% of the right documents in the first five. [Details](./scale_results.md#many-knowledge-bases-which-ones-to-search-and-how-2026-12-29). Not compared with another tool |
@@ -16,9 +17,9 @@ Last changed on 2026-12-29. This page gives the results, how each test was made 
 | Facts from short sentences | Our own 60 to 120 sentences | ontology-anything | **Mixed.** It finds more true facts, this project lets fewer false ones through |
 | AWS Context, Context Ontology Accelerator, NVIDIA Auto Ontology | None | | **Not tested side by side.** No claim is made |
 
-**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right names in Re-DocRED and CrossRE than ontology-anything, and more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it.
+**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right names in Re-DocRED and CrossRE than ontology-anything, and more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it. The lead in true facts holds for the 8B model only. **With a larger model (`qwen3.8:27b`), say:** *"94 of 100 facts from this project are right, against 57 to 59 from ontology-anything, which finds a third more true facts."*
 
-**What you cannot say:** that it beats AWS Context or NVIDIA, that it beats BM25 at finding text, or that these numbers hold for Claude on Bedrock or for your own pages. None of that was shown.
+**What you cannot say:** that it finds more facts than ontology-anything with every model, that it beats AWS Context or NVIDIA, that it beats BM25 at finding text, or that these numbers hold for Claude on Bedrock or for your own pages. None of that was shown.
 
 ## The data
 
@@ -45,6 +46,20 @@ All sets are public, so anyone can repeat the tests.
 | Time | **8 minutes** | 25 minutes | 50 minutes |
 
 Two numbers are the counts of two judges. In brackets: the judges who compared this project with the thinking mode.
+
+### The same test with a larger model: not a win (2026-12-30)
+
+| 30 passages, `qwen3.8:27b` for both | This project | ontology-anything |
+|---|---|---|
+| Facts given | 306 | 671 |
+| True, judge A / B | 287 / 287 | **393 / 381** |
+| Wrong, judge A / B | **19 / 19** | 278 / 290 |
+| Share of its facts that is right | **94%** | 57 to 59% |
+| Facts of the answer key found, of 306 | 114 | **146** |
+| Traps let through, of 91 | **1** | 20 |
+| Time | 147 minutes | **67 minutes** |
+
+The rule for a win was the same as before: at least as many true facts *and* fewer wrong ones. The second half holds by far, the first does not. **A larger model helps ontology-anything more.** This project keeps few wrong facts because it checks every fact again, and that check holds back many facts as "unclear" (358 here). How many of those are right was not measured on these passages. Details: [comparison](./competitor_results.md#the-same-passages-with-a-larger-model-2026-12-30).
 
 ### How the test was made fair
 
