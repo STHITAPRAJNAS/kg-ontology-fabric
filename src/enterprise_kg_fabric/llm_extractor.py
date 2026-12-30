@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from .claim_checker import (
     ChainedClaimChecker,
+    PageClaimChecker,
     Claim,
     ClaimChecker,
     ClaimVerdict,
@@ -202,15 +203,30 @@ def _classes_when_turned(
 
 @dataclass(frozen=True)
 class ModelProfile:
-    """What a model can do at once. A large one needs three calls for a passage: read, check, check direction."""
+    """What a model can do at once. A large one needs two calls for a passage: read, and check against the passage."""
 
     check_group: int  # claims in one direction question; 0 = all of a passage
     turns_ends: bool  # a refused fact is worth checking the other way round
+    reads_page: bool = False  # checks facts against the whole passage and not only against their quotes
 
 
 # Measured with qwen3:8b: in groups of 8 instead of 2 it accepts more false claims (docs/scale_results.md)
 SMALL_MODEL = ModelProfile(check_group=2, turns_ends=True)
-LARGE_MODEL = ModelProfile(check_group=0, turns_ends=False)
+LARGE_MODEL = ModelProfile(check_group=0, turns_ends=False, reads_page=True)
+_LARGE_FROM_BILLION = 20  # measured: 27 billion parameters are enough, 8 are not
+
+
+def _profile_of(model_name: str, runs_here: bool) -> ModelProfile:
+    """Hosted models count as large. A local one says its size in its name ("qwen3.8:27b")."""
+    sizes = [float(n) for n in re.findall(r"(?<![\w.])(\d+(?:\.\d+)?)b(?![a-z0-9])", model_name.lower())]
+    profile = LARGE_MODEL if not runs_here or max(sizes, default=0) >= _LARGE_FROM_BILLION else SMALL_MODEL
+    wanted = (os.environ.get("KG_FABRIC_CLAIM_CHECK") or "auto").strip().lower()
+    if wanted not in ("auto", "page", "quote"):
+        raise ValueError(f"KG_FABRIC_CLAIM_CHECK must be auto, page or quote, not {wanted!r}.")
+    return profile if wanted == "auto" else replace(profile, reads_page=wanted == "page")
+
+
+_NAME_OUTSIDE_QUOTE = ("SUBJECT_NOT_GROUNDED_IN_QUOTE", "OBJECT_NOT_GROUNDED_IN_QUOTE")
 
 
 def _local_wait_sec() -> float:
@@ -293,7 +309,7 @@ class StructuredLLMExtractorAdapter:
         self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
         self._claude: ClaudeCaller | None = None
         runs_here = provider == "ollama" or (provider in ("openai", "auto") and self.openai_base_url is not None)
-        self.model_profile = model_profile or (SMALL_MODEL if runs_here else LARGE_MODEL)
+        self.model_profile = model_profile or _profile_of(self.model_name, runs_here)
         self._usage_lock = threading.Lock()  # passages are read in parallel
         self.llm_usage: dict[str, int] = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
         self.use_live_llm = use_live_llm
@@ -670,6 +686,7 @@ class StructuredLLMExtractorAdapter:
             triples: list[ExtractedRelationTriple] = []
             held_triples: list[HeldFactRecord] = []
             quote_grounded_candidates: list[tuple[Any, str, str, str, Any]] = []
+            by_page = self.claim_checker is None and self.model_profile.reads_page
             for t in payload.triples:
                 s_cls = tbox.resolve_class(t.subject_class) if t.subject_class else ""
                 o_cls = tbox.resolve_class(t.object_class) if t.object_class else ""
@@ -688,6 +705,8 @@ class StructuredLLMExtractorAdapter:
                 )
                 if held_reason := getattr(t, "held_reason", ""):  # the extraction service did not trust it
                     v_out = replace(v_out, verified=False, hold_reason=held_reason)
+                if by_page and v_out.hold_reason in _NAME_OUTSIDE_QUOTE:
+                    v_out = replace(v_out, verified=True, hold_reason="")  # the check reads the lines around the quote
                 if v_out.verified and max(len(t.subject.split()), len(t.object.split())) > self._MAX_NAME_WORDS:
                     v_out = replace(v_out, verified=False, hold_reason="ENDPOINT_IS_A_SENTENCE")
                 if not v_out.verified:
@@ -736,9 +755,13 @@ class StructuredLLMExtractorAdapter:
                     check_failed = check_failed or not raw
                     return raw
 
-                eff_checker: ClaimChecker = self.claim_checker or ChainedClaimChecker(
-                    rule_checker=RuleClaimChecker(),
-                    llm_checker=LLMClaimChecker(_budgeted_claim_gen, group=self.model_profile.check_group),
+                eff_checker: ClaimChecker = self.claim_checker or (
+                    PageClaimChecker(_budgeted_claim_gen, cover(chunk.text))
+                    if by_page
+                    else ChainedClaimChecker(
+                        rule_checker=RuleClaimChecker(),
+                        llm_checker=LLMClaimChecker(_budgeted_claim_gen, group=self.model_profile.check_group),
+                    )
                 )
                 def _title_if_needed(t: _LLMStructuredTriple, quote: str) -> str:
                     named = _entity_grounded_in_span(t.subject, quote) and _entity_grounded_in_span(t.object, quote)

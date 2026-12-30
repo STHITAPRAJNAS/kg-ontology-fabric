@@ -326,6 +326,7 @@ def test_every_schema_of_the_app_fits_the_rules_of_bedrock() -> None:
     for schema in (
         claim_checker.LLMClaimChecker._VERDICT_SCHEMA,
         claim_checker._DIRECTION_SCHEMA,
+        claim_checker._PAGE_SCHEMA,
         page_kind_resolver._SCHEMA,
     ):
         walk(schema)

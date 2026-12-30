@@ -151,6 +151,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS_PER_DOMAIN` / `KG_FABRIC_LLM_STAGE_SHARES` | Integer / JSON map | Limits per domain, and how the budget is divided between steps |
 | `KG_FABRIC_BUILD_LOCK_WAIT_SEC` | Seconds (`600` default) | How long a build waits for another build of the same tenant before it stops with an error. The lock is a PostgreSQL session lock, so do not put a transaction-mode connection pooler in front of the build pods |
 | `KG_FABRIC_OLLAMA_NUM_CTX` | Tokens (`8192` default) | Context window for Ollama. Raise it if the log says that a request was cut |
+| `KG_FABRIC_CLAIM_CHECK` | `auto` (default), `page` or `quote` | What the second check of a fact reads: the whole passage or only the quoted sentence. `auto` takes `page` for hosted models and for local ones with 20 billion parameters or more in their name (`qwen3.8:27b`), and `quote` for smaller ones. [Why](./scale_results.md#a-larger-model-checks-facts-against-the-whole-passage-2026-12-30) |
 | `KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC` | Seconds (`120` default) | How long to wait for one answer of a local model (Ollama or an OpenAI-compatible server). Raise it for large models on slow machines |
 | `KG_FABRIC_CLAUDE_EFFORT` / `KG_FABRIC_CLAUDE_MAX_TOKENS` | `low` / `8000` | For the providers `bedrock` and `anthropic`. See [Production with Claude on Amazon Bedrock](./bedrock_production.md) |
 | `KG_FABRIC_LOG_QUERY_MISSES` / `KG_FABRIC_QUERY_MISS_RETENTION_DAYS` | `true` / `90` | Stores questions no concept could answer, and for how long |

@@ -412,6 +412,7 @@ class QuoteProvenanceVerifier:
                     hold_reason="SUBJECT_NOT_GROUNDED_IN_QUOTE",
                     matched_quote=verified_slice,
                     match_similarity=1.0,
+                    locator=build_source_locator_from_chunk_span(chunk, body, span[0], span[1]),
                 )
             if not _entity_grounded_in_span(obj, quote_or_header):
                 if not _entity_grounded_in_span(obj, body):
@@ -426,6 +427,7 @@ class QuoteProvenanceVerifier:
                     hold_reason="OBJECT_NOT_GROUNDED_IN_QUOTE",
                     matched_quote=verified_slice,
                     match_similarity=1.0,
+                    locator=build_source_locator_from_chunk_span(chunk, body, span[0], span[1]),
                 )
             loc = build_source_locator_from_chunk_span(chunk, body, span[0], span[1])
             return TripleVerificationOutcome(
@@ -452,6 +454,7 @@ class QuoteProvenanceVerifier:
                 hold_reason="SUBJECT_NOT_GROUNDED_IN_QUOTE",
                 matched_quote=verified_slice,
                 match_similarity=fspan[2],
+                locator=build_source_locator_from_chunk_span(chunk, body, fspan[0], fspan[1]),
             )
         if not _entity_grounded_in_span(obj, quote_or_header):
             return TripleVerificationOutcome(
@@ -459,6 +462,7 @@ class QuoteProvenanceVerifier:
                 hold_reason="OBJECT_NOT_GROUNDED_IN_QUOTE",
                 matched_quote=verified_slice,
                 match_similarity=fspan[2],
+                locator=build_source_locator_from_chunk_span(chunk, body, fspan[0], fspan[1]),
             )
         loc = build_source_locator_from_chunk_span(chunk, body, fspan[0], fspan[1])
         return TripleVerificationOutcome(

@@ -127,7 +127,7 @@ cost per passage = (uncached input x I + cache writes x W + cache reads x R + ou
 | Prompts of this version, no caching | 3.4 | 4,882 | 1,368 | $0.026 | $2,580 |
 | Same, if 3,600 input tokens come from the cache (calculated) | 3.4 | 1,282 + 3,600 | 1,368 | $0.018 | $1,830 |
 
-The first row is the mean of 14 passages. The other 16 of that run got no complete answer from the small model.
+Since 2026-12-30 a hosted model checks the facts of a passage in one question instead of two, so expect fewer calls and tokens than here. The first row is the mean of 14 passages. The other 16 of that run got no complete answer from the small model.
 
 **The instructions and the core relations are the same for every passage of a tenant**, so they are read from the prompt cache from the third passage on. Relations that suit only one passage stand in the part that is not cached. The minimum length is 512 tokens for Sonnet 5.6 and 5.5, and 1,024 for Sonnet 5 and 4.6. The figures above come from the version before this change.
 

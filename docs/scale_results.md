@@ -208,6 +208,28 @@ So the packs were judged by meaning. `qwen3.8:27b` read each pack and decided fo
 
 One third of the facts is still missing. The judge was `qwen3.8:27b` again.
 
+## A larger model checks facts against the whole passage (2026-12-30)
+
+Every fact is checked a second time before it goes into the graph. Until now that check saw only the quoted sentence. With `qwen3.8:27b` it held back more facts than it let through. Two blind judges (Claude) read 518 facts of 24 pages, kept and held ones mixed:
+
+| | Facts | Right |
+|---|---|---|
+| Let through | 183 | 98% |
+| Held back as "unclear" | 223 | **63 to 66%** |
+| Held back because a name stands outside the quote | 53 | **92%** |
+
+So most of the held facts were right: rules ("X must have Y"), rows of tables, items below a heading. **The check now reads the whole passage.** The new question was chosen on 12 of the pages and then tried once on the other 12:
+
+| The 12 pages not used for the choice, 252 facts | Let through | Right | Wrong |
+|---|---|---|---|
+| Check with the quote only | 86 | 85 | 1 |
+| **Check with the whole passage** | 162 | **151 to 154** | 8 to 11 |
+
+- **80% more right facts, and 93 to 95% are right instead of 99%.** If a wrong fact is worse for you than a missing one, set `KG_FABRIC_CLAIM_CHECK=quote`.
+- **Fewer calls:** one question for up to 15 facts, before two or more.
+- What the text must show has not changed: the quote must stand in the passage word for word, and both names must stand in the passage.
+- Small models keep the old check. It was made for them and not measured again. A hosted model gets the new one, which was not measured with a hosted model.
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.
@@ -289,7 +311,7 @@ The questions were made from the planted facts, and qwen3:8b wrote and marked th
 - **Claims in one question about direction:** in pairs the check accepted 1 of 322 false claims and kept 92 of 103 true ones. In groups of 8 it accepted 8 and kept 85. The version before accepted 4 and kept 90.
 - **Tried and left out:** a second question that looks for a better relation (+11 key facts, +3 traps, twice the calls), a second reading for missed facts, smaller pieces of text, and GLiNER2 as the finder of relations (29 to 57 of 314 key facts).
 - **Older sentence test:** 45 of 62 stated facts found and 1 of 120 false. The version before found 50 with 1 false on the same day.
-- A large hosted model gets all claims of a passage in one question, which makes 3 calls, and one more for the names (next point). That was not measured.
+- A large model checks all facts of a passage in one question, up to 15 at a time. That makes 2 calls, and one more for the names (next point). [Measured with `qwen3.8:27b`](#a-larger-model-checks-facts-against-the-whole-passage-2026-12-30), not with a hosted model.
 - **Names in a step of their own (2026-12-26):** things that a passage only mentions are listed in one more question, because names link pages to the graph. The facts stay the same: 157 of 211 right, 155 of 211 without the step (one blind judge, a language model). When the classes from this step were used for the facts, 148 of 218 were right, so they are not used there. In an ontology whose relations join given classes, the reader does see the names first: on 28 public development texts that raised the F1 of relations from 0.09 to 0.24 and from 0.20 to 0.23.
 - **The same code gives other facts on another day.** With temperature 0, the same passages gave 181 facts (82% right) at night and 211 (73% right) the next morning, after Ollama had loaded the model anew. Runs in between two loads were nearly the same. Compare only runs of one session, and do not read much into a few points.
 

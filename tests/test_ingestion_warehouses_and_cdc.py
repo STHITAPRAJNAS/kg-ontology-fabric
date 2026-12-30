@@ -1275,7 +1275,7 @@ def test_anthropic_provider_extracts_with_structured_output(monkeypatch: pytest.
     ]
     assert seen["model"] == "claude-haiku-5-5" and "temperature" not in seen
     assert "DEPENDS_ON" in seen["system"][0]["text"] and seen["messages"][0]["content"].startswith("Text:")
-    assert llm.llm_usage == {"calls": 5, "input_tokens": 700, "output_tokens": 150}
+    assert llm.llm_usage == {"calls": 4, "input_tokens": 700, "output_tokens": 150}
 
     # "auto" must never pick Anthropic just because a key is present in the environment
     assert StructuredLLMExtractorAdapter(provider="auto", use_live_llm=True).active_backend == (
