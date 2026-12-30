@@ -810,7 +810,8 @@ class StructuredLLMExtractorAdapter:
                         ends = _classes_when_turned(tbox, pred, s_cls, o_cls)
                     if has_ends_swapped(pred, t.object, t.subject):
                         continue
-                    if verdict == ClaimVerdict.CONTRADICTS and ends is not None and self.model_profile.turns_ends:
+                    refused = verdict == ClaimVerdict.REVERSED or (verdict == ClaimVerdict.CONTRADICTS and self.model_profile.turns_ends)
+                    if refused and ends is not None:
                         flipped = t.model_copy(update={"subject": t.object, "object": t.subject})
                         turned.append((i, (flipped, ends[0], pred, ends[1], v_out)))
                 if turned and not (check_refused or check_failed):
@@ -834,7 +835,7 @@ class StructuredLLMExtractorAdapter:
                     if verdict != ClaimVerdict.SUPPORTS:
                         reason = "CLASSES_DO_NOT_FIT" if verdict is None else (
                             "CLAIM_CONTRADICTED"
-                            if verdict == ClaimVerdict.CONTRADICTS
+                            if verdict in (ClaimVerdict.CONTRADICTS, ClaimVerdict.REVERSED)
                             else "CLAIM_UNCLEAR"
                         )
                         # The fact is refused, but the names are in the text and their classes are known

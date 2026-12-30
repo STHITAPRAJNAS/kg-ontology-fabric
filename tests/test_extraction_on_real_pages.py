@@ -78,7 +78,7 @@ class _Model(StructuredLLMExtractorAdapter):
         if "Kinds:" in system_prompt:
             return self.kinds
         if prompt.startswith("<page>"):
-            said = getattr(self, "page_says", ["true"] * prompt.count('"n"'))
+            said = self.page_says.pop(0) if getattr(self, "page_says", None) else ["true"] * prompt.count('"n"')
             return json.dumps({"answers": [{"n": i, "verdict": v} for i, v in enumerate(said, 1)]})
         if "statement_1" in prompt:
             return str({"answers": [{"index": i, "stated": "both"} for i in range(n)]}).replace("'", '"')
@@ -303,7 +303,7 @@ def test_the_way_to_check_can_be_set(monkeypatch: pytest.MonkeyPatch) -> None:
         StructuredLLMExtractorAdapter(provider="ollama")
 
 
-def _large(*facts: dict[str, Any], says: list[str] | None = None) -> _Model:
+def _large(*facts: dict[str, Any], says: list[list[str]] | None = None) -> _Model:
     model = _Model(*facts)
     model.model_profile = LARGE_MODEL
     if says is not None:
@@ -327,9 +327,19 @@ def test_a_large_model_checks_facts_against_the_whole_passage() -> None:
 
 def test_only_a_clear_yes_of_the_page_check_lets_a_fact_in() -> None:
     facts = [dict(subject=s, predicate="LOCATED_IN", object=o, line=n) for s, o, n in (("stock-api", "Warehouse Tools", 3), ("price-api", "Pricing", 4), ("stock-api", "cluster-7", 6), ("Tool", "Runs on", 5))]
-    out = _large(*facts, says=["true", "reversed", "not_yet"]).extract_from_chunk(_chunk(), _big_ontology())
+    out = _large(*facts, says=[["true", "no", "not_yet"]]).extract_from_chunk(_chunk(), _big_ontology())
     assert [t.object_name for t in out.triples] == ["Warehouse Tools"]
     assert [h.hold_reason for h in out.held_triples] == ["CLAIM_CONTRADICTED", "CLAIM_UNCLEAR", "CLAIM_UNCLEAR"], "no answer is no yes"
+
+
+def test_a_fact_the_wrong_way_round_is_turned_and_checked_again() -> None:
+    fact = dict(subject="stock-api", predicate="RESPONSIBLE_FOR", object="Warehouse Tools", line=3)
+    turned = _large(fact, says=[["reversed"], ["true"]])
+    kept = turned.extract_from_chunk(_chunk(), _big_ontology())
+    assert [(t.subject_name, t.object_name) for t in kept.triples] == [("Warehouse Tools", "stock-api")] and not kept.held_triples
+    assert '"Warehouse Tools | RESPONSIBLE_FOR | stock-api"' in [p for p in turned.asked if p.startswith("<page>")][1]
+    refused = _large(fact, says=[["reversed"], ["reversed"]]).extract_from_chunk(_chunk(), _big_ontology())
+    assert not refused.triples and [(h.subject_name, h.hold_reason) for h in refused.held_triples] == [("stock-api", "CLAIM_CONTRADICTED")]
 
 
 def test_the_page_cannot_end_its_own_frame() -> None:

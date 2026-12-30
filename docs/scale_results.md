@@ -227,6 +227,7 @@ So most of the held facts were right: rules ("X must have Y"), rows of tables, i
 
 - **80% more right facts, and 93 to 95% are right instead of 99%.** If a wrong fact is worse for you than a missing one, set `KG_FABRIC_CLAIM_CHECK=quote`.
 - **Fewer calls:** one question for up to 15 facts, before two or more.
+- **A fact the wrong way round is turned.** When the check says that the page states a fact the other way round, the turned fact is checked once more and kept only if it passes. On all 24 pages that brought back 16 of 29 such facts. Both judges had called each of the 16 reversed, and no right fact was turned. This was added after the test above and has not been tried on other pages yet.
 - What the text must show has not changed: the quote must stand in the passage word for word, and both names must stand in the passage.
 - Small models keep the old check. It was made for them and not measured again. A hosted model gets the new one, which was not measured with a hosted model.
 

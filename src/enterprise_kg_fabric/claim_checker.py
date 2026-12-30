@@ -49,6 +49,7 @@ class ClaimVerdict(str, Enum):
     SUPPORTS = "supports"
     CONTRADICTS = "contradicts"
     UNCLEAR = "unclear"
+    REVERSED = "reversed"  # only from PageClaimChecker: the page says it the other way round
 
 
 @dataclass(frozen=True)
@@ -360,7 +361,7 @@ class LLMClaimChecker:
 
 _PAGE_VERDICTS = {
     "true": ClaimVerdict.SUPPORTS,
-    "reversed": ClaimVerdict.CONTRADICTS,
+    "reversed": ClaimVerdict.REVERSED,
     "no": ClaimVerdict.CONTRADICTS,
     "other_relation": ClaimVerdict.UNCLEAR,
     "not_yet": ClaimVerdict.UNCLEAR,

@@ -10,7 +10,7 @@ Measured on 70 KBs: [`docs/scale_results.md`](docs/scale_results.md#many-knowled
 - The words of a question now count in source tables, among the nearest passages of each. Their text is read for the question and not stored. `KG_FABRIC_SOURCE_KEYWORD_POOL`, default 40.
 - `POST /v1/discover` and MCP `discover_knowledge` say why a KB fits: `topic` and `matched_terms`.
 - New table `kg_kb_profiles` with hashes and counts, no text.
-- **Changed:** hosted models and local models with 20 billion parameters or more check facts against the whole passage and not only against the quoted sentence. In a test with `qwen3.8:27b` that let 80% more right facts into the graph, and 93 to 95% of the facts were right instead of 99%. `KG_FABRIC_CLAIM_CHECK=quote` brings the old check back.
+- **Changed:** hosted models and local models with 20 billion parameters or more check facts against the whole passage and not only against the quoted sentence. In a test with `qwen3.8:27b` that let 80% more right facts into the graph, and 93 to 95% of the facts were right instead of 99%. `KG_FABRIC_CLAIM_CHECK=quote` brings the old check back. A fact that the passage states the other way round is turned and checked again.
 - **Changed:** `get_context` returns up to 6,000 tokens by default, before 2,000. With 2,000, a third of the expected facts was missing for simple questions and two thirds for those that need several knowledge bases. Set `max_tokens` to keep the old size. The new field `hint` says when more passages fit.
 
 ### Added: wait time for local models (2026-12-28)
