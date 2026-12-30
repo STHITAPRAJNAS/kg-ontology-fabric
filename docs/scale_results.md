@@ -198,6 +198,16 @@ So the packs were judged by meaning. `qwen3.8:27b` read each pack and decided fo
 - **How far to trust the judge:** two independent judges (Claude) read 151 of its decisions blind. They agree with it on 90% and 91%, and with each other on 150. Its errors go both ways (8 facts too many, 6 or 7 too few). In packs made for another question it still saw 8 of 99 facts.
 - **Tried without gain,** in a simulation on the same questions: 18 other ways to fill the pack (more documents with fewer passages each, passages cut to the best sentences, and others), and a search for each part of the question. Reading on in the two best documents stayed best.
 
+**Final check on 96 unused questions (2026-12-30).** Both sides return 6,000 tokens, so this is the effect of the better KB choice and of the keyword ranking in source tables alone:
+
+| Facts held | Before | Now |
+|---|---|---|
+| Questions that need one KB (56 questions, 191 facts) | 49% | **70%** (+21, 95% interval +9 to +35) |
+| Questions that need several KBs (40 questions, 428 facts) | 49% | **65%** (+16, +10 to +23) |
+| Every fact held, all 96 questions | 38% | **55%** (+18, +10 to +26) |
+
+One third of the facts is still missing. The judge was `qwen3.8:27b` again.
+
 ## Claim checking with real models
 
 `examples/score_claim_checker.py`, five claims per request. "False accepted" should be at most 2%, "true kept" at least 85%.
