@@ -1,0 +1,1214 @@
+1 | TRUE |
+2 | TRUE |
+3 | TRUE |
+4 | TRUE |
+5 | TRUE |
+6 | TRUE |
+7 | TRUE |
+8 | TRUE |
+9 | TRUE |
+10 | REL | reversed: doc is an item of playbook
+11 | TRUE |
+12 | TRUE |
+13 | TRUE |
+14 | TRUE |
+15 | REL | company uses both; SDK does not use functions
+16 | TRUE |
+17 | FALSE | separate workloads, not a part
+18 | TRUE |
+19 | REL | reversed: quantized variants are the subtype
+20 | TRUE |
+21 | TRUE |
+22 | TRUE |
+23 | REL | reversed: quantized variants are the subtype
+24 | TRUE |
+25 | TRUE |
+26 | TRUE |
+27 | TRUE |
+28 | REL | signup came from link, not located in
+29 | TRUE |
+30 | TRUE |
+31 | REL | asked about settings, not required by approach
+32 | TRUE |
+33 | TRUE |
+34 | TRUE |
+35 | REL | reversed: 1m is one of the tiers
+36 | REL | Alice asked for input, did not propose
+37 | TRUE |
+38 | REL | reversed: 500k is one of the tiers
+39 | REL | stated constraints on them, did not propose
+40 | REL | a limit, not a value
+41 | REL | delivered via invoice, does not apply to it
+42 | TRUE |
+43 | REL | prevents layering, not the discounts
+44 | TRUE |
+45 | REL | asked how to price it, not for it
+46 | TRUE |
+47 | TRUE |
+48 | REL | marketplaces have metadata, not produce it
+49 | TRUE |
+50 | TRUE |
+51 | FALSE | marketplaces were not proposed; meaningless
+52 | REL | a limit, not a value
+53 | TRUE |
+54 | TRUE |
+55 | TRUE |
+56 | REL | proposed factoring it in, not the fee
+57 | TRUE |
+58 | TRUE |
+59 | TRUE |
+60 | TRUE |
+61 | TRUE |
+62 | TRUE |
+63 | TRUE |
+64 | REL | existing bundle, she asked about it
+65 | TRUE |
+66 | TRUE |
+67 | REL | trigger period, not the pricing value
+68 | TRUE |
+69 | TRUE |
+70 | TRUE |
+71 | TRUE |
+72 | TRUE |
+73 | TRUE |
+74 | REL | applies when usage falls below commitment
+75 | TRUE |
+76 | TRUE |
+77 | TRUE |
+78 | REL | reversed: 100k is one of the tiers
+79 | TRUE |
+80 | TRUE |
+81 | TRUE |
+82 | TRUE |
+83 | TRUE |
+84 | TRUE |
+85 | TRUE |
+86 | TRUE |
+87 | TRUE |
+88 | REL | asked others to check it
+89 | TRUE |
+90 | REL | bot reported the window, not its value
+91 | FALSE | only planned
+92 | TRUE |
+93 | TRUE |
+94 | REL | reversed: annotation applies to Argo
+95 | TRUE |
+96 | REL | reversed: annotation applies to Helm
+97 | REL | asked marta to run it
+98 | FALSE | liam does not check canary flow
+99 | REL | bot only reported it
+100 | TRUE |
+101 | TRUE |
+102 | TRUE |
+103 | TRUE |
+104 | TRUE |
+105 | FALSE | only planned
+106 | REL | rollback happens via the policy
+107 | REL | reversed: minAvailable is part of budget
+108 | REL | reversed: annotation applies to Helm
+109 | REL | bot only reported it
+110 | TRUE |
+111 | FALSE | only offered, not done
+112 | TRUE |
+113 | TRUE |
+114 | TRUE |
+115 | REL | asked others to check it
+116 | TRUE |
+117 | TRUE |
+118 | REL | bot reported it, not its value
+119 | TRUE |
+120 | FALSE | partition 1 is 20%
+121 | TRUE |
+122 | REL | reversed: partition 1 is part of canary
+123 | FALSE | only planned
+124 | REL | asked marta to grep for it
+125 | TRUE |
+126 | TRUE |
+127 | TRUE |
+128 | REL | asked others to check it
+129 | TRUE |
+130 | FALSE | partition 1 is 20%
+131 | TRUE |
+132 | REL | reversed: annotation applies to Argo
+133 | REL | asked others to check it
+134 | TRUE |
+135 | TRUE |
+136 | TRUE |
+137 | TRUE |
+138 | TRUE |
+139 | TRUE |
+140 | TRUE |
+141 | REL | assumption, not a requirement
+142 | REL | assumption, not a requirement
+143 | TRUE |
+144 | TRUE |
+145 | TRUE |
+146 | TRUE |
+147 | REL | decreased by 27%, not value
+148 | TRUE |
+149 | TRUE |
+150 | REL | decreased by 38%, not value
+151 | TRUE |
+152 | REL | assumption, not a requirement
+153 | TRUE |
+154 | TRUE |
+155 | TRUE |
+156 | TRUE |
+157 | TRUE |
+158 | REL | assumption, not a requirement
+159 | REL | assumption, not a requirement
+160 | TRUE |
+161 | TRUE |
+162 | TRUE |
+163 | TRUE |
+164 | TRUE |
+165 | TRUE |
+166 | REL | coverage share, not target or limit
+167 | TRUE |
+168 | TRUE |
+169 | TRUE |
+170 | FALSE | job does not produce stalls
+171 | FALSE | only canary/maintenance nodes
+172 | REL | diagnostic step, does not prevent
+173 | TRUE |
+174 | REL | thing to check, not stated prevention
+175 | FALSE | not produced by the job
+176 | REL | loader is the job's container
+177 | TRUE |
+178 | TRUE |
+179 | FALSE | not produced by the job
+180 | FALSE | node prevents nothing; cordoning is the action
+181 | TRUE |
+182 | TRUE |
+183 | FALSE | not produced by the job
+184 | FALSE | not produced by the job
+185 | TRUE |
+186 | TRUE |
+187 | FALSE | not produced by the job
+188 | TRUE |
+189 | FALSE | not produced by the job
+190 | REL | diagnostic step, does not prevent
+191 | REL | inspected for diagnosis, does not prevent
+192 | TRUE |
+193 | REL | job uses the trace file as input
+194 | TRUE |
+195 | FALSE | not produced by the job
+196 | TRUE |
+197 | TRUE |
+198 | TRUE |
+199 | FALSE | not produced by the job
+200 | FALSE | not produced by the job
+201 | FALSE | not produced by the job
+202 | TRUE |
+203 | REL | reversed: loader is part of job
+204 | FALSE | not produced by the job
+205 | REL | job uses the image
+206 | TRUE |
+207 | FALSE | not produced by the job
+208 | FALSE | not produced by the job
+209 | TRUE |
+210 | TRUE |
+211 | TRUE |
+212 | FALSE | not produced by the job
+213 | TRUE |
+214 | TRUE |
+215 | REL | diagnostic step, does not prevent
+216 | TRUE |
+217 | FALSE | not produced by the job
+218 | FALSE | not produced by the job
+219 | REL | thing to check, does not prevent
+220 | TRUE |
+221 | TRUE |
+222 | TRUE |
+223 | TRUE |
+224 | TRUE |
+225 | TRUE |
+226 | TRUE |
+227 | TRUE |
+228 | FALSE | location not stated
+229 | FALSE | not produced by the job
+230 | REL | diagnostic step, does not prevent
+231 | FALSE | not produced by the job
+232 | FALSE | not produced by the job
+233 | FALSE | not produced by the job
+234 | FALSE | not produced by the job
+235 | FALSE | not produced by the job
+236 | FALSE | not produced by the job
+237 | TRUE |
+238 | FALSE | not produced by the job
+239 | TRUE |
+240 | TRUE |
+241 | TRUE |
+242 | TRUE |
+243 | FALSE | bot only posts a reminder
+244 | TRUE |
+245 | TRUE |
+246 | TRUE |
+247 | TRUE |
+248 | TRUE |
+249 | TRUE |
+250 | FALSE | wrote a helper; fragment is meaningless
+251 | TRUE |
+252 | REL | reversed: variable is set to the token
+253 | TRUE |
+254 | FALSE | gave advice only, no ownership
+255 | TRUE |
+256 | FALSE | did not make profiles; fragment
+257 | TRUE |
+258 | TRUE |
+259 | FALSE | ownership not stated
+260 | TRUE |
+261 | TRUE |
+262 | TRUE |
+263 | TRUE |
+264 | TRUE |
+265 | TRUE |
+266 | REL | daily is the rotation interval
+267 | FALSE | only planned
+268 | FALSE | only planned to ask later
+269 | TRUE |
+270 | FALSE | gave advice only, no ownership
+271 | TRUE |
+272 | TRUE |
+273 | TRUE |
+274 | TRUE |
+275 | TRUE |
+276 | TRUE |
+277 | TRUE |
+278 | FALSE | self-reference, meaningless
+279 | TRUE |
+280 | TRUE |
+281 | REL | asked for redaction in it, not bundle
+282 | TRUE |
+283 | TRUE |
+284 | TRUE |
+285 | FALSE | negated: tokens must not be included
+286 | REL | configurable via API, not applying to it
+287 | TRUE |
+288 | TRUE |
+289 | TRUE |
+290 | TRUE |
+291 | REL | requested the runbook, did not write it
+292 | TRUE |
+293 | TRUE |
+294 | TRUE |
+295 | REL | bot reported the queue, did not produce it
+296 | TRUE |
+297 | TRUE |
+298 | TRUE |
+299 | FALSE | she only reported the spike
+300 | TRUE |
+301 | TRUE |
+302 | TRUE |
+303 | TRUE |
+304 | TRUE |
+305 | FALSE | jing only commented on it
+306 | TRUE |
+307 | TRUE |
+308 | TRUE |
+309 | TRUE |
+310 | TRUE |
+311 | TRUE |
+312 | TRUE |
+313 | REL | bot reported it, did not produce it
+314 | TRUE |
+315 | FALSE | bot only reports; constraint applies to jobs
+316 | TRUE |
+317 | TRUE |
+318 | FALSE | uploader affects S3, not jing
+319 | REL | devon quoted the logs, did not make them
+320 | TRUE |
+321 | TRUE |
+322 | TRUE |
+323 | REL | pasted the file, authorship not stated
+324 | TRUE |
+325 | FALSE | she only reported them
+326 | TRUE |
+327 | TRUE |
+328 | TRUE |
+329 | TRUE |
+330 | TRUE |
+331 | REL | severity should match the approach
+332 | TRUE |
+333 | TRUE |
+334 | TRUE |
+335 | REL | asked for a correlating tag, not hw_class
+336 | TRUE |
+337 | TRUE |
+338 | TRUE |
+339 | TRUE |
+340 | TRUE |
+341 | TRUE |
+342 | TRUE |
+343 | TRUE |
+344 | TRUE |
+345 | TRUE |
+346 | REL | asked for a correlating tag, not pool_id
+347 | TRUE |
+348 | TRUE |
+349 | REL | asked for key stability, not the key
+350 | REL | routed to page, not applying to it
+351 | TRUE |
+352 | TRUE |
+353 | TRUE |
+354 | TRUE |
+355 | REL | routed to ticket, not applying to it
+356 | FALSE | runbook does not exist yet; requested
+357 | TRUE |
+358 | TRUE |
+359 | TRUE |
+360 | TRUE |
+361 | TRUE |
+362 | TRUE |
+363 | TRUE |
+364 | TRUE |
+365 | REL | routed to page, not applying to it
+366 | TRUE |
+367 | TRUE |
+368 | TRUE |
+369 | TRUE |
+370 | REL | routed to ticket, not applying to it
+371 | TRUE |
+372 | TRUE |
+373 | FALSE | self-reference, meaningless
+374 | FALSE | quality problem checks nothing
+375 | FALSE | self-reference, meaningless
+376 | REL | reversed
+377 | TRUE |
+378 | TRUE |
+379 | TRUE |
+380 | TRUE |
+381 | TRUE |
+382 | FALSE | self-reference, meaningless
+383 | REL | published to customers
+384 | REL | reversed: operation resumed at that time
+385 | REL | they are completions, not affecting them
+386 | TRUE |
+387 | FALSE | self-reference, meaningless
+388 | FALSE | customers receive them, no need stated
+389 | TRUE |
+390 | FALSE | self-reference, meaningless
+391 | FALSE | self-reference, meaningless
+392 | TRUE |
+393 | FALSE | self-reference, meaningless
+394 | FALSE | self-reference, meaningless
+395 | FALSE | self-reference, meaningless
+396 | FALSE | self-reference, meaningless
+397 | TRUE |
+398 | FALSE | self-reference, meaningless
+399 | TRUE |
+400 | TRUE |
+401 | REL | policy governs autoscaler, not a part
+402 | TRUE |
+403 | TRUE |
+404 | TRUE |
+405 | FALSE | not stated
+406 | FALSE | self-reference, meaningless
+407 | TRUE |
+408 | FALSE | meaningless value
+409 | TRUE |
+410 | REL | word of the policy name, not part
+411 | FALSE | tautology, meaningless
+412 | TRUE |
+413 | FALSE | self-reference, meaningless
+414 | FALSE | self-reference, meaningless
+415 | FALSE | self-reference, meaningless
+416 | FALSE | self-reference, meaningless
+417 | FALSE | self-reference, meaningless
+418 | REL | reversed
+419 | REL | output of text-generation, not a part
+420 | FALSE | self-reference, meaningless
+421 | TRUE |
+422 | REL | published to customers
+423 | FALSE | self-reference, meaningless
+424 | TRUE |
+425 | FALSE | self-reference, meaningless
+426 | TRUE |
+427 | TRUE |
+428 | FALSE | cannot replace itself
+429 | TRUE |
+430 | TRUE |
+431 | REL | reversed
+432 | TRUE |
+433 | FALSE | customers receive it, no need stated
+434 | TRUE |
+435 | FALSE | tautology; tables were restored, not affected
+436 | TRUE |
+437 | TRUE |
+438 | FALSE | only egress to non-resident regions
+439 | TRUE |
+440 | TRUE |
+441 | FALSE | fallback happened despite the flag
+442 | TRUE |
+443 | REL | reversed
+444 | TRUE |
+445 | TRUE |
+446 | REL | 12s is the delay after commit
+447 | REL | seen together, not cause and effect
+448 | TRUE |
+449 | TRUE |
+450 | TRUE |
+451 | TRUE |
+452 | REL | egress goes to those regions
+453 | TRUE |
+454 | REL | seen together, not cause and effect
+455 | TRUE |
+456 | TRUE |
+457 | TRUE |
+458 | TRUE |
+459 | TRUE |
+460 | TRUE |
+461 | TRUE |
+462 | TRUE |
+463 | TRUE |
+464 | TRUE |
+465 | TRUE |
+466 | TRUE |
+467 | TRUE |
+468 | TRUE |
+469 | TRUE |
+470 | TRUE |
+471 | TRUE |
+472 | TRUE |
+473 | TRUE |
+474 | TRUE |
+475 | TRUE |
+476 | TRUE |
+477 | REL | should follow it, did not request it
+478 | TRUE |
+479 | REL | not meant for production, does not prevent
+480 | TRUE |
+481 | TRUE |
+482 | TRUE |
+483 | TRUE |
+484 | TRUE |
+485 | TRUE |
+486 | TRUE |
+487 | REL | reversed: setup is documented in how-tos
+488 | TRUE |
+489 | TRUE |
+490 | TRUE |
+491 | REL | provides the endpoint, not an output
+492 | TRUE |
+493 | TRUE |
+494 | TRUE |
+495 | TRUE |
+496 | REL | complements them
+497 | TRUE |
+498 | TRUE |
+499 | TRUE |
+500 | REL | provides the endpoint, not an output
+501 | REL | complements, does not replace
+502 | TRUE |
+503 | TRUE |
+504 | TRUE |
+505 | TRUE |
+506 | TRUE |
+507 | TRUE |
+508 | FALSE | no migration notes for production consumers
+509 | TRUE |
+510 | TRUE |
+511 | TRUE |
+512 | TRUE |
+513 | REL | provides the endpoint, not an output
+514 | TRUE |
+515 | TRUE |
+516 | TRUE |
+517 | TRUE |
+518 | TRUE |
+519 | TRUE |
+520 | REL | observed a failure, did not carry out
+521 | FALSE | domain is eng.acme.com, not the address
+522 | TRUE |
+523 | FALSE | not stated
+524 | TRUE |
+525 | TRUE |
+526 | TRUE |
+527 | TRUE |
+528 | REL | asked for confirmation it is safe
+529 | TRUE |
+530 | TRUE |
+531 | TRUE |
+532 | TRUE |
+533 | TRUE |
+534 | TRUE |
+535 | TRUE |
+536 | TRUE |
+537 | TRUE |
+538 | TRUE |
+539 | TRUE |
+540 | TRUE |
+541 | REL | has questionnaire in flight, not uses
+542 | FALSE | domain is not a verified one
+543 | TRUE |
+544 | TRUE |
+545 | TRUE |
+546 | TRUE |
+547 | FALSE | lucy wants this, not Acme
+548 | TRUE |
+549 | TRUE |
+550 | TRUE |
+551 | TRUE |
+552 | TRUE |
+553 | TRUE |
+554 | REL | API returns it, not its value
+555 | TRUE |
+556 | TRUE |
+557 | FALSE | error does not affect verified domains
+558 | TRUE |
+559 | TRUE |
+560 | TRUE |
+561 | TRUE |
+562 | TRUE |
+563 | TRUE |
+564 | TRUE |
+565 | TRUE |
+566 | TRUE |
+567 | REL | reversed; need not be CEO
+568 | TRUE |
+569 | TRUE |
+570 | TRUE |
+571 | TRUE |
+572 | TRUE |
+573 | REL | reversed: Head of Revenue could be signee
+574 | TRUE |
+575 | TRUE |
+576 | TRUE |
+577 | TRUE |
+578 | TRUE |
+579 | TRUE |
+580 | TRUE |
+581 | TRUE |
+582 | REL | prefers, does not require
+583 | TRUE |
+584 | FALSE | form approves nobody; signing not done
+585 | TRUE |
+586 | TRUE |
+587 | TRUE |
+588 | TRUE |
+589 | TRUE |
+590 | TRUE |
+591 | TRUE |
+592 | TRUE |
+593 | TRUE |
+594 | TRUE |
+595 | TRUE |
+596 | TRUE |
+597 | TRUE |
+598 | FALSE | form approves nobody; signing not done
+599 | TRUE |
+600 | TRUE |
+601 | TRUE |
+602 | TRUE |
+603 | TRUE |
+604 | TRUE |
+605 | TRUE |
+606 | TRUE |
+607 | TRUE |
+608 | TRUE |
+609 | TRUE |
+610 | TRUE |
+611 | TRUE |
+612 | TRUE |
+613 | TRUE |
+614 | TRUE |
+615 | TRUE |
+616 | REL | decays per half-life, not requires
+617 | REL | limits scale events, checks errors
+618 | TRUE |
+619 | TRUE |
+620 | REL | pager opens only if rollback fails
+621 | TRUE |
+622 | TRUE |
+623 | TRUE |
+624 | TRUE |
+625 | TRUE |
+626 | TRUE |
+627 | TRUE |
+628 | TRUE |
+629 | REL | pager is opened when SLA not restored
+630 | TRUE |
+631 | TRUE |
+632 | REL | threshold is a limit, not a need
+633 | TRUE |
+634 | TRUE |
+635 | TRUE |
+636 | TRUE |
+637 | TRUE |
+638 | TRUE |
+639 | REL | parameter is its value, not its scope
+640 | TRUE |
+641 | TRUE |
+642 | TRUE |
+643 | TRUE |
+644 | TRUE |
+645 | TRUE |
+646 | TRUE |
+647 | REL | console only configures the weights
+648 | TRUE |
+649 | TRUE |
+650 | TRUE |
+651 | TRUE |
+652 | TRUE |
+653 | TRUE |
+654 | TRUE |
+655 | TRUE |
+656 | TRUE |
+657 | TRUE |
+658 | REL | product property; Devon only describes it
+659 | TRUE |
+660 | TRUE |
+661 | REL | regions are the diversion destination
+662 | REL | four weeks is start time, not duration
+663 | TRUE |
+664 | TRUE |
+665 | FALSE | asked how smooth rollout is, not policies
+666 | REL | company provides; Devon only describes it
+667 | TRUE |
+668 | REL | company provides; Devon only describes it
+669 | TRUE |
+670 | REL | asked about gotchas, not for caching
+671 | REL | company provides; Devon only describes it
+672 | TRUE |
+673 | REL | cheaper variant is the fallback destination
+674 | REL | company provides; Devon only describes it
+675 | REL | company provides; Devon only describes it
+676 | REL | company provides; Devon only describes it
+677 | REL | company provides; Devon only describes it
+678 | TRUE |
+679 | TRUE |
+680 | REL | wants to measure quality, not requested it
+681 | REL | company provides; Sara only describes it
+682 | REL | described existing limits, did not propose
+683 | REL | asked about limits, did not request them
+684 | TRUE |
+685 | TRUE |
+686 | REL | variants are the diversion destination
+687 | REL | asked about gotchas, not for cache
+688 | TRUE |
+689 | TRUE |
+690 | TRUE |
+691 | TRUE |
+692 | REL | company provides; Sara only describes it
+693 | TRUE |
+694 | TRUE |
+695 | REL | company provides; Sara only describes it
+696 | FALSE | Devon offered this; Jamal did not ask
+697 | TRUE |
+698 | REL | commented on fields, did not request them
+699 | TRUE |
+700 | TRUE |
+701 | TRUE |
+702 | TRUE |
+703 | REL | asked for a rule on its value
+704 | TRUE |
+705 | REL | approved the change, not the conversation
+706 | REL | added a regex for it
+707 | TRUE |
+708 | TRUE |
+709 | TRUE |
+710 | TRUE |
+711 | TRUE |
+712 | TRUE |
+713 | FALSE | fragment; condition missing
+714 | TRUE |
+715 | REL | approved the change, not the conversation
+716 | REL | approved the change, not the conversation
+717 | TRUE |
+718 | TRUE |
+719 | REL | requested stricter format, not the id
+720 | TRUE |
+721 | TRUE |
+722 | TRUE |
+723 | TRUE |
+724 | TRUE |
+725 | TRUE |
+726 | TRUE |
+727 | TRUE |
+728 | TRUE |
+729 | TRUE |
+730 | TRUE |
+731 | TRUE |
+732 | TRUE |
+733 | REL | requested locking the list, not regions
+734 | REL | reversed; fields include Slack channels
+735 | TRUE |
+736 | TRUE |
+737 | REL | ap-south-1 is excluded from list
+738 | TRUE |
+739 | TRUE |
+740 | REL | approved the change, not the conversation
+741 | TRUE |
+742 | REL | regions should match the taxonomy doc
+743 | TRUE |
+744 | REL | approved increasing it, not budget itself
+745 | REL | time of the change, not of kevin
+746 | TRUE |
+747 | REL | cooldown is a setting, not value
+748 | TRUE |
+749 | TRUE |
+750 | TRUE |
+751 | REL | the increase lasts 1 hour
+752 | TRUE |
+753 | REL | window limits the fallback, not raj
+754 | TRUE |
+755 | TRUE |
+756 | REL | time of the increase, not the budget
+757 | REL | burst_budget is a setting, not value
+758 | TRUE |
+759 | TRUE |
+760 | REL | changed its settings, did not make pool
+761 | TRUE |
+762 | REL | proposed raising it, not the setting
+763 | TRUE |
+764 | TRUE |
+765 | TRUE |
+766 | REL | asked if acceptable for SLA
+767 | TRUE |
+768 | TRUE |
+769 | TRUE |
+770 | TRUE |
+771 | TRUE |
+772 | TRUE |
+773 | TRUE |
+774 | TRUE |
+775 | TRUE |
+776 | TRUE |
+777 | TRUE |
+778 | TRUE |
+779 | TRUE |
+780 | REL | reversed; campaign caused the spike
+781 | TRUE |
+782 | REL | proposed raising it, not the budget
+783 | TRUE |
+784 | TRUE |
+785 | TRUE |
+786 | REL | 600 is the increase, not the value
+787 | TRUE |
+788 | REL | approved increasing it, not the setting
+789 | REL | only posted the header output
+790 | TRUE |
+791 | TRUE |
+792 | REL | time to reach zero, not duration
+793 | TRUE |
+794 | TRUE |
+795 | TRUE |
+796 | TRUE |
+797 | TRUE |
+798 | REL | requested deadline, not a happening
+799 | REL | billing discussed for Azure, provision not stated
+800 | TRUE |
+801 | TRUE |
+802 | TRUE |
+803 | REL | failure and patch lead to rescanning
+804 | TRUE |
+805 | REL | asked whether it satisfies requirements
+806 | TRUE |
+807 | TRUE |
+808 | FALSE | only an open question
+809 | TRUE |
+810 | TRUE |
+811 | TRUE |
+812 | FALSE | only requested, not provided
+813 | TRUE |
+814 | TRUE |
+815 | REL | setting for deployments, not located there
+816 | TRUE |
+817 | TRUE |
+818 | TRUE |
+819 | FALSE | not stated; only asked about use
+820 | REL | remediation follows a failed scan
+821 | TRUE |
+822 | FALSE | not stated; only asked about need
+823 | FALSE | only an open question
+824 | TRUE |
+825 | REL | date is a deadline
+826 | TRUE |
+827 | TRUE |
+828 | TRUE |
+829 | FALSE | only requested, not produced
+830 | TRUE |
+831 | TRUE |
+832 | TRUE |
+833 | TRUE |
+834 | REL | deadline is for the test account
+835 | FALSE | reversed and only a question
+836 | TRUE |
+837 | TRUE |
+838 | TRUE |
+839 | REL | only to be told, ownership not stated
+840 | TRUE |
+841 | TRUE |
+842 | TRUE |
+843 | TRUE |
+844 | TRUE |
+845 | TRUE |
+846 | TRUE |
+847 | TRUE |
+848 | REL | diagram describes KMS, not documented in it
+849 | REL | assigned to Jonas, proposed by Marissa
+850 | REL | assigned to Karthik, proposed by Marissa
+851 | TRUE |
+852 | TRUE |
+853 | TRUE |
+854 | TRUE |
+855 | TRUE |
+856 | TRUE |
+857 | TRUE |
+858 | TRUE |
+859 | TRUE |
+860 | TRUE |
+861 | REL | assigned to Aditya, proposed by Marissa
+862 | TRUE |
+863 | REL | assigned to Karthik, proposed by Marissa
+864 | TRUE |
+865 | TRUE |
+866 | TRUE |
+867 | TRUE |
+868 | TRUE |
+869 | TRUE |
+870 | TRUE |
+871 | TRUE |
+872 | REL | assigned task, not yet proposed by Naomi
+873 | REL | assigned to Karthik, proposed by Marissa
+874 | REL | assigned to Aditya, proposed by Marissa
+875 | TRUE |
+876 | TRUE |
+877 | REL | assigned to Jonas, proposed by Marissa
+878 | TRUE |
+879 | TRUE |
+880 | TRUE |
+881 | TRUE |
+882 | REL | assigned to Aditya, proposed by Marissa
+883 | TRUE |
+884 | REL | aimed at vertical, not located in it
+885 | REL | aimed at vertical, not located in it
+886 | TRUE |
+887 | TRUE |
+888 | TRUE |
+889 | TRUE |
+890 | TRUE |
+891 | TRUE |
+892 | TRUE |
+893 | REL | webinar is about PHI, no checking
+894 | REL | uses NIST style language, not a kind
+895 | TRUE |
+896 | REL | one-pager describes these controls
+897 | REL | brief is aimed at Gov/Defense
+898 | TRUE |
+899 | TRUE |
+900 | REL | workshop maps to patterns, no checking
+901 | REL | aimed at vertical, not located in it
+902 | REL | aimed at vertical, not located in it
+903 | TRUE |
+904 | REL | webinar is about lineage, no checking
+905 | TRUE |
+906 | TRUE |
+907 | REL | workshop maps workflows, no checking
+908 | FALSE | owner only asked with question mark
+909 | REL | demo shows reporting, does not produce it
+910 | REL | uses CMMC style language, not a kind
+911 | REL | reversed; action belongs to the stage
+912 | REL | only the 50% step lasts 30m
+913 | TRUE |
+914 | TRUE |
+915 | TRUE |
+916 | FALSE | it preserves core availability
+917 | TRUE |
+918 | TRUE |
+919 | REL | reversed; metrics are part of telemetry
+920 | REL | version must match the matrix
+921 | TRUE |
+922 | TRUE |
+923 | TRUE |
+924 | REL | reversed; action belongs to the stage
+925 | TRUE |
+926 | TRUE |
+927 | TRUE |
+928 | REL | priority is an attribute of degraders
+929 | TRUE |
+930 | TRUE |
+931 | TRUE |
+932 | REL | only the 10% step lasts 15m
+933 | FALSE | it preserves core availability
+934 | TRUE |
+935 | TRUE |
+936 | TRUE |
+937 | TRUE |
+938 | REL | actions are listed for degraders
+939 | TRUE |
+940 | REL | reversed; model swap is an intervention
+941 | FALSE | scope means node vs tenant
+942 | TRUE |
+943 | TRUE |
+944 | REL | reversed; node is a scope
+945 | TRUE |
+946 | TRUE |
+947 | TRUE |
+948 | REL | safemode-off is the escape hatch action
+949 | TRUE |
+950 | TRUE |
+951 | REL | since is an attribute of degraders
+952 | TRUE |
+953 | TRUE |
+954 | REL | reversed; action belongs to the stage
+955 | REL | reversed; action belongs to the stage
+956 | TRUE |
+957 | TRUE |
+958 | TRUE |
+959 | TRUE |
+960 | TRUE |
+961 | REL | impact is an effect, not a value
+962 | TRUE |
+963 | TRUE |
+964 | TRUE |
+965 | REL | reversed; action belongs to the stage
+966 | REL | reversed; action belongs to the stage
+967 | REL | both are confirmed; neither contains other
+968 | REL | restored latencies allow marking resolved
+969 | REL | operator notifies, not the intervention
+970 | TRUE |
+971 | TRUE |
+972 | REL | measured the rates, did not make them
+973 | REL | reviewed script output for the pipelines
+974 | TRUE |
+975 | REL | script was run on the pipelines
+976 | TRUE |
+977 | TRUE |
+978 | REL | reversed; cache is in the file
+979 | TRUE |
+980 | TRUE |
+981 | TRUE |
+982 | TRUE |
+983 | TRUE |
+984 | REL | requested its documentation, not the TTL
+985 | TRUE |
+986 | TRUE |
+987 | REL | approval conditional on further changes
+988 | TRUE |
+989 | FALSE | only requested as approval condition
+990 | TRUE |
+991 | TRUE |
+992 | TRUE |
+993 | TRUE |
+994 | TRUE |
+995 | TRUE |
+996 | TRUE |
+997 | TRUE |
+998 | TRUE |
+999 | TRUE |
+1000 | REL | reversed; invoice applies to Lumenix
+1001 | TRUE |
+1002 | REL | memo references the invoice
+1003 | TRUE |
+1004 | TRUE |
+1005 | REL | partner acknowledged; Darya will upload it
+1006 | REL | memo references, does not replace invoice
+1007 | TRUE |
+1008 | TRUE |
+1009 | REL | Darya will only upload it
+1010 | TRUE |
+1011 | TRUE |
+1012 | TRUE |
+1013 | TRUE |
+1014 | TRUE |
+1015 | TRUE |
+1016 | TRUE |
+1017 | TRUE |
+1018 | TRUE |
+1019 | TRUE |
+1020 | TRUE |
+1021 | TRUE |
+1022 | TRUE |
+1023 | TRUE |
+1024 | TRUE |
+1025 | REL | memo references the case
+1026 | TRUE |
+1027 | TRUE |
+1028 | TRUE |
+1029 | REL | told others to route the memo
+1030 | TRUE |
+1031 | REL | requested linking to existing ticket
+1032 | TRUE |
+1033 | TRUE |
+1034 | TRUE |
+1035 | TRUE |
+1036 | TRUE |
+1037 | FALSE | approval was pending cert sync signoff
+1038 | TRUE |
+1039 | FALSE | only queued, not carried out
+1040 | TRUE |
+1041 | TRUE |
+1042 | TRUE |
+1043 | FALSE | only queued, not carried out
+1044 | TRUE |
+1045 | TRUE |
+1046 | REL | direction reversed
+1047 | TRUE |
+1048 | TRUE |
+1049 | TRUE |
+1050 | REL | instruction to move to green
+1051 | TRUE |
+1052 | TRUE |
+1053 | TRUE |
+1054 | TRUE |
+1055 | REL | direction reversed
+1056 | REL | only asked to be linked to ticket
+1057 | TRUE |
+1058 | TRUE |
+1059 | TRUE |
+1060 | TRUE |
+1061 | TRUE |
+1062 | TRUE |
+1063 | TRUE |
+1064 | FALSE | only a proxy host name
+1065 | TRUE |
+1066 | TRUE |
+1067 | TRUE |
+1068 | TRUE |
+1069 | TRUE |
+1070 | TRUE |
+1071 | TRUE |
+1072 | TRUE |
+1073 | TRUE |
+1074 | TRUE |
+1075 | TRUE |
+1076 | TRUE |
+1077 | TRUE |
+1078 | REL | only reported it as completed
+1079 | TRUE |
+1080 | REL | FAQ is about data, no effect
+1081 | TRUE |
+1082 | TRUE |
+1083 | TRUE |
+1084 | TRUE |
+1085 | TRUE |
+1086 | TRUE |
+1087 | REL | only reported it as completed
+1088 | TRUE |
+1089 | TRUE |
+1090 | TRUE |
+1091 | FALSE | stored vectors were simply not affected
+1092 | TRUE |
+1093 | REL | only reported it as started
+1094 | TRUE |
+1095 | TRUE |
+1096 | TRUE |
+1097 | TRUE |
+1098 | TRUE |
+1099 | TRUE |
+1100 | TRUE |
+1101 | REL | reversed; Redwood signs the summary
+1102 | TRUE |
+1103 | TRUE |
+1104 | TRUE |
+1105 | TRUE |
+1106 | REL | summary is sent, does not send
+1107 | TRUE |
+1108 | TRUE |
+1109 | TRUE |
+1110 | TRUE |
+1111 | TRUE |
+1112 | TRUE |
+1113 | TRUE |
+1114 | TRUE |
+1115 | TRUE |
+1116 | TRUE |
+1117 | TRUE |
+1118 | TRUE |
+1119 | TRUE |
+1120 | TRUE |
+1121 | TRUE |
+1122 | TRUE |
+1123 | TRUE |
+1124 | TRUE |
+1125 | TRUE |
+1126 | TRUE |
+1127 | REL | bursts last 10 seconds, not tests
+1128 | REL | reversed; request_ids are in the alert
+1129 | TRUE |
+1130 | TRUE |
+1131 | TRUE |
+1132 | TRUE |
+1133 | TRUE |
+1134 | TRUE |
+1135 | TRUE |
+1136 | REL | test checks PII leaks per tenant
+1137 | FALSE | alert's producer is not in passage
+1138 | REL | evidence_id is mapped to the receipt
+1139 | TRUE |
+1140 | TRUE |
+1141 | REL | only specified the label name
+1142 | REL | only specified the label name
+1143 | REL | Leo will notify finance
+1144 | FALSE | only scheduled, not carried out
+1145 | REL | view lists these, not a value
+1146 | FALSE | ratio not located in canary
+1147 | TRUE |
+1148 | TRUE |
+1149 | TRUE |
+1150 | TRUE |
+1151 | FALSE | only a checklist item
+1152 | TRUE |
+1153 | TRUE |
+1154 | TRUE |
+1155 | TRUE |
+1156 | TRUE |
+1157 | FALSE | only promised for later
+1158 | FALSE | only a checklist item to add docs
+1159 | TRUE |
+1160 | FALSE | only planned
+1161 | TRUE |
+1162 | TRUE |
+1163 | FALSE | only planned
+1164 | TRUE |
+1165 | TRUE |
+1166 | TRUE |
+1167 | TRUE |
+1168 | FALSE | only a checklist item
+1169 | TRUE |
+1170 | TRUE |
+1171 | TRUE |
+1172 | TRUE |
+1173 | REL | contact address, not something provided
+1174 | TRUE |
+1175 | REL | contact address, not something provided
+1176 | REL | reversed; error is a metric delta
+1177 | TRUE |
+1178 | TRUE |
+1179 | TRUE |
+1180 | REL | reversed; latency is a metric delta
+1181 | REL | contact address, not something provided
+1182 | REL | reversed; divergence is a metric delta
+1183 | TRUE |
+1184 | TRUE |
+1185 | TRUE |
+1186 | TRUE |
+1187 | TRUE |
+1188 | FALSE | only suspected, may be doing it
+1189 | TRUE |
+1190 | TRUE |
+1191 | TRUE |
+1192 | REL | lookups pass through it
+1193 | REL | lookups pass through it
+1194 | REL | lookups pass through it
+1195 | TRUE |
+1196 | TRUE |
+1197 | TRUE |
+1198 | TRUE |
+1199 | TRUE |
+1200 | REL | size exceeds the MTU, does not affect
+1201 | TRUE |
+1202 | TRUE |
+1203 | TRUE |
+1204 | TRUE |
+1205 | TRUE |
+1206 | TRUE |
+1207 | FALSE | only suspected, may be doing it
+1208 | TRUE |
+1209 | TRUE |
+1210 | TRUE |
+1211 | REL | customer's deployment, responsibility not stated
+1212 | TRUE |
+1213 | TRUE |
+1214 | TRUE |

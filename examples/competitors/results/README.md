@@ -15,6 +15,8 @@ The results are explained in [Benchmarks](../../../docs/benchmarks.md). Here is 
 
 `2026-12-30/company_pages_qwen38` holds the same test with `qwen3.8:27b`, on the same passages, key and relations: the answers of both tools and the two judges' verdicts.
 
+`2026-12-30/new_pages_qwen38` holds the test on 30 new passages, with the passages. There is no answer key for them.
+
 Recount the verdicts:
 
 ```bash

@@ -1,0 +1,9772 @@
+[
+{
+"n": 1,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "throughput | HAS_VALUE | ~50 qps bursts"
+},
+{
+"n": 2,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | REQUESTED | billing information for embeddings vs chat"
+},
+{
+"n": 3,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "API key | LOCATED_IN | project \"smallcraft-proto\""
+},
+{
+"n": 4,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "security | REQUIRES | basic audit logs"
+},
+{
+"n": 5,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | HAS_STATUS | PLG inbound"
+},
+{
+"n": 6,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "throughput | HAS_VALUE | 50 qps"
+},
+{
+"n": 7,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "latency | HAS_TARGET_OR_LIMIT | <200ms p50"
+},
+{
+"n": 8,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | REQUIRES | data in us-east"
+},
+{
+"n": 9,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "embeddings | APPLIES_TO | semantic search"
+},
+{
+"n": 10,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "growth playbook | PART_OF | Reducing token cost for embeddings + batching tips"
+},
+{
+"n": 11,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | PROVIDES | dev-focused assistant"
+},
+{
+"n": 12,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "smallcraft-proto | LOCATED_IN | sandbox"
+},
+{
+"n": 13,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-00",
+"fact": "throughput | HAS_VALUE | ~5 qps"
+},
+{
+"n": 14,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | CARRIED_OUT | naive batching approach"
+},
+{
+"n": 15,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "JS SDK | USES | netlify functions"
+},
+{
+"n": 16,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "latency | HAS_TARGET_OR_LIMIT | 200ms"
+},
+{
+"n": 17,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "semantic search | PART_OF | dev Q&A"
+},
+{
+"n": 18,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | REQUESTED | caps setting"
+},
+{
+"n": 19,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "open models | KIND_OF | quantized variants"
+},
+{
+"n": 20,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "chat UI | APPLIES_TO | dev Q&A"
+},
+{
+"n": 21,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-00",
+"fact": "latency | HAS_TARGET_OR_LIMIT | ~400ms"
+},
+{
+"n": 22,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "project \"smallcraft-proto\" | HAS_STATUS | sandbox"
+},
+{
+"n": 23,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "gpt-style models | KIND_OF | quantized variants"
+},
+{
+"n": 24,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | USES | simple serverless netlify functions"
+},
+{
+"n": 25,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "security | REQUIRES | ability to delete logs on demand"
+},
+{
+"n": 26,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | USES | Hosted API"
+},
+{
+"n": 27,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | USES | JS SDK"
+},
+{
+"n": 28,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "self-serve signup | LOCATED_IN | Product Hunt link"
+},
+{
+"n": 29,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-00",
+"fact": "dev-focused assistant | USES | embeddings"
+},
+{
+"n": 30,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-00",
+"fact": "dev-focused assistant | USES | repo search"
+},
+{
+"n": 31,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "naive batching approach | REQUIRES | batch/window settings"
+},
+{
+"n": 32,
+"from": [
+"oa"
+],
+"case": "fresh-00",
+"fact": "cost sensitivity | HAS_TARGET_OR_LIMIT | $100"
+},
+{
+"n": 33,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "cost sensitivity | HAS_VALUE | high"
+},
+{
+"n": 34,
+"from": [
+"ours"
+],
+"case": "fresh-00",
+"fact": "SmallCraft AI | REQUESTED | recommended batch/window settings"
+},
+{
+"n": 35,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "3 commit tiers | PART_OF | 1m"
+},
+{
+"n": 36,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | PROPOSED | private-offer layering"
+},
+{
+"n": 37,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-01",
+"fact": "marketplace fee | HAS_VALUE | ~5-12%"
+},
+{
+"n": 38,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "3 commit tiers | PART_OF | 500k"
+},
+{
+"n": 39,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Priya Singh | PROPOSED | Marketplace private offers"
+},
+{
+"n": 40,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "GCP Marketplace | HAS_VALUE | Single effective discount line"
+},
+{
+"n": 41,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Off-marketplace rebate | APPLIES_TO | Partner invoice/credit"
+},
+{
+"n": 42,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-01",
+"fact": "audit/reporting cadence | HAS_VALUE | quarterly deep-dive"
+},
+{
+"n": 43,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Single effective discount line | PREVENTS | Marketplace discounts"
+},
+{
+"n": 44,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Tier Silver | PRODUCES | 15% SI credit"
+},
+{
+"n": 45,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | REQUESTED | HW partner + SI bundle"
+},
+{
+"n": 46,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Tier Silver | HAS_VALUE | 500k"
+},
+{
+"n": 47,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Marketplace fee | AFFECTS | Net to us"
+},
+{
+"n": 48,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Marketplaces | PRODUCES | Private-offer metadata"
+},
+{
+"n": 49,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "GCP Marketplace | HAS_TARGET_OR_LIMIT | single effective discount line for VM SKUs"
+},
+{
+"n": 50,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "commit tier | PROVIDES | baseline % discount on hosted API"
+},
+{
+"n": 51,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Jordan Park | PROPOSED | Marketplaces"
+},
+{
+"n": 52,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "GCP Marketplace | HAS_VALUE | X-day private offer windows"
+},
+{
+"n": 53,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Taper | AFFECTS | Credits"
+},
+{
+"n": 54,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Mateo Rivera | PROPOSED | 3 commit tiers"
+},
+{
+"n": 55,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Tier Silver | PRODUCES | 12% API discount"
+},
+{
+"n": 56,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Jordan Park | PROPOSED | Marketplace fee"
+},
+{
+"n": 57,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Tier Silver (500k) | HAS_VALUE | 15% SI credit up to 200k"
+},
+{
+"n": 58,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-01",
+"fact": "marketplace private offers | REQUIRES | renewal trigger"
+},
+{
+"n": 59,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Priya Singh | PROPOSED | fallback pricing if customer goes below committed usage for 2 consecutive months"
+},
+{
+"n": 60,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "GCP Marketplace | PREVENTS | layer multiple marketplace discounts"
+},
+{
+"n": 61,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-01",
+"fact": "audit/reporting cadence | HAS_VALUE | monthly basic"
+},
+{
+"n": 62,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "15% SI credit | HAS_TARGET_OR_LIMIT | 200k"
+},
+{
+"n": 63,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Taper | HAS_VALUE | 30/60/90 days"
+},
+{
+"n": 64,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | PROPOSED | HW partner + SI bundle"
+},
+{
+"n": 65,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Single effective discount line | APPLIES_TO | VM SKUs"
+},
+{
+"n": 66,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Mateo Rivera | PROPOSED | 3 commit tiers (100k / 500k / 1m)"
+},
+{
+"n": 67,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Fallback pricing | HAS_VALUE | 2 consecutive months"
+},
+{
+"n": 68,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | REQUESTED | Private-offer layering"
+},
+{
+"n": 69,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "marketplace private offers | REQUIRES | clear term length"
+},
+{
+"n": 70,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "commit tier | PROVIDES | credit multiplier for SI services"
+},
+{
+"n": 71,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "partner | PROVIDES | HW rebate"
+},
+{
+"n": 72,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Marketplace visible discount | APPLIES_TO | API hosted fees"
+},
+{
+"n": 73,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "GCP Marketplace | HAS_TARGET_OR_LIMIT | X-day private offer windows"
+},
+{
+"n": 74,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Fallback pricing | APPLIES_TO | Committed usage"
+},
+{
+"n": 75,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Hardware rebate | LOCATED_IN | outside the marketplace private offer"
+},
+{
+"n": 76,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Marketplace private offers | REQUIRES | Term length"
+},
+{
+"n": 77,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Tier Silver (500k) | HAS_VALUE | 12% API discount"
+},
+{
+"n": 78,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "3 commit tiers | PART_OF | 100k"
+},
+{
+"n": 79,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Priya Singh | PROPOSED | taper (30/60/90 days) before reclaiming credits"
+},
+{
+"n": 80,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "partner | CARRIED_OUT | invoices separately"
+},
+{
+"n": 81,
+"from": [
+"oa"
+],
+"case": "fresh-01",
+"fact": "Priya Singh | PROPOSED | Fallback pricing"
+},
+{
+"n": 82,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | REQUESTED | how to stack committed spend discounts vs HW rebates"
+},
+{
+"n": 83,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "discounts | REQUIRES | explicit usage buckets"
+},
+{
+"n": 84,
+"from": [
+"ours"
+],
+"case": "fresh-01",
+"fact": "Alice Chen | REQUESTED | renewal cadence that doesn't kill downstream renewals"
+},
+{
+"n": 85,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "rollingUpdate.partition | AFFECTS | canary flow"
+},
+{
+"n": 86,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "resources | PART_OF | values.yaml"
+},
+{
+"n": 87,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "maria | PROPOSED | phased canary"
+},
+{
+"n": 88,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "liam | CHECKS | rollingUpdate.partition"
+},
+{
+"n": 89,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "alex | REQUESTED | run `terraform plan` locally"
+},
+{
+"n": 90,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "deploy-bot | HAS_VALUE | canary window"
+},
+{
+"n": 91,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "marta | CARRIED_OUT | rollout step plan"
+},
+{
+"n": 92,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "maria | PROPOSED | readinessProbe.initialDelaySeconds"
+},
+{
+"n": 93,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "rollout.argoproj.io/strategy | HAS_VALUE | canary"
+},
+{
+"n": 94,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "Argo | APPLIES_TO | rollout.argoproj.io/strategy"
+},
+{
+"n": 95,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "cpu | HAS_VALUE | 500m"
+},
+{
+"n": 96,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "Helm | APPLIES_TO | rollout.argoproj.io/steps"
+},
+{
+"n": 97,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "alex | CARRIED_OUT | terraform plan"
+},
+{
+"n": 98,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "liam | CHECKS | canary flow"
+},
+{
+"n": 99,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "deploy-bot | PROVIDES | canary window configured to 10m"
+},
+{
+"n": 100,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "readinessProbe.initialDelaySeconds | HAS_VALUE | 45"
+},
+{
+"n": 101,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "partition 1 | HAS_VALUE | 20%"
+},
+{
+"n": 102,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "latency | CAUSES | auto-roll back"
+},
+{
+"n": 103,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "readinessProbe.initialDelaySeconds | PART_OF | values.yaml"
+},
+{
+"n": 104,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "memory | HAS_VALUE | 1Gi"
+},
+{
+"n": 105,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "marta | CARRIED_OUT | TF var rename"
+},
+{
+"n": 106,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "routing policy | APPLIES_TO | auto-roll back"
+},
+{
+"n": 107,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "PodDisruptionBudget | PART_OF | minAvailable"
+},
+{
+"n": 108,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "Helm | APPLIES_TO | rollout.argoproj.io/strategy"
+},
+{
+"n": 109,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "deploy-bot | PROVIDES | expected pod restarts: 2"
+},
+{
+"n": 110,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "sarah | CHECKS | gating metrics"
+},
+{
+"n": 111,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "alex | CARRIED_OUT | smoke"
+},
+{
+"n": 112,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "alex | CHECKS | dashboards"
+},
+{
+"n": 113,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "periodSeconds | HAS_VALUE | 10"
+},
+{
+"n": 114,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "marta | REQUESTED | smoke and watch latency"
+},
+{
+"n": 115,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "liam | CHECKS | PVC"
+},
+{
+"n": 116,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "liam | REQUESTED | check PVC and statefulset partitioning for the kv-cache module"
+},
+{
+"n": 117,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "sarah | CHECKS | canary traces"
+},
+{
+"n": 118,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "deploy-bot | HAS_VALUE | expected pod restarts"
+},
+{
+"n": 119,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "error rate | CAUSES | auto-roll back"
+},
+{
+"n": 120,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "partition 1 | HAS_VALUE | 100%"
+},
+{
+"n": 121,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "marta | CARRIED_OUT | PR"
+},
+{
+"n": 122,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "phased canary | PART_OF | partition 1"
+},
+{
+"n": 123,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "marta | CARRIED_OUT | helm values"
+},
+{
+"n": 124,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "alex | CHECKS | inference-creds"
+},
+{
+"n": 125,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "maria | PROPOSED | PodDisruptionBudget minAvailable >= 1"
+},
+{
+"n": 126,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "maria | PROPOSED | increase readinessProbe.initialDelaySeconds"
+},
+{
+"n": 127,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "credentials rename | DOCUMENTED_IN | ops-runbook"
+},
+{
+"n": 128,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "liam | CHECKS | statefulset"
+},
+{
+"n": 129,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "canary window | HAS_VALUE | 10m"
+},
+{
+"n": 130,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "partition 1 | HAS_VALUE | 50%"
+},
+{
+"n": 131,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "readinessProbe.initialDelaySeconds | HAS_VALUE | 15"
+},
+{
+"n": 132,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "Argo | APPLIES_TO | rollout.argoproj.io/steps"
+},
+{
+"n": 133,
+"from": [
+"oa"
+],
+"case": "fresh-02",
+"fact": "liam | CHECKS | kv-cache module"
+},
+{
+"n": 134,
+"from": [
+"ours"
+],
+"case": "fresh-02",
+"fact": "alex | REQUESTED | grep for occurrences of inference-creds"
+},
+{
+"n": 135,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | HAS_VALUE | 2k tokens average per call"
+},
+{
+"n": 136,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-03",
+"fact": "Dedicated reservation | APPLIES_TO | authentication chatbot"
+},
+{
+"n": 137,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | PRODUCES | 120M tokens/month"
+},
+{
+"n": 138,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "BlueBank | KIND_OF | customer"
+},
+{
+"n": 139,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Pricing guidance | REQUIRES | Deal Engineering validation"
+},
+{
+"n": 140,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Fintech fraud triage | KIND_OF | case study"
+},
+{
+"n": 141,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Scenario A — Mid-market chat product pilot | REQUIRES | 300k monthly active users"
+},
+{
+"n": 142,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Scenario A — Mid-market chat product pilot | REQUIRES | 5 messages/user/month average"
+},
+{
+"n": 143,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "200ms variations | CAUSES | false positive review load"
+},
+{
+"n": 144,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | PRODUCES | 600M tokens/month"
+},
+{
+"n": 145,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Pricing guidance | APPLIES_TO | sales-facing conversations"
+},
+{
+"n": 146,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "200ms variations | CAUSES | increased false positive review load"
+},
+{
+"n": 147,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "monthly inference cost | HAS_VALUE | 27%"
+},
+{
+"n": 148,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | HAS_VALUE | 300k monthly active users"
+},
+{
+"n": 149,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | HAS_VALUE | 10k calls/day"
+},
+{
+"n": 150,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "review queue | HAS_VALUE | 38%"
+},
+{
+"n": 151,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | HAS_DURATION | 3 months"
+},
+{
+"n": 152,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Scenario B — Enterprise long-form summarization | REQUIRES | 5 endpoints"
+},
+{
+"n": 153,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | PROVIDES | Hosted usage with tiered volume discounts"
+},
+{
+"n": 154,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Fintech fraud triage | APPLIES_TO | BlueBank"
+},
+{
+"n": 155,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Hosted baseline | HAS_VALUE | $X/1M tokens"
+},
+{
+"n": 156,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Dedicated reservation | HAS_VALUE | 30% of critical traffic"
+},
+{
+"n": 157,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-03",
+"fact": "p95 latency | HAS_VALUE | 180ms"
+},
+{
+"n": 158,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Scenario B — Enterprise long-form summarization | REQUIRES | 2k tokens average per call"
+},
+{
+"n": 159,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "Scenario B — Enterprise long-form summarization | REQUIRES | 10k calls/day"
+},
+{
+"n": 160,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | HAS_STATUS | steady state"
+},
+{
+"n": 161,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | HAS_VALUE | 5 messages/user/month average"
+},
+{
+"n": 162,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | PROVIDES | Dedicated reservation for high-priority routes"
+},
+{
+"n": 163,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | PRODUCES | 20M tokens/day"
+},
+{
+"n": 164,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "cost drop | HAS_VALUE | 25–35%"
+},
+{
+"n": 165,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario B | HAS_VALUE | 5 endpoints"
+},
+{
+"n": 166,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Dedicated reservation | HAS_TARGET_OR_LIMIT | 30% of critical traffic"
+},
+{
+"n": 167,
+"from": [
+"ours"
+],
+"case": "fresh-03",
+"fact": "Scenario A | HAS_VALUE | 80 tokens per message"
+},
+{
+"n": 168,
+"from": [
+"oa"
+],
+"case": "fresh-03",
+"fact": "p95 latency | HAS_VALUE | 450ms"
+},
+{
+"n": 169,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "host I/O | CAUSES | high p99, low GPU util"
+},
+{
+"n": 170,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | memcpy stalls"
+},
+{
+"n": 171,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "nsys | LOCATED_IN | production stable pools"
+},
+{
+"n": 172,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "perf sched | PREVENTS | high p99, low GPU util"
+},
+{
+"n": 173,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "dcgm_gpu_memory_copy_time_ms | CHECKS | GPU memcpy backlog"
+},
+{
+"n": 174,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "batch sizing | PREVENTS | high GPU util, low throughput"
+},
+{
+"n": 175,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | nsys timeline"
+},
+{
+"n": 176,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | loader"
+},
+{
+"n": 177,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "SLOs | APPLIES_TO | throughput"
+},
+{
+"n": 178,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "SLOs | APPLIES_TO | p99"
+},
+{
+"n": 179,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | batch sizing"
+},
+{
+"n": 180,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "node | PREVENTS | high p99, low GPU util"
+},
+{
+"n": 181,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "p95 | APPLIES_TO | small model"
+},
+{
+"n": 182,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "p99 | APPLIES_TO | long tail scenarios"
+},
+{
+"n": 183,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | host memory bandwidth"
+},
+{
+"n": 184,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | node_context_switches_total"
+},
+{
+"n": 185,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "small kernels launch overhead | CAUSES | high GPU util, low throughput"
+},
+{
+"n": 186,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "loader | LOCATED_IN | runtime-perf-smoke"
+},
+{
+"n": 187,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | high GPU util, low throughput"
+},
+{
+"n": 188,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "duration | HAS_VALUE | 180"
+},
+{
+"n": 189,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | driver regression"
+},
+{
+"n": 190,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "nsys timeline | PREVENTS | high p99, low GPU util"
+},
+{
+"n": 191,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "tenant metrics | PREVENTS | intermittent spikes on single tenant"
+},
+{
+"n": 192,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-04",
+"fact": "p99 | HAS_TARGET_OR_LIMIT | 300ms"
+},
+{
+"n": 193,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | smoke.json"
+},
+{
+"n": 194,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "redwood_batcher_queue_length | APPLIES_TO | model"
+},
+{
+"n": 195,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | host I/O"
+},
+{
+"n": 196,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "jemalloc profiles | APPLIES_TO | debug instances"
+},
+{
+"n": 197,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "perf-suite job | DOCUMENTED_IN | benchmarks/serve/latency/trace-driven-job.yaml"
+},
+{
+"n": 198,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "kernel scheduling | CAUSES | high p99, low GPU util"
+},
+{
+"n": 199,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | redwood_batcher_queue_length"
+},
+{
+"n": 200,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | kernel scheduling"
+},
+{
+"n": 201,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | small kernels launch overhead"
+},
+{
+"n": 202,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "dedicated nodepool | PREVENTS | intermittent spikes on single tenant"
+},
+{
+"n": 203,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PART_OF | loader"
+},
+{
+"n": 204,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | nsys"
+},
+{
+"n": 205,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | ghcr.io/redwood/tools/redwood-load:stable"
+},
+{
+"n": 206,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "node_context_switches_total | LOCATED_IN | node"
+},
+{
+"n": 207,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | dmesg"
+},
+{
+"n": 208,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | perf sched"
+},
+{
+"n": 209,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-04",
+"fact": "p95 | HAS_TARGET_OR_LIMIT | 120ms"
+},
+{
+"n": 210,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "noisy neighbor | CAUSES | intermittent spikes on single tenant"
+},
+{
+"n": 211,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "loader | USES | smoke.json"
+},
+{
+"n": 212,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | dcgm_gpu_memory_copy_time_ms"
+},
+{
+"n": 213,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "memcpy stalls | CAUSES | high GPU util, low throughput"
+},
+{
+"n": 214,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "restartPolicy | HAS_VALUE | Never"
+},
+{
+"n": 215,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "nsys capture | PREVENTS | high GPU util, low throughput"
+},
+{
+"n": 216,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-04",
+"fact": "perf-suite job | APPLIES_TO | failing endpoint"
+},
+{
+"n": 217,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | nsys capture"
+},
+{
+"n": 218,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | cache eviction"
+},
+{
+"n": 219,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "host memory bandwidth | PREVENTS | high GPU util, low throughput"
+},
+{
+"n": 220,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "throughput | HAS_TARGET_OR_LIMIT | pre-incident baseline"
+},
+{
+"n": 221,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "loader | USES | /traces/smoke.json"
+},
+{
+"n": 222,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "node_context_switches_total | CHECKS | Node-level context switch spike"
+},
+{
+"n": 223,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "driver regression | CAUSES | high p99, low GPU util"
+},
+{
+"n": 224,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "nsys | APPLIES_TO | canary/maintenance nodes"
+},
+{
+"n": 225,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | KIND_OF | Job"
+},
+{
+"n": 226,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "redwood_batcher_queue_length | CHECKS | Batch queue length by model"
+},
+{
+"n": 227,
+"from": [
+"ours"
+],
+"case": "fresh-04",
+"fact": "throughput | HAS_TARGET_OR_LIMIT | +/- 5% of pre-incident baseline"
+},
+{
+"n": 228,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "dcgm_gpu_memory_copy_time_ms | LOCATED_IN | node"
+},
+{
+"n": 229,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | production stable pools"
+},
+{
+"n": 230,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "dmesg | PREVENTS | high p99, low GPU util"
+},
+{
+"n": 231,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | tenant metrics"
+},
+{
+"n": 232,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | dedicated nodepool"
+},
+{
+"n": 233,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | high p99, low GPU util"
+},
+{
+"n": 234,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | noisy neighbor"
+},
+{
+"n": 235,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | model"
+},
+{
+"n": 236,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | node"
+},
+{
+"n": 237,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-04",
+"fact": "loader | USES | ghcr.io/redwood/tools/redwood-load:stable"
+},
+{
+"n": 238,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "runtime-perf-smoke | PRODUCES | intermittent spikes on single tenant"
+},
+{
+"n": 239,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "SLOs | APPLIES_TO | p95"
+},
+{
+"n": 240,
+"from": [
+"oa"
+],
+"case": "fresh-04",
+"fact": "cache eviction | CAUSES | intermittent spikes on single tenant"
+},
+{
+"n": 241,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "patrick | PROPOSED | don't call keyring from root in CI images"
+},
+{
+"n": 242,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "jamie | PROPOSED | mounting a temp file with mode 600"
+},
+{
+"n": 243,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "devex-bot | RESPONSIBLE_FOR | git history"
+},
+{
+"n": 244,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "validate no creds in git history before merging scripts | USES | git-secrets"
+},
+{
+"n": 245,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "devex-bot | PROPOSED | validate no creds in git history before merging scripts"
+},
+{
+"n": 246,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "load-creds.sh | USES | secret-tool lookup service redwood-api user \"$USER\""
+},
+{
+"n": 247,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-05",
+"fact": "CI | USES | pipeline secrets"
+},
+{
+"n": 248,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "deploy scripts | USES | rwd token create --ttl 24h --out /tmp/token"
+},
+{
+"n": 249,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "maria | REQUESTED | tips for the `rwd` CLI profile migration"
+},
+{
+"n": 250,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "alex | CARRIED_OUT | credentials"
+},
+{
+"n": 251,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "load-creds.sh | USES | $HOME/.redwood/credentials"
+},
+{
+"n": 252,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "short-lived token via service account | HAS_VALUE | REDWOOD_API_KEY"
+},
+{
+"n": 253,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "alex | CARRIED_OUT | helper that converts old profiles -> credentials file"
+},
+{
+"n": 254,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "patrick | RESPONSIBLE_FOR | CI images"
+},
+{
+"n": 255,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "~/.redwood/credentials | HAS_VALUE | 600"
+},
+{
+"n": 256,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "alex | CARRIED_OUT | profiles"
+},
+{
+"n": 257,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "load-creds.sh | USES | REDWOOD_API_KEY"
+},
+{
+"n": 258,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "short-lived token via service account | REQUIRES | rotate daily"
+},
+{
+"n": 259,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "jamie | RESPONSIBLE_FOR | CI"
+},
+{
+"n": 260,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "helper that converts old profiles -> credentials file | USES | rwd profile list --json"
+},
+{
+"n": 261,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "CI | USES | REDWOOD_API_KEY"
+},
+{
+"n": 262,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "temp file | HAS_VALUE | 600"
+},
+{
+"n": 263,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "container | USES | temp file"
+},
+{
+"n": 264,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "noninteractive auth in containers | REQUIRES | short-lived token via service account"
+},
+{
+"n": 265,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "validate no creds in git history before merging scripts | USES | pre-commit hook"
+},
+{
+"n": 266,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "short-lived token | HAS_VALUE | daily"
+},
+{
+"n": 267,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "maria | CARRIED_OUT | loader + converter"
+},
+{
+"n": 268,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-05",
+"fact": "maria | REQUESTED | code review"
+},
+{
+"n": 269,
+"from": [
+"ours"
+],
+"case": "fresh-05",
+"fact": "helper that converts old profiles -> credentials file | PRODUCES | ~/.redwood/credentials"
+},
+{
+"n": 270,
+"from": [
+"oa"
+],
+"case": "fresh-05",
+"fact": "patrick | RESPONSIBLE_FOR | keyring"
+},
+{
+"n": 271,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Reviewer (ops) | REVIEWED | Introduce delta-led profile consolidation with telemetry-annotated release heuristics"
+},
+{
+"n": 272,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "e2e smoke | USES | API"
+},
+{
+"n": 273,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Diego Morales | REQUESTED | E2E that runs the whole path including API -> merger -> annotator"
+},
+{
+"n": 274,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Jordan Lee | REQUESTED | confidence band values as numeric fields in the API output"
+},
+{
+"n": 275,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "Jordan Lee | REQUESTED | confidence band values"
+},
+{
+"n": 276,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "reviewer checklist | PART_OF | docs/registry/delta-merge.md"
+},
+{
+"n": 277,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "e2e smoke | USES | merger"
+},
+{
+"n": 278,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "e2e smoke | KIND_OF | e2e smoke"
+},
+{
+"n": 279,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Diego Morales | REVIEWED | Introduce delta-led profile consolidation with telemetry-annotated release heuristics"
+},
+{
+"n": 280,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "Reviewer (ops) | REQUESTED | operation runbook"
+},
+{
+"n": 281,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "Amira Hassan | REQUESTED | audit bundle"
+},
+{
+"n": 282,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "confidence band values | PART_OF | API output"
+},
+{
+"n": 283,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "e2e smoke | USES | annotator"
+},
+{
+"n": 284,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Amira Hassan | REVIEWED | Introduce delta-led profile consolidation with telemetry-annotated release heuristics"
+},
+{
+"n": 285,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "customer tokens | PART_OF | audit bundle"
+},
+{
+"n": 286,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "telemetry-window | APPLIES_TO | API"
+},
+{
+"n": 287,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "operation runbook | APPLIES_TO | manual review flow"
+},
+{
+"n": 288,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Jordan Lee | REVIEWED | Introduce delta-led profile consolidation with telemetry-annotated release heuristics"
+},
+{
+"n": 289,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Reviewer (ops) | REQUESTED | operation runbook for manual review flow"
+},
+{
+"n": 290,
+"from": [
+"ours"
+],
+"case": "fresh-06",
+"fact": "Diego Morales | REQUESTED | telemetry-window configurable via the API call"
+},
+{
+"n": 291,
+"from": [
+"oa"
+],
+"case": "fresh-06",
+"fact": "Reviewer (ops) | CARRIED_OUT | docs/registry/delta-merge.md"
+},
+{
+"n": 292,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "model | HAS_VALUE | [m1, m2, m3]"
+},
+{
+"n": 293,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "eval-matrix | USES | self-hosted, gpu"
+},
+{
+"n": 294,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "maria | PROPOSED | if: github.event_name == 'schedule'"
+},
+{
+"n": 295,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "ci-bot | PRODUCES | 5 jobs queued"
+},
+{
+"n": 296,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "nightly cron | CAUSES | duplicate runner starts"
+},
+{
+"n": 297,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "eval-matrix | USES | actions/checkout@v3"
+},
+{
+"n": 298,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "runner self-hosted | HAS_STATUS | immediate cancel"
+},
+{
+"n": 299,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Maria | AFFECTS | eval runs"
+},
+{
+"n": 300,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "quant | HAS_VALUE | [fp16, int8]"
+},
+{
+"n": 301,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "PR gating | HAS_STATUS | timed out"
+},
+{
+"n": 302,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "eval-matrix | USES | ./scripts/run-eval.sh"
+},
+{
+"n": 303,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "job runtime | AFFECTS | overlap"
+},
+{
+"n": 304,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "duplicate job claim | CAUSES | shutting down"
+},
+{
+"n": 305,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Jing | AFFECTS | artifact uploader"
+},
+{
+"n": 306,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "oliver | PROPOSED | rate-limit at the dispatcher layer"
+},
+{
+"n": 307,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "artifact uploader | HAS_STATUS | throttling"
+},
+{
+"n": 308,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "jing | PROPOSED | change to incremental upload"
+},
+{
+"n": 309,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Sasha | PROPOSED | Buildkite"
+},
+{
+"n": 310,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-07",
+"fact": "artifact uploader | AFFECTS | S3"
+},
+{
+"n": 311,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Sasha | PROPOSED | dispatcher job"
+},
+{
+"n": 312,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "maria | PROPOSED | upload metrics.json and stdout for PRs"
+},
+{
+"n": 313,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "ci-bot | PRODUCES | 3 canceled due to duplicate group constraint"
+},
+{
+"n": 314,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "jing | PROPOSED | drop large debug artifacts for nightly"
+},
+{
+"n": 315,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "ci-bot | APPLIES_TO | duplicate group constraint"
+},
+{
+"n": 316,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "spike in GH Actions eval runs | HAPPENED_ON | this morning"
+},
+{
+"n": 317,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "sasha | REQUESTED | workflow snippet"
+},
+{
+"n": 318,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Jing | AFFECTS | S3"
+},
+{
+"n": 319,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Devon | CARRIED_OUT | runner logs"
+},
+{
+"n": 320,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Sasha | PROPOSED | runner pool"
+},
+{
+"n": 321,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "runner self-hosted | HAS_STATUS | repeated registrations"
+},
+{
+"n": 322,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "sasha | PROPOSED | lightweight dispatcher job"
+},
+{
+"n": 323,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Maria | CARRIED_OUT | .github/workflows/evals.yml"
+},
+{
+"n": 324,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "dispatcher job | SENDS_TO | Buildkite"
+},
+{
+"n": 325,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "Maria | AFFECTS | duplicate runner starts"
+},
+{
+"n": 326,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "eval-matrix | LOCATED_IN | .github/workflows/evals.yml"
+},
+{
+"n": 327,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "maria | PROPOSED | full artifacts for nightly"
+},
+{
+"n": 328,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "PR matrix | CAUSES | duplicate runner starts"
+},
+{
+"n": 329,
+"from": [
+"ours"
+],
+"case": "fresh-07",
+"fact": "oliver | PROPOSED | concurrency block"
+},
+{
+"n": 330,
+"from": [
+"oa"
+],
+"case": "fresh-07",
+"fact": "dispatcher job | SENDS_TO | runner pool"
+},
+{
+"n": 331,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "alert severity | APPLIES_TO | SLO gate approach"
+},
+{
+"n": 332,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | burst_pool_node_ready"
+},
+{
+"n": 333,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "admission controller | REQUIRES | taint key"
+},
+{
+"n": 334,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | addition of policy check to fail plan if target_max_gpus > max_total_gpus"
+},
+{
+"n": 335,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "Sean Gallagher | REQUESTED | hw_class"
+},
+{
+"n": 336,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | addition of max_total_gpus"
+},
+{
+"n": 337,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Sergio Costa | REQUESTED | prefixing resources with burst_pool_"
+},
+{
+"n": 338,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Sean Gallagher | REQUESTED | annotation/tag for correlation of pool_id + hw_class in dashboards"
+},
+{
+"n": 339,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | burst_pool_saturation"
+},
+{
+"n": 340,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | change of default alert routing"
+},
+{
+"n": 341,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "hw_class | LOCATED_IN | dashboards"
+},
+{
+"n": 342,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "CI | CHECKS | enabled"
+},
+{
+"n": 343,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | addition of dashboard annotation label"
+},
+{
+"n": 344,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "runtime scheduling | REQUIRES | taint key"
+},
+{
+"n": 345,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "provisioning failures | SENDS_TO | page"
+},
+{
+"n": 346,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "Sean Gallagher | REQUESTED | pool_id"
+},
+{
+"n": 347,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Keiko Yamamoto | REQUESTED | stable and shared taint key"
+},
+{
+"n": 348,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "policy check | CHECKS | target_max_gpus"
+},
+{
+"n": 349,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "Keiko Yamamoto | REQUESTED | taint key"
+},
+{
+"n": 350,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "provisioning failures | APPLIES_TO | page"
+},
+{
+"n": 351,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | update of prod effective_enabled to require (enabled && ack && allowlisted)"
+},
+{
+"n": 352,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | export of taint key via outputs"
+},
+{
+"n": 353,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "taint key | HAS_VALUE | redwood.ai/burst-only"
+},
+{
+"n": 354,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "node readiness | SENDS_TO | page"
+},
+{
+"n": 355,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "staging | APPLIES_TO | ticket"
+},
+{
+"n": 356,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "runbook | LOCATED_IN | alert annotations"
+},
+{
+"n": 357,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | push of update"
+},
+{
+"n": 358,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "staging | SENDS_TO | ticket"
+},
+{
+"n": 359,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "saturation warnings | SENDS_TO | ticket"
+},
+{
+"n": 360,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "autoscaler max nodes | HAS_TARGET_OR_LIMIT | fleet safety cap var"
+},
+{
+"n": 361,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "pool_id | LOCATED_IN | dashboards"
+},
+{
+"n": 362,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | update to use redwood.ai/burst-only across all envs"
+},
+{
+"n": 363,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | addition of pool_id + hw_class tags everywhere"
+},
+{
+"n": 364,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "policy check | CHECKS | max_total_gpus"
+},
+{
+"n": 365,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "node readiness | APPLIES_TO | page"
+},
+{
+"n": 366,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Irene Choi | REQUESTED | requirement of allowlist + ack var both"
+},
+{
+"n": 367,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Vanessa Ortiz | CARRIED_OUT | renaming of resources to burst_pool_saturation and burst_pool_node_ready"
+},
+{
+"n": 368,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "CI | CHECKS | allowlist"
+},
+{
+"n": 369,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Irene Choi | REQUESTED | prod defaults to enabled=false even if vars are mis-set"
+},
+{
+"n": 370,
+"from": [
+"oa"
+],
+"case": "fresh-08",
+"fact": "saturation warnings | APPLIES_TO | ticket"
+},
+{
+"n": 371,
+"from": [
+"ours"
+],
+"case": "fresh-08",
+"fact": "Sergio Costa | REQUESTED | naming conventions for alerts/recording rules to match burst metrics taxonomy"
+},
+{
+"n": 372,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "text-generation | LOCATED_IN | US-WEST region"
+},
+{
+"n": 373,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "canary | KIND_OF | canary"
+},
+{
+"n": 374,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "degraded output quality | CHECKS | output"
+},
+{
+"n": 375,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "Full service recovery | KIND_OF | Full service recovery"
+},
+{
+"n": 376,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "quality | KIND_OF | degraded output quality"
+},
+{
+"n": 377,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "stale or duplicated content | AFFECTS | requests"
+},
+{
+"n": 378,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "Mitigations | HAS_STATUS | in place"
+},
+{
+"n": 379,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "text-generation | PRODUCES | completions"
+},
+{
+"n": 380,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "KV-cache invalidation | AFFECTS | stale prefix entries"
+},
+{
+"n": 381,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "Full service recovery | AFFECTS | impacted routes"
+},
+{
+"n": 382,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "autoscaler | KIND_OF | autoscaler"
+},
+{
+"n": 383,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "post-incident summary | APPLIES_TO | customers"
+},
+{
+"n": 384,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "2028-01-11T21:34:00Z | HAPPENED_ON | normal operation"
+},
+{
+"n": 385,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "intermittent incorrect completions | AFFECTS | completions"
+},
+{
+"n": 386,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "impacted routes | LOCATED_IN | US-WEST"
+},
+{
+"n": 387,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "recommended actions | KIND_OF | recommended actions"
+},
+{
+"n": 388,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "customers | REQUIRES | recommended actions"
+},
+{
+"n": 389,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "customer data | HAS_STATUS | not lost"
+},
+{
+"n": 390,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "stale or duplicated content | KIND_OF | stale or duplicated content"
+},
+{
+"n": 391,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "traffic | KIND_OF | traffic"
+},
+{
+"n": 392,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "service recovery | HAS_STATUS | confirmed"
+},
+{
+"n": 393,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "healthy capacity | KIND_OF | healthy capacity"
+},
+{
+"n": 394,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "operation | KIND_OF | operation"
+},
+{
+"n": 395,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "entries | KIND_OF | entries"
+},
+{
+"n": 396,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "quality | KIND_OF | quality"
+},
+{
+"n": 397,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "increased latency | KIND_OF | latency"
+},
+{
+"n": 398,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "service | KIND_OF | service"
+},
+{
+"n": 399,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "latency | HAS_STATUS | Normal"
+},
+{
+"n": 400,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "intermittent incorrect completions | AFFECTS | text-generation"
+},
+{
+"n": 401,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "autoscaler | PART_OF | canary autoscaler policy"
+},
+{
+"n": 402,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-09",
+"fact": "Dedicated capacity pools | USES | shared routing plane"
+},
+{
+"n": 403,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "failover | PREVENTS | degraded output quality"
+},
+{
+"n": 404,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "KV-cache invalidation | APPLIES_TO | stale prefix entries"
+},
+{
+"n": 405,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "healthy capacity | PART_OF | Dedicated capacity pools"
+},
+{
+"n": 406,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "cache reconciliations | KIND_OF | cache reconciliations"
+},
+{
+"n": 407,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "stale prefix entries | LOCATED_IN | KV-cache"
+},
+{
+"n": 408,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "no lost customer data | HAS_VALUE | customer data"
+},
+{
+"n": 409,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "text-generation | LOCATED_IN | US-WEST"
+},
+{
+"n": 410,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "canary | PART_OF | canary autoscaler policy"
+},
+{
+"n": 411,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "disabled canary autoscaler policy | AFFECTS | canary autoscaler policy"
+},
+{
+"n": 412,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "normal operation | KIND_OF | operation"
+},
+{
+"n": 413,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "post-incident summary | KIND_OF | post-incident summary"
+},
+{
+"n": 414,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "completions | KIND_OF | completions"
+},
+{
+"n": 415,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "impacted routes | KIND_OF | impacted routes"
+},
+{
+"n": 416,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "controlled rollbacks | KIND_OF | controlled rollbacks"
+},
+{
+"n": 417,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "incident | KIND_OF | incident"
+},
+{
+"n": 418,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "entries | KIND_OF | stale prefix entries"
+},
+{
+"n": 419,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "completions | PART_OF | text-generation"
+},
+{
+"n": 420,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "affected nodes | KIND_OF | affected nodes"
+},
+{
+"n": 421,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "stale prefix entries | PART_OF | KV-cache"
+},
+{
+"n": 422,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "recommended actions | APPLIES_TO | customers"
+},
+{
+"n": 423,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "pool | KIND_OF | pool"
+},
+{
+"n": 424,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "requests | HAS_STATUS | succeed"
+},
+{
+"n": 425,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "customer data | KIND_OF | customer data"
+},
+{
+"n": 426,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "requests | PRODUCES | stale or duplicated content"
+},
+{
+"n": 427,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "normal latency | KIND_OF | latency"
+},
+{
+"n": 428,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "last-known-good routing tables | REPLACES | last-known-good routing tables"
+},
+{
+"n": 429,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "applied KV-cache invalidation | AFFECTS | KV-cache"
+},
+{
+"n": 430,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "traffic | SENDS_TO | healthy capacity"
+},
+{
+"n": 431,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "operation | KIND_OF | normal operation"
+},
+{
+"n": 432,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-09",
+"fact": "Hosted text-generation API | LOCATED_IN | US-WEST"
+},
+{
+"n": 433,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "customers | REQUIRES | post-incident summary"
+},
+{
+"n": 434,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "operation | HAPPENED_ON | 2028-01-11T21:34:00Z"
+},
+{
+"n": 435,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "reverted to last-known-good routing tables | AFFECTS | last-known-good routing tables"
+},
+{
+"n": 436,
+"from": [
+"ours"
+],
+"case": "fresh-09",
+"fact": "canary autoscaler policy | HAS_STATUS | Disabled"
+},
+{
+"n": 437,
+"from": [
+"oa"
+],
+"case": "fresh-09",
+"fact": "increased latency | AFFECTS | text-generation"
+},
+{
+"n": 438,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "strict residency | PREVENTS | egress"
+},
+{
+"n": 439,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "certificate replacement | AFFECTS | healthcheck"
+},
+{
+"n": 440,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "residency pin-expiry | CAUSES | routing fallback"
+},
+{
+"n": 441,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "strict residency flag | PREVENTS | routing fallback"
+},
+{
+"n": 442,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "clearing residency binding when healthcheck returns soft-fail during certificate replacement | AFFECTS | fallback routing"
+},
+{
+"n": 443,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "12s | HAS_DURATION | edge-lb binding reconciliation"
+},
+{
+"n": 444,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "healthcheck timeout | CAUSES | p95 jump"
+},
+{
+"n": 445,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-10",
+"fact": "cert reissuance | CAUSES | TLS renegotiation"
+},
+{
+"n": 446,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "control-plane commit | HAS_DURATION | 12s"
+},
+{
+"n": 447,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "TLS renegotiation | CAUSES | 5xx bursts"
+},
+{
+"n": 448,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "control-plane commit | AFFECTS | edge-lb binding reconciliation"
+},
+{
+"n": 449,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "edge-lb | AFFECTS | residency binding"
+},
+{
+"n": 450,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "cert rotation | CAUSES | edge healthcheck flapping"
+},
+{
+"n": 451,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "delay between control-plane commit and edge-lb binding reconciliation | HAS_DURATION | 12s"
+},
+{
+"n": 452,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "egress | LOCATED_IN | non-resident regions"
+},
+{
+"n": 453,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "strict residency | PREVENTS | fallback routing"
+},
+{
+"n": 454,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "TLS renegotiation | CAUSES | short-lived 5xx bursts"
+},
+{
+"n": 455,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "rolling upgrade | AFFECTS | delay between control-plane commit and edge-lb binding reconciliation"
+},
+{
+"n": 456,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "refresh requests for tenant T-7391 | HAS_STATUS | completed"
+},
+{
+"n": 457,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "healthcheck timeout | CAUSES | egress behavior"
+},
+{
+"n": 458,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "strict residency | PREVENTS | egress to non-resident regions"
+},
+{
+"n": 459,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "rolling upgrade | AFFECTS | edge-lb binding reconciliation"
+},
+{
+"n": 460,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "control-plane logs | CHECKS | refresh requests"
+},
+{
+"n": 461,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "fallback routing | AFFECTS | egress"
+},
+{
+"n": 462,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "healthcheck | CAUSES | fallback routing"
+},
+{
+"n": 463,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "residency pin-expiry | CAUSES | routing fallback to nearest capacity (us-west-2)"
+},
+{
+"n": 464,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "healthcheck | AFFECTS | residency binding"
+},
+{
+"n": 465,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "edge-lb | CAUSES | fallback routing"
+},
+{
+"n": 466,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "routing fallback | AFFECTS | us-west-2"
+},
+{
+"n": 467,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "refresh requests | APPLIES_TO | tenant T-7391"
+},
+{
+"n": 468,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "cert rotation simulation | CAUSES | egress behavior and p95 jump"
+},
+{
+"n": 469,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "edge healthcheck flapping during cert rotation | CAUSES | routing fallback to nearest capacity (us-west-2)"
+},
+{
+"n": 470,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "new sessions | LOCATED_IN | eu-west-1"
+},
+{
+"n": 471,
+"from": [
+"ours"
+],
+"case": "fresh-10",
+"fact": "NAT session affinity | CAUSES | existing upstream TCP sessions to persist to us-west-2"
+},
+{
+"n": 472,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "Edge LB telemetry | CHECKS | NAT session affinity"
+},
+{
+"n": 473,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "upstream TCP sessions | LOCATED_IN | us-west-2"
+},
+{
+"n": 474,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "edge healthcheck flapping | CAUSES | routing fallback"
+},
+{
+"n": 475,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "healthcheck | HAS_VALUE | soft-fail"
+},
+{
+"n": 476,
+"from": [
+"oa"
+],
+"case": "fresh-10",
+"fact": "NAT session affinity | AFFECTS | upstream TCP sessions"
+},
+{
+"n": 477,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "examples consumers | REQUESTED | docs/how-tos"
+},
+{
+"n": 478,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "quickstart | APPLIES_TO | local development"
+},
+{
+"n": 479,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "quickstart | PREVENTS | production use"
+},
+{
+"n": 480,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | USES | small state machine"
+},
+{
+"n": 481,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | USES | Express server"
+},
+{
+"n": 482,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "onboarding feedback | CAUSES | interactive debugging surface"
+},
+{
+"n": 483,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "/replay | PRODUCES | replay session traces"
+},
+{
+"n": 484,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-11",
+"fact": "/generate | PRODUCES | streaming chunks"
+},
+{
+"n": 485,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | USES | /replay"
+},
+{
+"n": 486,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "ts/ and py/ bindings | PRODUCES | structured outputs"
+},
+{
+"n": 487,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "docs/how-tos | DOCUMENTED_IN | local setup"
+},
+{
+"n": 488,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "/cache | PRODUCES | simulated KV get/put"
+},
+{
+"n": 489,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "ts/ and py/ bindings | USES | Redwood SDK calls"
+},
+{
+"n": 490,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "examples consumers | USES | docs/how-tos"
+},
+{
+"n": 491,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PRODUCES | /cache"
+},
+{
+"n": 492,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "quickstart | APPLIES_TO | examples"
+},
+{
+"n": 493,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-11",
+"fact": ".github/workflows/quickstart-smoke.yml | USES | devcontainer"
+},
+{
+"n": 494,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "devcontainer | HAS_VALUE | headless mode"
+},
+{
+"n": 495,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "quickstart | APPLIES_TO | onboarding"
+},
+{
+"n": 496,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "interactive debugging surface | APPLIES_TO | existing RAG quickstarts"
+},
+{
+"n": 497,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "ts/ and py/ bindings | USES | Redwood SDK"
+},
+{
+"n": 498,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | PRODUCES | step forward/back facilities"
+},
+{
+"n": 499,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | SENDS_TO | /replay"
+},
+{
+"n": 500,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PRODUCES | /replay"
+},
+{
+"n": 501,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "interactive debugging surface | REPLACES | existing RAG quickstarts"
+},
+{
+"n": 502,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | PRODUCES | timeline of prompt transformations and tool results"
+},
+{
+"n": 503,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | PRODUCES | diff view"
+},
+{
+"n": 504,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PROVIDES | /cache"
+},
+{
+"n": 505,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "onboarding feedback | REQUESTED | interactive debugging surface"
+},
+{
+"n": 506,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PROVIDES | /generate"
+},
+{
+"n": 507,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": ".github/workflows/quickstart-smoke.yml | USES | scripted session"
+},
+{
+"n": 508,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "production consumers | REQUESTED | docs/how-tos"
+},
+{
+"n": 509,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PROVIDES | /replay"
+},
+{
+"n": 510,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "ts/ and py/ bindings | USES | tool implementations"
+},
+{
+"n": 511,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "examples consumers | REQUIRES | docs/how-tos"
+},
+{
+"n": 512,
+"from": [
+"ours"
+],
+"case": "fresh-11",
+"fact": "/cache | PROVIDES | simulated KV get/put"
+},
+{
+"n": 513,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "rag-stub/runtime/index.js | PRODUCES | /generate"
+},
+{
+"n": 514,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-11",
+"fact": "toolchain-debugger/src/ | USES | React"
+},
+{
+"n": 515,
+"from": [
+"oa"
+],
+"case": "fresh-11",
+"fact": "/generate | REQUIRES | prompt"
+},
+{
+"n": 516,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "verified_domains check for SCIM writes to Dedicated tenants | PREVENTS | cross-tenant provisioning"
+},
+{
+"n": 517,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "IdP | PRODUCES | mail attribute"
+},
+{
+"n": 518,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM call | HAS_VALUE | 403"
+},
+{
+"n": 519,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "ida-acme | CARRIED_OUT | uploaded SAML metadata"
+},
+{
+"n": 520,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "raj-infra | CARRIED_OUT | saw a similar failure last month"
+},
+{
+"n": 521,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "assertion email domain | HAS_VALUE | user@eng.acme.com"
+},
+{
+"n": 522,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Lucy | RESPONSIBLE_FOR | pricing"
+},
+{
+"n": 523,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "403 | AFFECTS | IdP"
+},
+{
+"n": 524,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "primaryEmail | HAS_VALUE | acme.com"
+},
+{
+"n": 525,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "SCIM API | PRODUCES | domain_not_allowed"
+},
+{
+"n": 526,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "verified_domains check | APPLIES_TO | SCIM writes"
+},
+{
+"n": 527,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "ida-acme | CARRIED_OUT | set the SCIM base URL"
+},
+{
+"n": 528,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Lucy | REQUESTED | manual users"
+},
+{
+"n": 529,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Ida | CARRIED_OUT | SAML metadata"
+},
+{
+"n": 530,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "temporary process | REQUIRES | limited scope API key"
+},
+{
+"n": 531,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "platform | CHECKS | verified_domains check for SCIM writes to Dedicated tenants"
+},
+{
+"n": 532,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "SCIM | REQUIRES | emails[0].value by default"
+},
+{
+"n": 533,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Ida | CARRIED_OUT | SCIM base URL"
+},
+{
+"n": 534,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Omar | REQUESTED | SCIM logs"
+},
+{
+"n": 535,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "omar-solutions | REQUESTED | SCIM logs from their attempt"
+},
+{
+"n": 536,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "Acme | HAS_STATUS | security questionnaire in flight"
+},
+{
+"n": 537,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "SCIM call | HAS_STATUS | error: 403 \"domain_not_allowed\""
+},
+{
+"n": 538,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "Acme | REQUESTED | manually provision a few admin accounts while they sort IdP domain claims"
+},
+{
+"n": 539,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM call | HAS_VALUE | domain_not_allowed"
+},
+{
+"n": 540,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "SCIM user list | USES | primaryEmail acme.com"
+},
+{
+"n": 541,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Acme | USES | security questionnaire"
+},
+{
+"n": 542,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "assertion email domain | KIND_OF | verified domain"
+},
+{
+"n": 543,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM user list | USES | primaryEmail"
+},
+{
+"n": 544,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "verified_domains check | PREVENTS | cross-tenant provisioning"
+},
+{
+"n": 545,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "Acme POC | HAS_STATUS | blocked on SSO/SCIM"
+},
+{
+"n": 546,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "temporary process | APPLIES_TO | onboarding"
+},
+{
+"n": 547,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "Acme | REQUESTED | confirm Dedicated pool quotas before we spin up manual users"
+},
+{
+"n": 548,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "provisioning users into the Dedicated pool | CAUSES | 403 error"
+},
+{
+"n": 549,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "mail attribute | HAS_VALUE | user@eng.acme.com"
+},
+{
+"n": 550,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Acme POC | REQUIRES | SSO/SCIM"
+},
+{
+"n": 551,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "omar-solutions | REQUESTED | SCIM payload (redact PII)"
+},
+{
+"n": 552,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "verified domain | LOCATED_IN | tenant"
+},
+{
+"n": 553,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM writes | LOCATED_IN | Dedicated tenants"
+},
+{
+"n": 554,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM API | HAS_VALUE | domain_not_allowed"
+},
+{
+"n": 555,
+"from": [
+"ours"
+],
+"case": "fresh-12",
+"fact": "sara-enterprise | CARRIED_OUT | flagging: Acme has a security questionnaire in flight"
+},
+{
+"n": 556,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "SCIM | REQUIRES | emails[0].value"
+},
+{
+"n": 557,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "403 | AFFECTS | tenant verified domains"
+},
+{
+"n": 558,
+"from": [
+"oa"
+],
+"case": "fresh-12",
+"fact": "Omar | REQUESTED | SCIM payload"
+},
+{
+"n": 559,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Monthly committed spend ranges | PART_OF | Internal approval matrix"
+},
+{
+"n": 560,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Effective per-token price | PART_OF | Internal approval matrix"
+},
+{
+"n": 561,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Legal | REQUIRES | EIN"
+},
+{
+"n": 562,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Conversion table | APPLIES_TO | USD"
+},
+{
+"n": 563,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Legal | REQUIRES | Named contract signee"
+},
+{
+"n": 564,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Sanjay Patel | MEMBER_OF | AcmeTech"
+},
+{
+"n": 565,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "finance policy | REQUIRES | invoices to reference a PO"
+},
+{
+"n": 566,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Billing | PROVIDES | NET30"
+},
+{
+"n": 567,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Named contract signee | KIND_OF | CEO"
+},
+{
+"n": 568,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Finance policy | REQUIRES | PO"
+},
+{
+"n": 569,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Ben Carter | MEMBER_OF | redwood"
+},
+{
+"n": 570,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Conversion table | PART_OF | SOW"
+},
+{
+"n": 571,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "hybrid | PROVIDES | PO-based invoice"
+},
+{
+"n": 572,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "NET30 | APPLIES_TO | Invoices"
+},
+{
+"n": 573,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Named contract signee | KIND_OF | Head of Revenue"
+},
+{
+"n": 574,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Erin Cole | REQUESTED | confirmation of final numbers for three bands"
+},
+{
+"n": 575,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Mid | PART_OF | Final mapping"
+},
+{
+"n": 576,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Erin Cole | MEMBER_OF | AcmeTech"
+},
+{
+"n": 577,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Scale | PART_OF | Final mapping"
+},
+{
+"n": 578,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Monthly invoice | HAS_VALUE | Committed amount"
+},
+{
+"n": 579,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Marissa | REQUESTED | confirmation of who can sign PreferredVendorForm_Acme.pdf"
+},
+{
+"n": 580,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Procurement | REQUESTED | specific bands called out"
+},
+{
+"n": 581,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Marissa | MEMBER_OF | Redwood Inference"
+},
+{
+"n": 582,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "legal | REQUIRES | laura_bennett or GC to sign PreferredVendorForm_Acme.pdf"
+},
+{
+"n": 583,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Committed spend band (monthly) | PART_OF | Hybrid"
+},
+{
+"n": 584,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "PreferredVendorForm_Acme.pdf | APPROVED | laura_bennett"
+},
+{
+"n": 585,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Baseline | PART_OF | Final mapping"
+},
+{
+"n": 586,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "marissa_cole | MEMBER_OF | Redwood Inference"
+},
+{
+"n": 587,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Procurement | REVIEWED | spreadsheet"
+},
+{
+"n": 588,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Marissa | MEMBER_OF | Partnerships Ops"
+},
+{
+"n": 589,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "finance policy | REQUIRES | invoices to be rendered as a fixed invoice amount"
+},
+{
+"n": 590,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Marissa Cole | MEMBER_OF | redwood"
+},
+{
+"n": 591,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Finance policy | REQUIRES | Fixed invoice amount"
+},
+{
+"n": 592,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "procurement | REQUESTED | final mapping"
+},
+{
+"n": 593,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Conversion table | APPLIES_TO | Tokens"
+},
+{
+"n": 594,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Marissa | PROPOSED | hybrid"
+},
+{
+"n": 595,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Final mapping | APPLIES_TO | PO"
+},
+{
+"n": 596,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Erin Cole | MEMBER_OF | Acme Tech"
+},
+{
+"n": 597,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Sanjay Patel | MEMBER_OF | Acme Tech"
+},
+{
+"n": 598,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "PreferredVendorForm_Acme.pdf | APPROVED | GC"
+},
+{
+"n": 599,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "PO number | APPLIES_TO | Invoices"
+},
+{
+"n": 600,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "hybrid | PROVIDES | usage elasticity"
+},
+{
+"n": 601,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "committed spend band | HAS_VALUE | $25k/mo min for commercial"
+},
+{
+"n": 602,
+"from": [
+"ours"
+],
+"case": "fresh-13",
+"fact": "Procurement | REQUESTED | associated effective per-token price when the band is met"
+},
+{
+"n": 603,
+"from": [
+"oa"
+],
+"case": "fresh-13",
+"fact": "Month-end true-up | PART_OF | Hybrid"
+},
+{
+"n": 604,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "rollback failure | CAUSES | pager"
+},
+{
+"n": 605,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "emergency throttle circuit | CHECKS | control-plane errors"
+},
+{
+"n": 606,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Controller | REQUIRES | apply_cooldown between intent submissions"
+},
+{
+"n": 607,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "error_factor | HAS_VALUE | 1 + (error_rate * 5)"
+},
+{
+"n": 608,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Credits | HAS_TARGET_OR_LIMIT | banked_credit_max"
+},
+{
+"n": 609,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Safety | REQUIRES | per-tenant max_cap_multiplier"
+},
+{
+"n": 610,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "banked_credit_max | HAS_VALUE | 10% of committed capacity"
+},
+{
+"n": 611,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "proportional_step | REQUIRES | max_step"
+},
+{
+"n": 612,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Safety | REQUIRES | per-tenant ramp ceiling"
+},
+{
+"n": 613,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "banked_credit_max | REQUIRES | committed capacity"
+},
+{
+"n": 614,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "degradation in p95 | CAUSES | automated rollback"
+},
+{
+"n": 615,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "w_L | HAS_VALUE | 0.3"
+},
+{
+"n": 616,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "burst_patch | REQUIRES | half-life"
+},
+{
+"n": 617,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "emergency throttle circuit | CHECKS | cumulative scale events"
+},
+{
+"n": 618,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "final_intent | HAS_VALUE | current_capacity + proportional_step + burst_patch"
+},
+{
+"n": 619,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Fusion | USES | trimmed mean"
+},
+{
+"n": 620,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "automated rollback | REQUIRES | pager"
+},
+{
+"n": 621,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "error_factor | REQUIRES | error_rate"
+},
+{
+"n": 622,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "proportional_step | REQUIRES | current_capacity"
+},
+{
+"n": 623,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "w_Q | HAS_VALUE | 0.15"
+},
+{
+"n": 624,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "apply_cooldown | APPLIES_TO | final_intent"
+},
+{
+"n": 625,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "throughput_util | REQUIRES | observed_throughput"
+},
+{
+"n": 626,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "queue_pressure | REQUIRES | inflight"
+},
+{
+"n": 627,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "p95 degradation | HAS_DURATION | 3 mins"
+},
+{
+"n": 628,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "throughput_util | HAS_VALUE | min(2, observed_throughput / committed_throughput)"
+},
+{
+"n": 629,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "pager | CHECKS | SLA"
+},
+{
+"n": 630,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "final_intent | REQUIRES | current_capacity"
+},
+{
+"n": 631,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "trimmed mean | USES | latency_pressure"
+},
+{
+"n": 632,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "control-plane errors | REQUIRES | threshold"
+},
+{
+"n": 633,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "max_cap_multiplier | HAS_VALUE | 3x committed"
+},
+{
+"n": 634,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "trimmed mean | USES | throughput_util"
+},
+{
+"n": 635,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "w_E | HAS_VALUE | 0.05"
+},
+{
+"n": 636,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "queue_pressure | REQUIRES | concurrency_target"
+},
+{
+"n": 637,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "trimmed mean | USES | error_factor"
+},
+{
+"n": 638,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "queue_pressure | HAS_VALUE | sigmoid(inflight / concurrency_target) mapped to [0.0, 2.0]"
+},
+{
+"n": 639,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "ramp ceiling | APPLIES_TO | max_ramp_percent_per_minute"
+},
+{
+"n": 640,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "ramp ceiling | HAS_VALUE | max_ramp_percent_per_minute"
+},
+{
+"n": 641,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "burst_patch | REQUIRES | credits"
+},
+{
+"n": 642,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "trimmed mean | USES | queue_pressure"
+},
+{
+"n": 643,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "p95 degradation | HAS_VALUE | >30%"
+},
+{
+"n": 644,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "throughput_util | REQUIRES | committed_throughput"
+},
+{
+"n": 645,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "final_intent | REQUIRES | burst_patch"
+},
+{
+"n": 646,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "proportional_step | HAS_VALUE | clamp(round((T - 1) * current_capacity), -max_step, +max_step)"
+},
+{
+"n": 647,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "console | PROVIDES | w_u"
+},
+{
+"n": 648,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "final_intent | REQUIRES | proportional_step"
+},
+{
+"n": 649,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "w_u | HAS_VALUE | 0.5"
+},
+{
+"n": 650,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "Burst_patch | USES | credits"
+},
+{
+"n": 651,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "credit_rate | REQUIRES | spare_capacity"
+},
+{
+"n": 652,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "automated rollback | REQUIRES | previous stable capacity"
+},
+{
+"n": 653,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "global emergency throttle circuit | PREVENTS | cumulative scale events"
+},
+{
+"n": 654,
+"from": [
+"ours"
+],
+"case": "fresh-14",
+"fact": "latency_pressure | HAS_VALUE | min(3, p95_ms / target_p95_ms)"
+},
+{
+"n": 655,
+"from": [
+"oa"
+],
+"case": "fresh-14",
+"fact": "latency_pressure | REQUIRES | target_p95_ms"
+},
+{
+"n": 656,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Test harness | PRODUCES | Cost vs latency differences"
+},
+{
+"n": 657,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | running same workload on recommended dedicated config in test harness"
+},
+{
+"n": 658,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | API consistency across modes"
+},
+{
+"n": 659,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | TTLs and eviction policy for sensitive prompts"
+},
+{
+"n": 660,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Routing policies | APPLIES_TO | Low-priority requests"
+},
+{
+"n": 661,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Routing policies | APPLIES_TO | Cheaper regions"
+},
+{
+"n": 662,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Dedicated pilot | HAS_DURATION | Four weeks"
+},
+{
+"n": 663,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Route-level permissions | LOCATED_IN | Console"
+},
+{
+"n": 664,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | avoiding sharing KV across tenants"
+},
+{
+"n": 665,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Leila Chen | REQUESTED | Rollout policies"
+},
+{
+"n": 666,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | per-tenant cache scoping"
+},
+{
+"n": 667,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Maya Ortiz | REQUESTED | rate limits information"
+},
+{
+"n": 668,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | route-level permissions in the Console"
+},
+{
+"n": 669,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | capturing p95 latency, token burn, and error rate"
+},
+{
+"n": 670,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Maya Ortiz | REQUESTED | Prefix caching"
+},
+{
+"n": 671,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | canary deployments"
+},
+{
+"n": 672,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | running prompt set and production-like traffic for 7–14 days"
+},
+{
+"n": 673,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Automatic fallback policies | APPLIES_TO | Cheaper variant"
+},
+{
+"n": 674,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | automatic fallback policies"
+},
+{
+"n": 675,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | API key scoping"
+},
+{
+"n": 676,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | SCIM provisioning for enterprise"
+},
+{
+"n": 677,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROVIDES | SSO integration for enterprise"
+},
+{
+"n": 678,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Jamal Peters | REQUESTED | realistic milestones for dedicated pilot in four weeks"
+},
+{
+"n": 679,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "API key scoping | LOCATED_IN | Console"
+},
+{
+"n": 680,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Jamal Peters | REQUESTED | Quality"
+},
+{
+"n": 681,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Sara Lin | PROVIDES | routing policies"
+},
+{
+"n": 682,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Sara Lin | PROPOSED | Tiered rate limits"
+},
+{
+"n": 683,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Maya Ortiz | REQUESTED | Tiered rate limits"
+},
+{
+"n": 684,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Jamal Peters | REQUESTED | suggested experiment"
+},
+{
+"n": 685,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | hosted pilot with 50k credit"
+},
+{
+"n": 686,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Routing policies | APPLIES_TO | Model variants"
+},
+{
+"n": 687,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Maya Ortiz | REQUESTED | KV cache"
+},
+{
+"n": 688,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Maya Ortiz | REQUESTED | information on KV cache and prefix caching gotchas"
+},
+{
+"n": 689,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Recommended dedicated config | LOCATED_IN | Test harness"
+},
+{
+"n": 690,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Eviction policy | APPLIES_TO | Sensitive prompts"
+},
+{
+"n": 691,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | API key scoping"
+},
+{
+"n": 692,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Sara Lin | PROVIDES | higher limits and predictable throughput for Dedicated"
+},
+{
+"n": 693,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Devon Park | PROPOSED | Route-level permissions"
+},
+{
+"n": 694,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Leila Chen | REQUESTED | Route-level RBAC"
+},
+{
+"n": 695,
+"from": [
+"ours"
+],
+"case": "fresh-15",
+"fact": "Sara Lin | PROVIDES | tiered rate limits for Hosted"
+},
+{
+"n": 696,
+"from": [
+"oa"
+],
+"case": "fresh-15",
+"fact": "Jamal Peters | REQUESTED | Cost vs latency differences"
+},
+{
+"n": 697,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "eu-west | LOCATED_IN | public status page"
+},
+{
+"n": 698,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Naomi Feldman | REQUESTED | Ownership fields"
+},
+{
+"n": 699,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Ownership fields | LOCATED_IN | repo"
+},
+{
+"n": 700,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Rafael Mendes | REQUESTED | documentation of rename/deprecation policy"
+},
+{
+"n": 701,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | test coverage"
+},
+{
+"n": 702,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Aisha Bello | APPROVED | Final review"
+},
+{
+"n": 703,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Aisha Bello | REQUESTED | auto_updates_enabled"
+},
+{
+"n": 704,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "ownership | HAS_STATUS | internal metadata"
+},
+{
+"n": 705,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Aisha Bello | APPROVED | Review conversation"
+},
+{
+"n": 706,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | kebab-case"
+},
+{
+"n": 707,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Christine Wong | APPROVED | Final review"
+},
+{
+"n": 708,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "deprecation | REQUIRES | public_enabled=false"
+},
+{
+"n": 709,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "auto_updates_enabled | REQUIRES | public_enabled"
+},
+{
+"n": 710,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Rafael Mendes | APPROVED | Final review"
+},
+{
+"n": 711,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "ap-south-1 | HAS_STATUS | not live"
+},
+{
+"n": 712,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "component_id | HAS_STATUS | immutable"
+},
+{
+"n": 713,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "auto_updates_enabled | REQUIRES | false"
+},
+{
+"n": 714,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Naomi Feldman | APPROVED | Final review"
+},
+{
+"n": 715,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Rafael Mendes | APPROVED | Review conversation"
+},
+{
+"n": 716,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Christine Wong | APPROVED | Review conversation"
+},
+{
+"n": 717,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "regions | HAS_VALUE | us-east"
+},
+{
+"n": 718,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "public_enabled=false | REQUIRES | auto_updates_enabled=false"
+},
+{
+"n": 719,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Rafael Mendes | REQUESTED | component_id"
+},
+{
+"n": 720,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "allowed regions | HAS_VALUE | eu-west"
+},
+{
+"n": 721,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | regions"
+},
+{
+"n": 722,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "allowed regions | HAS_VALUE | us-east"
+},
+{
+"n": 723,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | rule"
+},
+{
+"n": 724,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Rafael Mendes | REQUESTED | stricter component_id format"
+},
+{
+"n": 725,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "allowed regions | HAS_VALUE | us-west"
+},
+{
+"n": 726,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "regions | HAS_VALUE | eu-west"
+},
+{
+"n": 727,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | regex for kebab-case"
+},
+{
+"n": 728,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | note in README"
+},
+{
+"n": 729,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Christine Wong | PROPOSED | locking to currently public regions only"
+},
+{
+"n": 730,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Aisha Bello | PROPOSED | Cross-field rule"
+},
+{
+"n": 731,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "us-east | LOCATED_IN | public status page"
+},
+{
+"n": 732,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "us-west | LOCATED_IN | public status page"
+},
+{
+"n": 733,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Christine Wong | REQUESTED | regions"
+},
+{
+"n": 734,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Ownership fields | PART_OF | Slack channels"
+},
+{
+"n": 735,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "regions | HAS_VALUE | us-west"
+},
+{
+"n": 736,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "repo | HAS_STATUS | internal-only"
+},
+{
+"n": 737,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "regions | AFFECTS | ap-south-1"
+},
+{
+"n": 738,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | update of allowed regions"
+},
+{
+"n": 739,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "deprecation | REQUIRES | 30d"
+},
+{
+"n": 740,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "Naomi Feldman | APPROVED | Review conversation"
+},
+{
+"n": 741,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Naomi Feldman | MEMBER_OF | security/compliance"
+},
+{
+"n": 742,
+"from": [
+"oa"
+],
+"case": "fresh-16",
+"fact": "regions | APPLIES_TO | taxonomy doc"
+},
+{
+"n": 743,
+"from": [
+"ours"
+],
+"case": "fresh-16",
+"fact": "Allison Grant | CARRIED_OUT | clarification of policy in README"
+},
+{
+"n": 744,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "carmen | APPROVED | burst_budget"
+},
+{
+"n": 745,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "kevin | HAPPENED_ON | 2026-03-12T15:18:41Z"
+},
+{
+"n": 746,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "admission control | AFFECTS | GPU-util metric"
+},
+{
+"n": 747,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "autoscaler | HAS_VALUE | scale_up cooldown"
+},
+{
+"n": 748,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | CARRIED_OUT | increase redwood-dedicated-nyc-3:burst_budget by 600"
+},
+{
+"n": 749,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | PROPOSED | check request mix"
+},
+{
+"n": 750,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | REQUESTED | confirmation of routing fallback for SLA"
+},
+{
+"n": 751,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "burst_budget | HAS_DURATION | 1 hour"
+},
+{
+"n": 752,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "payload lengths | HAS_VALUE | baseline"
+},
+{
+"n": 753,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "raj | HAS_TARGET_OR_LIMIT | 30m window"
+},
+{
+"n": 754,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | REQUESTED | playbook for temporary routing"
+},
+{
+"n": 755,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | REQUESTED | approval"
+},
+{
+"n": 756,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "redwood-dedicated-nyc-3:burst_budget | HAPPENED_ON | 2026-03-12T15:18:41Z"
+},
+{
+"n": 757,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "redwood-dedicated-nyc-3 | HAS_VALUE | burst_budget"
+},
+{
+"n": 758,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-17",
+"fact": "raj | APPROVED | routing fallback"
+},
+{
+"n": 759,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "postmortem | REQUIRES | autoscaler cooldown behavior and metrics"
+},
+{
+"n": 760,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "kevin | CARRIED_OUT | redwood-dedicated-nyc-3"
+},
+{
+"n": 761,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | CARRIED_OUT | Patch applied"
+},
+{
+"n": 762,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "kevin | PROPOSED | min_replicas"
+},
+{
+"n": 763,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | PROPOSED | Increase pool burst_budget by +600 tokens/sec for 1 hour"
+},
+{
+"n": 764,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | PROPOSED | routing fallback"
+},
+{
+"n": 765,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-17",
+"fact": "scale_up cooldown | HAS_VALUE | 300s"
+},
+{
+"n": 766,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "routing fallback | APPLIES_TO | SLA"
+},
+{
+"n": 767,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "drew | CHECKS | autoscaler logs"
+},
+{
+"n": 768,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "routing fallback | USES | regional-fallback pool"
+},
+{
+"n": 769,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "raj | CARRIED_OUT | confirmation of payload lengths"
+},
+{
+"n": 770,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | PROPOSED | Temporarily bump min_replicas to 4"
+},
+{
+"n": 771,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | APPROVED | increasing burst_budget and min_replicas"
+},
+{
+"n": 772,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "routing fallback | HAS_VALUE | 20%"
+},
+{
+"n": 773,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "postmortem | REQUIRES | playbook for temporary routing"
+},
+{
+"n": 774,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "synthetic metric | AFFECTS | autoscaler"
+},
+{
+"n": 775,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "admission control | AFFECTS | autoscaler"
+},
+{
+"n": 776,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "postmortem | REQUIRES | burst budget sizing guidance"
+},
+{
+"n": 777,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | REQUESTED | autoscaler cooldown behavior and metrics"
+},
+{
+"n": 778,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "TPS spike | CAUSES | credits depletion"
+},
+{
+"n": 779,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | REQUESTED | exact timeline"
+},
+{
+"n": 780,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "TPS spike | CAUSES | new campaign"
+},
+{
+"n": 781,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "carmen | REQUESTED | burst budget sizing guidance"
+},
+{
+"n": 782,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "kevin | PROPOSED | burst_budget"
+},
+{
+"n": 783,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "admission control | AFFECTS | GPU-util metric reporting"
+},
+{
+"n": 784,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | CHECKS | admission_control events"
+},
+{
+"n": 785,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "new campaign | CAUSES | TPS spike"
+},
+{
+"n": 786,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "burst_budget | HAS_VALUE | 600 tokens/sec"
+},
+{
+"n": 787,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "postmortem | REQUIRES | exact timeline"
+},
+{
+"n": 788,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "carmen | APPROVED | min_replicas"
+},
+{
+"n": 789,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "raj | CARRIED_OUT | X-Burst-Credits-Remaining"
+},
+{
+"n": 790,
+"from": [
+"ours"
+],
+"case": "fresh-17",
+"fact": "kevin | REQUESTED | approval from carmen"
+},
+{
+"n": 791,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-17",
+"fact": "Retry-After | HAS_VALUE | 20"
+},
+{
+"n": 792,
+"from": [
+"oa"
+],
+"case": "fresh-17",
+"fact": "X-Burst-Credits-Remaining | HAS_DURATION | 10s"
+},
+{
+"n": 793,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "third-party billing | APPLIES_TO | Azure"
+},
+{
+"n": 794,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "size limit workaround | APPLIES_TO | v2 private images"
+},
+{
+"n": 795,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "billing parity across marketplaces for committed reserved capacity | PREVENTS | sales ops work"
+},
+{
+"n": 796,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "metered usage + seat/license based offers for Dedicated commits | APPLIES_TO | AWS"
+},
+{
+"n": 797,
+"from": [
+"ours"
+],
+"case": "fresh-18",
+"fact": "marketplace-flagged telemetry | HAS_VALUE | off by default"
+},
+{
+"n": 798,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "stubbed purchase-to-provision test account | HAPPENED_ON | April 3"
+},
+{
+"n": 799,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Azure | PROVIDES | third-party billing"
+},
+{
+"n": 800,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "AWS update | HAPPENED_ON | 2:00–8:00"
+},
+{
+"n": 801,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "contract flow | PART_OF | AWS update"
+},
+{
+"n": 802,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "confirm action items, owners, dates, and next sync cadence | HAPPENED_ON | 26:00–30:00"
+},
+{
+"n": 803,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "marketplace-imposed scan | CAUSES | rescanning"
+},
+{
+"n": 804,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "AWS update | APPLIES_TO | AWS"
+},
+{
+"n": 805,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "legal e-sign flow | APPLIES_TO | marketplace requirements"
+},
+{
+"n": 806,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "portal validation | PART_OF | AWS update"
+},
+{
+"n": 807,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "compliance ask | APPLIES_TO | marketplace-flagged telemetry"
+},
+{
+"n": 808,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Azure | REQUIRES | partner onboarding at MPN level X or Y"
+},
+{
+"n": 809,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "legal checklist | PART_OF | Azure update"
+},
+{
+"n": 810,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "long lead times | CAUSES | staged approach"
+},
+{
+"n": 811,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Container-optimized OS image | APPLIES_TO | GCP"
+},
+{
+"n": 812,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "marketplace team | PROVIDES | stubbed purchase-to-provision test account"
+},
+{
+"n": 813,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "billing parity across marketplaces for committed reserved capacity | APPLIES_TO | committed reserved capacity"
+},
+{
+"n": 814,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "listing metadata | PART_OF | GCP update"
+},
+{
+"n": 815,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "marketplace-flagged telemetry | LOCATED_IN | Private deployments"
+},
+{
+"n": 816,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "offer types | PART_OF | Azure update"
+},
+{
+"n": 817,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Azure update | HAPPENED_ON | 14:00–20:00"
+},
+{
+"n": 818,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "listing availability SLA | APPLIES_TO | partner listing"
+},
+{
+"n": 819,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "GCP | PROVIDES | Container-optimized OS image"
+},
+{
+"n": 820,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Security scan remediation | REQUIRES | marketplace-imposed scan"
+},
+{
+"n": 821,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Azure update | APPLIES_TO | Azure"
+},
+{
+"n": 822,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "GCP | PROVIDES | GKE operator packaging"
+},
+{
+"n": 823,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "Azure | REQUIRES | legal e-sign flow"
+},
+{
+"n": 824,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "GCP update | APPLIES_TO | GCP"
+},
+{
+"n": 825,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "sample AMI/container digest + SBOM | HAPPENED_ON | 2026-03-20"
+},
+{
+"n": 826,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "CVE scanning pipeline | DOCUMENTED_IN | JIRA-SEC-829"
+},
+{
+"n": 827,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "GCP update | HAPPENED_ON | 8:00–14:00"
+},
+{
+"n": 828,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "cross-cloud asks & blockers | HAPPENED_ON | 20:00–26:00"
+},
+{
+"n": 829,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "marketplace team | PRODUCES | stubbed purchase-to-provision test account"
+},
+{
+"n": 830,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "3rd-party billing steps | PART_OF | Azure update"
+},
+{
+"n": 831,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "image + trial mechanics | PART_OF | GCP update"
+},
+{
+"n": 832,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "CVE scanning pipeline | USES | marketplace feedback hook"
+},
+{
+"n": 833,
+"from": [
+"ours"
+],
+"case": "fresh-18",
+"fact": "marketplace-flagged telemetry | APPLIES_TO | Private deployments"
+},
+{
+"n": 834,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "marketplace team | HAS_TARGET_OR_LIMIT | April 3"
+},
+{
+"n": 835,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "partner onboarding at MPN level X or Y | REQUIRES | third-party billing"
+},
+{
+"n": 836,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "stubbed purchase-to-provision test account | APPLIES_TO | pilot customer flows"
+},
+{
+"n": 837,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "GKE operator packaging | APPLIES_TO | GCP"
+},
+{
+"n": 838,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "billing API | PART_OF | AWS update"
+},
+{
+"n": 839,
+"from": [
+"oa"
+],
+"case": "fresh-18",
+"fact": "SRE/infra | RESPONSIBLE_FOR | CVE scanning pipeline"
+},
+{
+"n": 840,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Procurement Team | MEMBER_OF | ClearHealth"
+},
+{
+"n": 841,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Karthik | MEMBER_OF | Infra"
+},
+{
+"n": 842,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | MEMBER_OF | ClearHealth"
+},
+{
+"n": 843,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | PROPOSED | pilot retention carveout"
+},
+{
+"n": 844,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Karthik | RESPONSIBLE_FOR | network access checklist"
+},
+{
+"n": 845,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "7-day pilot retention for metadata only | AFFECTS | QA"
+},
+{
+"n": 846,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Naomi | RESPONSIBLE_FOR | minimal contract language for key custody and emergency revocation"
+},
+{
+"n": 847,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Karthik | RESPONSIBLE_FOR | KMS handoff diagram"
+},
+{
+"n": 848,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "KMS handoff diagram | DOCUMENTED_IN | KMS"
+},
+{
+"n": 849,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Jonas | PROPOSED | rotation/incident playbook"
+},
+{
+"n": 850,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Karthik | PROPOSED | KMS handoff diagram"
+},
+{
+"n": 851,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "7-day pilot retention for metadata only | APPLIES_TO | metadata"
+},
+{
+"n": 852,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | SENDS_TO | aditya_rao"
+},
+{
+"n": 853,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | REQUESTED | KMS diagram"
+},
+{
+"n": 854,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Jonas | RESPONSIBLE_FOR | rotation/incident playbook"
+},
+{
+"n": 855,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Ben Coleman | MEMBER_OF | ClearHealth"
+},
+{
+"n": 856,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | HAS_ROLE | Director, IT Security"
+},
+{
+"n": 857,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | REQUESTED | MAP"
+},
+{
+"n": 858,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | PROPOSED | 7-day pilot retention for metadata only"
+},
+{
+"n": 859,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Karthik | RESPONSIBLE_FOR | sample terraform for service account"
+},
+{
+"n": 860,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Aditya | RESPONSIBLE_FOR | triage call"
+},
+{
+"n": 861,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Aditya | PROPOSED | finalize MAP"
+},
+{
+"n": 862,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | MEMBER_OF | Product"
+},
+{
+"n": 863,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Karthik | PROPOSED | sample terraform for service account"
+},
+{
+"n": 864,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | MEMBER_OF | Redwood Inference"
+},
+{
+"n": 865,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "pilot retention carveout | HAS_VALUE | 7 days"
+},
+{
+"n": 866,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Jonas | RESPONSIBLE_FOR | evidence pack"
+},
+{
+"n": 867,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Jonas | MEMBER_OF | Security"
+},
+{
+"n": 868,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Naomi | MEMBER_OF | Legal"
+},
+{
+"n": 869,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | PROPOSED | config guide for ephemeral cache toggles"
+},
+{
+"n": 870,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Marissa | HAS_ROLE | Director, Product"
+},
+{
+"n": 871,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "30-min call | HAS_DURATION | 30-min"
+},
+{
+"n": 872,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-19",
+"fact": "Naomi | PROPOSED | minimal contract language for key custody and emergency revocation"
+},
+{
+"n": 873,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Karthik | PROPOSED | network access checklist"
+},
+{
+"n": 874,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Aditya | PROPOSED | schedule triage call"
+},
+{
+"n": 875,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Aditya | MEMBER_OF | Sales"
+},
+{
+"n": 876,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "KMS | PART_OF | BYO/KMS onboarding"
+},
+{
+"n": 877,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Jonas | PROPOSED | evidence pack"
+},
+{
+"n": 878,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Marissa | RESPONSIBLE_FOR | pilot retention carveout"
+},
+{
+"n": 879,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | CARRIED_OUT | clearhealth_security_questionnaire_v2_completed.pdf"
+},
+{
+"n": 880,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Katie Marshall | CARRIED_OUT | booking of 2028-04-18 09:30 slot"
+},
+{
+"n": 881,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Marissa | RESPONSIBLE_FOR | config guide for ephemeral cache toggles"
+},
+{
+"n": 882,
+"from": [
+"ours"
+],
+"case": "fresh-19",
+"fact": "Aditya | PROPOSED | confirm ClearHealth scope"
+},
+{
+"n": 883,
+"from": [
+"oa"
+],
+"case": "fresh-19",
+"fact": "Aditya | RESPONSIBLE_FOR | MAP"
+},
+{
+"n": 884,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Productized eval kit for brief quality regression | LOCATED_IN | Legal"
+},
+{
+"n": 885,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Technical webinar on PHI handling and lineage | LOCATED_IN | Healthcare"
+},
+{
+"n": 886,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Cost-first email campaign with a linked calculator (A/B cost figure presentation) | PART_OF | Experiment matrix"
+},
+{
+"n": 887,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "ROI calculator for feature adoption speed vs cost | CHECKS | cost"
+},
+{
+"n": 888,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Case study stub with clinical informatics partner | USES | clinical informatics partner"
+},
+{
+"n": 889,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "infra | RESPONSIBLE_FOR | production-grade benchmarks"
+},
+{
+"n": 890,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Partner co-sell with KM vendor | USES | KM vendor"
+},
+{
+"n": 891,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Security-only brief for PMO/CISO | APPLIES_TO | PMO"
+},
+{
+"n": 892,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Productized eval kit for brief quality regression | CHECKS | brief quality regression"
+},
+{
+"n": 893,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Technical webinar on PHI handling and lineage | CHECKS | PHI"
+},
+{
+"n": 894,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "accreditation checklist | KIND_OF | NIST"
+},
+{
+"n": 895,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "ROI calculator for feature adoption speed vs cost | CHECKS | feature adoption speed"
+},
+{
+"n": 896,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "One-pager on retention and privilege controls | DOCUMENTED_IN | retention and privilege controls"
+},
+{
+"n": 897,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Gov/Defense | PROVIDES | Security-only brief for PMO/CISO"
+},
+{
+"n": 898,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Security-only brief for PMO/CISO | APPLIES_TO | CISO"
+},
+{
+"n": 899,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Hands-on lab with a data-shielded fraud reranker (invite-only) | USES | data-shielded fraud reranker"
+},
+{
+"n": 900,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Workshop: mapping clinical workflows to private deployment patterns | CHECKS | private deployment patterns"
+},
+{
+"n": 901,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Cost-first email campaign with a linked calculator (A/B cost figure presentation) | LOCATED_IN | Fintech"
+},
+{
+"n": 902,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "ROI calculator for feature adoption speed vs cost | LOCATED_IN | Enterprise SaaS"
+},
+{
+"n": 903,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-20",
+"fact": "Time from first contact to pilot activation | HAS_TARGET_OR_LIMIT | < 14 days"
+},
+{
+"n": 904,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Technical webinar on PHI handling and lineage | CHECKS | lineage"
+},
+{
+"n": 905,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "SRE-focused checklist for rollout | APPLIES_TO | SRE"
+},
+{
+"n": 906,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "SRE-focused checklist for rollout | APPLIES_TO | rollout"
+},
+{
+"n": 907,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Workshop: mapping clinical workflows to private deployment patterns | CHECKS | clinical workflows"
+},
+{
+"n": 908,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Ananya | RESPONSIBLE_FOR | PHI compliance checklist"
+},
+{
+"n": 909,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "Demo showing per-tenant chargeback reporting | PRODUCES | per-tenant chargeback reporting"
+},
+{
+"n": 910,
+"from": [
+"oa"
+],
+"case": "fresh-20",
+"fact": "accreditation checklist | KIND_OF | CMMC"
+},
+{
+"n": 911,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 3 (high-impact) | PART_OF | global-rate-limit"
+},
+{
+"n": 912,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "staggered rollout | HAS_DURATION | 30m"
+},
+{
+"n": 913,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "telemetry | HAS_VALUE | 10s resolution"
+},
+{
+"n": 914,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "global-rate-limit | AFFECTS | customer visibility"
+},
+{
+"n": 915,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "operator | SENDS_TO | customer success"
+},
+{
+"n": 916,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "global-rate-limit | PREVENTS | core availability"
+},
+{
+"n": 917,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "kv-prefetch-disable | AFFECTS | throughput/accuracy"
+},
+{
+"n": 918,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "RBAC | REQUIRES | read-only auditors"
+},
+{
+"n": 919,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "telemetry | PART_OF | required metrics"
+},
+{
+"n": 920,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "SMD version | APPLIES_TO | runtime compatibility matrix"
+},
+{
+"n": 921,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "regressions | PREVENTS | staggered rollout"
+},
+{
+"n": 922,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "reject-large-requests | AFFECTS | customer visibility"
+},
+{
+"n": 923,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "operator | USES | dashboard"
+},
+{
+"n": 924,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 1 (non-disruptive) | PART_OF | kv-prefetch-disable"
+},
+{
+"n": 925,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "dry-run mode | PRODUCES | policy triggers"
+},
+{
+"n": 926,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "staggered rollout | HAS_VALUE | 50%"
+},
+{
+"n": 927,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "smdctl active --tenant <id> | CHECKS | active degraders"
+},
+{
+"n": 928,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "active degraders | PART_OF | priority"
+},
+{
+"n": 929,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-21",
+"fact": "limit-batch-window | AFFECTS | throughput"
+},
+{
+"n": 930,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "soft-throttle-embeddings | AFFECTS | accuracy"
+},
+{
+"n": 931,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "50% of control-plane nodes | HAS_DURATION | 30m"
+},
+{
+"n": 932,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "staggered rollout | HAS_DURATION | 15m"
+},
+{
+"n": 933,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "reject-large-requests | PREVENTS | core availability"
+},
+{
+"n": 934,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "10% of control-plane nodes | HAS_DURATION | 15m"
+},
+{
+"n": 935,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "soft-throttle-embeddings | AFFECTS | throughput/accuracy"
+},
+{
+"n": 936,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "RBAC | APPLIES_TO | read-only auditors"
+},
+{
+"n": 937,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "downgrade-model-variant | AFFECTS | token quality"
+},
+{
+"n": 938,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "active degraders | PART_OF | actions"
+},
+{
+"n": 939,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "RBAC | APPLIES_TO | smd.operator"
+},
+{
+"n": 940,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "manual intervention | PART_OF | model swap to smallest"
+},
+{
+"n": 941,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "scope | KIND_OF | tenant-isolated namespace"
+},
+{
+"n": 942,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "required metrics | HAS_VALUE | 10s resolution"
+},
+{
+"n": 943,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "smdctl active --tenant <id> | PRODUCES | actions, priority, since"
+},
+{
+"n": 944,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "scope | KIND_OF | node"
+},
+{
+"n": 945,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-21",
+"fact": "global-safemode-off | REQUIRES | 2-person approval"
+},
+{
+"n": 946,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-21",
+"fact": "redwoodctl smd validate --telemetry-endpoints | CHECKS | metrics ingestion"
+},
+{
+"n": 947,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-21",
+"fact": "dry-run mode | HAS_DURATION | 24h"
+},
+{
+"n": 948,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "emergency escape hatch | PART_OF | global-safemode-off"
+},
+{
+"n": 949,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "staggered rollout | HAS_VALUE | 100%"
+},
+{
+"n": 950,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "limit-batch-window | AFFECTS | customer impact"
+},
+{
+"n": 951,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "active degraders | PART_OF | since"
+},
+{
+"n": 952,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "incident log | APPLIES_TO | post-incident review"
+},
+{
+"n": 953,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "downgrade-model-variant | AFFECTS | token quality/latency"
+},
+{
+"n": 954,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 3 (high-impact) | PART_OF | reject-large-requests"
+},
+{
+"n": 955,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 1 (non-disruptive) | PART_OF | soft-throttle-embeddings"
+},
+{
+"n": 956,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Triage | USES | dashboard"
+},
+{
+"n": 957,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "operator | CARRIED_OUT | incident log"
+},
+{
+"n": 958,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "enforce: true | APPLIES_TO | 10% of control-plane nodes"
+},
+{
+"n": 959,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "SMD | REQUIRES | runtime compatibility matrix"
+},
+{
+"n": 960,
+"from": [
+"ours"
+],
+"case": "fresh-21",
+"fact": "RBAC | REQUIRES | operators with \"smd.operator\" role"
+},
+{
+"n": 961,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "limit-batch-window | HAS_VALUE | low customer impact"
+},
+{
+"n": 962,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Triage | CHECKS | affected tenant(s)"
+},
+{
+"n": 963,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-21",
+"fact": "SMD central controller | LOCATED_IN | tenant-isolated namespace"
+},
+{
+"n": 964,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "staggered rollout | HAS_VALUE | 10% of control-plane nodes"
+},
+{
+"n": 965,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 0 (preemptive) | PART_OF | limit-batch-window"
+},
+{
+"n": 966,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "Stage 2 (moderate) | PART_OF | downgrade-model-variant"
+},
+{
+"n": 967,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "trigger condition | PART_OF | scope"
+},
+{
+"n": 968,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "latencies | CAUSES | incident resolved"
+},
+{
+"n": 969,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "manual intervention | SENDS_TO | customer success"
+},
+{
+"n": 970,
+"from": [
+"oa"
+],
+"case": "fresh-21",
+"fact": "soft-throttle-embeddings | AFFECTS | throughput"
+},
+{
+"n": 971,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | in-memory TTL cache in presubmit/hooks/dep_gate.py"
+},
+{
+"n": 972,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | cache hit rates"
+},
+{
+"n": 973,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | REVIEWED | top-20 pipelines"
+},
+{
+"n": 974,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | REVIEWED | migration script"
+},
+{
+"n": 975,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "top-20 pipelines | PART_OF | migration script"
+},
+{
+"n": 976,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | devdocs/ci-declarative.md"
+},
+{
+"n": 977,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | ci/legacy_builder_compat.go"
+},
+{
+"n": 978,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "presubmit/hooks/dep_gate.py | LOCATED_IN | in-memory TTL cache"
+},
+{
+"n": 979,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | tests/ci/manifest_integration_test.go"
+},
+{
+"n": 980,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "dep-gate | AFFECTS | dep snapshot service"
+},
+{
+"n": 981,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | feature flag"
+},
+{
+"n": 982,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Liam O'Connor | REQUESTED | rate metrics"
+},
+{
+"n": 983,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Liam O'Connor | PROPOSED | rate-limited cache on lookups"
+},
+{
+"n": 984,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Liam O'Connor | REQUESTED | dep-cache TTL"
+},
+{
+"n": 985,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | PROPOSED | doc section about how to write selectors for monorepo subtrees"
+},
+{
+"n": 986,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-22",
+"fact": "cache hit rates | HAS_VALUE | ~85%"
+},
+{
+"n": 987,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Liam O'Connor | APPROVED | dep-gate"
+},
+{
+"n": 988,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "rollback plan | APPLIES_TO | manifest interpreter"
+},
+{
+"n": 989,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "rate metrics | SENDS_TO | CI dashboard"
+},
+{
+"n": 990,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | REVIEWED | migration script output for top-20 pipelines"
+},
+{
+"n": 991,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | PROPOSED | integration test that exercises legacy compatibility"
+},
+{
+"n": 992,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Maya Chen | REQUESTED | rollback plan"
+},
+{
+"n": 993,
+"from": [
+"ours"
+],
+"case": "fresh-22",
+"fact": "Maya Chen | PROPOSED | rollback plan for the manifest interpreter"
+},
+{
+"n": 994,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Priya Shah | APPROVED | manifest schema"
+},
+{
+"n": 995,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "Diego Martinez | CARRIED_OUT | in-memory TTL cache"
+},
+{
+"n": 996,
+"from": [
+"oa"
+],
+"case": "fresh-22",
+"fact": "presubmit batches | AFFECTS | dep snapshot service"
+},
+{
+"n": 997,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "Finance | PROPOSED | debit memo"
+},
+{
+"n": 998,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "reversal_case RC-LX-2026-57 | HAS_VALUE | 5250"
+},
+{
+"n": 999,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "HOSTED-API | PART_OF | INV-LX-2026-11-04"
+},
+{
+"n": 1000,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Lumenix | APPLIES_TO | INV-LX-2026-11-04"
+},
+{
+"n": 1001,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "debit memo | REQUIRES | partner acceptance"
+},
+{
+"n": 1002,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "DM-LX-2026-11A | REQUIRES | INV-LX-2026-11-04"
+},
+{
+"n": 1003,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "RC-LX-2026-57 | HAS_STATUS | pending_memo_attach"
+},
+{
+"n": 1004,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "RC-LX-2026-57 | HAS_VALUE | 5250"
+},
+{
+"n": 1005,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Darya | CARRIED_OUT | partner ack"
+},
+{
+"n": 1006,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "DM-LX-2026-11A | REPLACES | INV-LX-2026-11-04"
+},
+{
+"n": 1007,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "joel | CARRIED_OUT | GL posting instruction"
+},
+{
+"n": 1008,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "DM-LX-2026-11A | PART_OF | RC-LX-2026-57"
+},
+{
+"n": 1009,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Darya | CARRIED_OUT | original invoice PDF"
+},
+{
+"n": 1010,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "ops | PROPOSED | debit memo"
+},
+{
+"n": 1011,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "legal | REVIEWED | debit memo wording"
+},
+{
+"n": 1012,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "PROMO-LX-START | APPLIES_TO | partner and customer lines"
+},
+{
+"n": 1013,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "INV-LX-2026-11-04 | HAS_VALUE | 0.00"
+},
+{
+"n": 1014,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Lumenix | APPROVED | debit memo"
+},
+{
+"n": 1015,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "sam-finance | APPROVED | GL posting instruction"
+},
+{
+"n": 1016,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "PROMO-LX-START | APPLIES_TO | linked partner/customer lines"
+},
+{
+"n": 1017,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "debit memo | USES | 4-2180 Promotional Contra"
+},
+{
+"n": 1018,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "Lumenix | REQUESTED | refund"
+},
+{
+"n": 1019,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "PROMO-LX-START | APPLIES_TO | INV-LX-2026-11-04"
+},
+{
+"n": 1020,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "sam-finance | PROPOSED | debit memo DM-LX-2026-11A"
+},
+{
+"n": 1021,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Legal | REVIEWED | debit memo"
+},
+{
+"n": 1022,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "Lumenix | REQUESTED | cash refund"
+},
+{
+"n": 1023,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "joel | REQUESTED | invoice lines"
+},
+{
+"n": 1024,
+"from": [
+"oa"
+],
+"case": "fresh-23",
+"fact": "Billing-bot | CARRIED_OUT | RC-LX-2026-57"
+},
+{
+"n": 1025,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "DM-LX-2026-11A | REQUIRES | reversal_case RC-LX-2026-57"
+},
+{
+"n": 1026,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "joel | USES | original invoice date"
+},
+{
+"n": 1027,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-23",
+"fact": "promo_dupe_chain v1 | CHECKS | INV-LX-2026-11-04"
+},
+{
+"n": 1028,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "reversal_case RC-LX-2026-57 | HAS_STATUS | pending_memo_attach"
+},
+{
+"n": 1029,
+"from": [
+"ours"
+],
+"case": "fresh-23",
+"fact": "sam-finance | SENDS_TO | Partnerships"
+},
+{
+"n": 1030,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "TTL | HAS_STATUS | validated"
+},
+{
+"n": 1031,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "alex.kim | REQUESTED | ticket"
+},
+{
+"n": 1032,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "marco.ruiz | CHECKS | certs"
+},
+{
+"n": 1033,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "preflight | HAPPENED_ON | 2026-03-18T08:00:00Z"
+},
+{
+"n": 1034,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "marco.ruiz | CHECKS | TTL"
+},
+{
+"n": 1035,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "Notifications | SENDS_TO | @eli-oncall"
+},
+{
+"n": 1036,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-24",
+"fact": "certs | LOCATED_IN | customer VPC"
+},
+{
+"n": 1037,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "sana.patel | APPROVED | cert sync"
+},
+{
+"n": 1038,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "alex.kim | REQUESTED | customer-facing release notes"
+},
+{
+"n": 1039,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "deploy-bot | CARRIED_OUT | preflight"
+},
+{
+"n": 1040,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "TTL | APPLIES_TO | certs"
+},
+{
+"n": 1041,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "eli-oncall | PROVIDES | online presence during the window"
+},
+{
+"n": 1042,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "eli-oncall | CHECKS | dashboards"
+},
+{
+"n": 1043,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "deploy-bot | CARRIED_OUT | tenant-edge-preflight: TitanRetail-PRD"
+},
+{
+"n": 1044,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-24",
+"fact": "Canary plan | HAS_VALUE | [5,25,60,100]"
+},
+{
+"n": 1045,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "eli-oncall | PROVIDES | on-call for the window"
+},
+{
+"n": 1046,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "customer-facing release notes | RESPONSIBLE_FOR | alex.kim"
+},
+{
+"n": 1047,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "sana.patel | REQUESTED | cert sync"
+},
+{
+"n": 1048,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "alex.kim | REQUESTED | link customer-facing release notes to the ticket"
+},
+{
+"n": 1049,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-24",
+"fact": "sana.patel | APPROVED | schedule and pin"
+},
+{
+"n": 1050,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "schedule and pin | HAS_STATUS | green"
+},
+{
+"n": 1051,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-24",
+"fact": "alex.kim | REQUESTED | audit entry"
+},
+{
+"n": 1052,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "Notifications | SENDS_TO | #eng-releases"
+},
+{
+"n": 1053,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "Preflight job | HAS_VALUE | tenant-edge-preflight: TitanRetail-PRD"
+},
+{
+"n": 1054,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "tenant-edge-preflight: TitanRetail-PRD | HAPPENED_ON | 2026-03-18T08:00:00Z"
+},
+{
+"n": 1055,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "cert sync | RESPONSIBLE_FOR | infra-team"
+},
+{
+"n": 1056,
+"from": [
+"oa"
+],
+"case": "fresh-24",
+"fact": "customer-facing release notes | DOCUMENTED_IN | ticket"
+},
+{
+"n": 1057,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "sana.patel | REQUESTED | confirm certs"
+},
+{
+"n": 1058,
+"from": [
+"ours"
+],
+"case": "fresh-24",
+"fact": "marco.ruiz | CARRIED_OUT | cert sync confirmation"
+},
+{
+"n": 1059,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | PROPOSED | phased emails with optional office hours link"
+},
+{
+"n": 1060,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "matt_support | PROPOSED | ticket automation"
+},
+{
+"n": 1061,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "full pool restart | HAPPENED_ON | +22m"
+},
+{
+"n": 1062,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "tenant list | PROVIDES | support_tier"
+},
+{
+"n": 1063,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Immediate 1:1 Outreach | APPLIES_TO | Tier 1 Renewals"
+},
+{
+"n": 1064,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Redwood | LOCATED_IN | APAC"
+},
+{
+"n": 1065,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "hana_l10n | CARRIED_OUT | banner translations"
+},
+{
+"n": 1066,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | REQUESTED | FAQ snippet"
+},
+{
+"n": 1067,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "priya_eng | CARRIED_OUT | curl for proxy"
+},
+{
+"n": 1068,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "tenant list | PROVIDES | onboarding_stage"
+},
+{
+"n": 1069,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | PROPOSED | bulk notice + self-serve proxy info"
+},
+{
+"n": 1070,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Bulk Notice | APPLIES_TO | Trials"
+},
+{
+"n": 1071,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Credit Confirmation | APPLIES_TO | Failed Ingestion Operations"
+},
+{
+"n": 1072,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "tenant list | LOCATED_IN | /secure-share/cs/4600012345/affected-tenants.csv"
+},
+{
+"n": 1073,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "tenant list | PROVIDES | renewal_date"
+},
+{
+"n": 1074,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "priya_eng | CARRIED_OUT | FAQ draft"
+},
+{
+"n": 1075,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "sam_ops | SENDS_TO | /secure-share/cs/4600012345/affected-tenants.csv"
+},
+{
+"n": 1076,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "Zendesk macro set | PROVIDES | credit confirmation text"
+},
+{
+"n": 1077,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "Hotfix | HAPPENED_ON | +12m"
+},
+{
+"n": 1078,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "sam_ops | CARRIED_OUT | Hotfix"
+},
+{
+"n": 1079,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | REQUESTED | list filtered by renewal timer and onboarding status"
+},
+{
+"n": 1080,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "FAQ Snippet | AFFECTS | Customer Data"
+},
+{
+"n": 1081,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-25",
+"fact": "ingestion success rate | HAS_VALUE | 92%"
+},
+{
+"n": 1082,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | PROPOSED | immediate 1:1 outreach"
+},
+{
+"n": 1083,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "Zendesk macro set | PROVIDES | scheduling link"
+},
+{
+"n": 1084,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Nora | REQUESTED | FAQ Snippet"
+},
+{
+"n": 1085,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "nora_cs | MEMBER_OF | customer-success"
+},
+{
+"n": 1086,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "Zendesk macro set | PROVIDES | FAQ"
+},
+{
+"n": 1087,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Sam | CARRIED_OUT | Hotfix"
+},
+{
+"n": 1088,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Ingestion Success Rate | HAS_VALUE | 60%"
+},
+{
+"n": 1089,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "proxy | LOCATED_IN | https://proxy.apac.redwood/v1/vectors/upload"
+},
+{
+"n": 1090,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "ticket automation | PROVIDES | internal note \"ingest-credit-queued\""
+},
+{
+"n": 1091,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Upload Translation Path | PREVENTS | Stored Vectors"
+},
+{
+"n": 1092,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Self-Serve Proxy Info | APPLIES_TO | Trials"
+},
+{
+"n": 1093,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Sam | CARRIED_OUT | Full Pool Restart"
+},
+{
+"n": 1094,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "proxy | HAS_VALUE | 40%"
+},
+{
+"n": 1095,
+"from": [
+"ours"
+],
+"case": "fresh-25",
+"fact": "matt_support | PROPOSED | Zendesk macro set"
+},
+{
+"n": 1096,
+"from": [
+"oa"
+],
+"case": "fresh-25",
+"fact": "Hana | CARRIED_OUT | Banner Translations"
+},
+{
+"n": 1097,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | 10k synthetic events"
+},
+{
+"n": 1098,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "nightly job | PRODUCES | signed summary of exported evidence_ids"
+},
+{
+"n": 1099,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "signed policy snapshot | APPLIES_TO | 30-day period"
+},
+{
+"n": 1100,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "nightly job | SENDS_TO | customer"
+},
+{
+"n": 1101,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "signed summary of exported evidence_ids | CARRIED_OUT | Redwood"
+},
+{
+"n": 1102,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | Splunk"
+},
+{
+"n": 1103,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "SHA256 | USES | canonicalized JSON"
+},
+{
+"n": 1104,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "ingestion receipt | HAS_VALUE | id and timestamp"
+},
+{
+"n": 1105,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | Datadog"
+},
+{
+"n": 1106,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "signed summary of exported evidence_ids | SENDS_TO | customer or their auditor"
+},
+{
+"n": 1107,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "customer onboarding artifact | PROVIDES | verification instructions"
+},
+{
+"n": 1108,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | PII"
+},
+{
+"n": 1109,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "nightly job | SENDS_TO | auditor"
+},
+{
+"n": 1110,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Unit tests | APPLIES_TO | three tenant types"
+},
+{
+"n": 1111,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Integration tests | SENDS_TO | each connector"
+},
+{
+"n": 1112,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "redaction and encryption transformations | APPLIES_TO | 30 example payloads"
+},
+{
+"n": 1113,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | Sentinel"
+},
+{
+"n": 1114,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "SIEM | PRODUCES | ingestion receipt"
+},
+{
+"n": 1115,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-26",
+"fact": "Unit tests | CHECKS | redaction and encryption transformations"
+},
+{
+"n": 1116,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Signature scheme | USES | kms_key_id"
+},
+{
+"n": 1117,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Compliance tests | CHECKS | signed policy snapshot"
+},
+{
+"n": 1118,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "verification instructions | PART_OF | customer onboarding artifact"
+},
+{
+"n": 1119,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "customer onboarding artifact | PROVIDES | public key"
+},
+{
+"n": 1120,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Compliance tests | CHECKS | policy_version"
+},
+{
+"n": 1121,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Signature scheme | USES | canonicalized JSON"
+},
+{
+"n": 1122,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "SHA256 | USES | kms_key_id"
+},
+{
+"n": 1123,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "tenant | HAS_STATUS | default-redaction"
+},
+{
+"n": 1124,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Compliance tests | CHECKS | policy_version included"
+},
+{
+"n": 1125,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "SHA256 | USES | export_version"
+},
+{
+"n": 1126,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Integration tests | REQUIRES | all events return success or proper retry/backpressure behavior"
+},
+{
+"n": 1127,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Integration tests | HAS_DURATION | 10-second bursts"
+},
+{
+"n": 1128,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "high-severity paging alert | PART_OF | sample request_ids"
+},
+{
+"n": 1129,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "signed summary of exported evidence_ids | USES | export key"
+},
+{
+"n": 1130,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "public key | PART_OF | customer onboarding artifact"
+},
+{
+"n": 1131,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "Unit tests | CHECKS | 30 example payloads"
+},
+{
+"n": 1132,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Signature scheme | USES | export_version"
+},
+{
+"n": 1133,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Integration tests | CHECKS | evidence receipts are stored"
+},
+{
+"n": 1134,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "connectors | PRODUCES | ingestion receipt"
+},
+{
+"n": 1135,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "Signature scheme | USES | SHA256"
+},
+{
+"n": 1136,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "PII | LOCATED_IN | tenant"
+},
+{
+"n": 1137,
+"from": [
+"ours"
+],
+"case": "fresh-26",
+"fact": "SIEM | PRODUCES | high-severity paging alert"
+},
+{
+"n": 1138,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "evidence_id | APPLIES_TO | ingestion_receipt"
+},
+{
+"n": 1139,
+"from": [
+"oa"
+],
+"case": "fresh-26",
+"fact": "connectors | REQUESTED | ingestion receipt"
+},
+{
+"n": 1140,
+"from": [
+"ours"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | Operational checklist"
+},
+{
+"n": 1141,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | socket.origin"
+},
+{
+"n": 1142,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | socket.sampled_id"
+},
+{
+"n": 1143,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Leo | CARRIED_OUT | finance"
+},
+{
+"n": 1144,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "deploy-bot | CARRIED_OUT | edge-proxy/feat/socket-origin"
+},
+{
+"n": 1145,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Kibana view | HAS_VALUE | socket reuse occurrences by route"
+},
+{
+"n": 1146,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "active_sessions/active_sockets ratio per route | LOCATED_IN | canary"
+},
+{
+"n": 1147,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "shadow billing delta | HAS_TARGET_OR_LIMIT | 5%"
+},
+{
+"n": 1148,
+"from": [
+"ours"
+],
+"case": "fresh-27",
+"fact": "Anika | RESPONSIBLE_FOR | edge proxy change"
+},
+{
+"n": 1149,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "shadow billing delta | APPLIES_TO | canary cohort"
+},
+{
+"n": 1150,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "edge-proxy/feat/socket-origin | HAPPENED_ON | 2026-03-23T09:00:00Z"
+},
+{
+"n": 1151,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | feature flag"
+},
+{
+"n": 1152,
+"from": [
+"ours"
+],
+"case": "fresh-27",
+"fact": "Leo | REQUESTED | active_sessions drift notification"
+},
+{
+"n": 1153,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "migration | PRODUCES | debug_index table"
+},
+{
+"n": 1154,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "edge-proxy/feat/socket-origin | HAS_VALUE | canary 5%"
+},
+{
+"n": 1155,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Sarah | RESPONSIBLE_FOR | backend mapping"
+},
+{
+"n": 1156,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Jo | REQUESTED | Kibana view"
+},
+{
+"n": 1157,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Anika | CARRIED_OUT | PR link"
+},
+{
+"n": 1158,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | observability handbook"
+},
+{
+"n": 1159,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Anika | RESPONSIBLE_FOR | edge-proxy/feat/socket-origin"
+},
+{
+"n": 1160,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Sarah | CARRIED_OUT | console tooltip text"
+},
+{
+"n": 1161,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "script | PRODUCES | active_sessions/active_sockets ratio per route"
+},
+{
+"n": 1162,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Leo | RESPONSIBLE_FOR | shadow billing run"
+},
+{
+"n": 1163,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | script"
+},
+{
+"n": 1164,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "structured event | LOCATED_IN | logs"
+},
+{
+"n": 1165,
+"from": [
+"ours"
+],
+"case": "fresh-27",
+"fact": "Deployment | HAPPENED_ON | 2026-03-23T09:00:00Z"
+},
+{
+"n": 1166,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Anika | RESPONSIBLE_FOR | metrics exporter tests"
+},
+{
+"n": 1167,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Sarah | RESPONSIBLE_FOR | console UX"
+},
+{
+"n": 1168,
+"from": [
+"oa"
+],
+"case": "fresh-27",
+"fact": "Neil | CARRIED_OUT | sampled_id sampling rate env var"
+},
+{
+"n": 1169,
+"from": [
+"oa",
+"ours"
+],
+"case": "fresh-27",
+"fact": "Leo | RESPONSIBLE_FOR | rollout"
+},
+{
+"n": 1170,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Runtime-operator | CHECKS | Art-2026-06-03"
+},
+{
+"n": 1171,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Runtime artifact team | MEMBER_OF | Redwood"
+},
+{
+"n": 1172,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Private Deployments Engineering | MEMBER_OF | Redwood"
+},
+{
+"n": 1173,
+"from": [
+"ours"
+],
+"case": "fresh-28",
+"fact": "Private Deployments Engineering | PROVIDES | private-deployments-sre@redwood.internal"
+},
+{
+"n": 1174,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Request traces | HAS_VALUE | Mirror=1 tag"
+},
+{
+"n": 1175,
+"from": [
+"ours"
+],
+"case": "fresh-28",
+"fact": "Runtime artifact team | PROVIDES | artifacts@redwood.internal"
+},
+{
+"n": 1176,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Metric deltas | PART_OF | Error"
+},
+{
+"n": 1177,
+"from": [
+"ours"
+],
+"case": "fresh-28",
+"fact": "mirroring | PRODUCES | realistic signal for quality"
+},
+{
+"n": 1178,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Incident template | APPLIES_TO | Rollback initiated"
+},
+{
+"n": 1179,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Runtime-operator | APPLIES_TO | Mirror-abc123"
+},
+{
+"n": 1180,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Metric deltas | PART_OF | Latency"
+},
+{
+"n": 1181,
+"from": [
+"ours"
+],
+"case": "fresh-28",
+"fact": "Observability | PROVIDES | telemetry@redwood.internal"
+},
+{
+"n": 1182,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Metric deltas | PART_OF | Divergence"
+},
+{
+"n": 1183,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Observability | MEMBER_OF | Redwood"
+},
+{
+"n": 1184,
+"from": [
+"ours"
+],
+"case": "fresh-28",
+"fact": "Seeding | PREVENTS | large latencies common on first cold-infer request"
+},
+{
+"n": 1185,
+"from": [
+"oa"
+],
+"case": "fresh-28",
+"fact": "Telemetry-cli | APPLIES_TO | TEN-123"
+},
+{
+"n": 1186,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "name resolution for large records (DNS over UDP) | HAS_STATUS | occasionally fail"
+},
+{
+"n": 1187,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "tcpdump | CHECKS | ICMP messages"
+},
+{
+"n": 1188,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "firewall appliance | USES | MTU clamping"
+},
+{
+"n": 1189,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "DNS lookups | HAS_STATUS | SERVFAIL"
+},
+{
+"n": 1190,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "DNS lookups | HAS_STATUS | truncated responses"
+},
+{
+"n": 1191,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "internal dns-mock service (port 5053) | PROVIDES | 1800-byte TXT"
+},
+{
+"n": 1192,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "DNS lookups | LOCATED_IN | NAT gateway"
+},
+{
+"n": 1193,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "DNS lookups | LOCATED_IN | peered VPC"
+},
+{
+"n": 1194,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "DNS lookups | LOCATED_IN | firewall appliance"
+},
+{
+"n": 1195,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "dns-mock service | PRODUCES | 1800-byte TXT"
+},
+{
+"n": 1196,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "bastion | LOCATED_IN | vpc-a"
+},
+{
+"n": 1197,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "EDNS0 UDP size > path MTU | CAUSES | fragmentation that is blocked"
+},
+{
+"n": 1198,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "EDNS0 UDP size | CAUSES | UDP fragmentation"
+},
+{
+"n": 1199,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "bastion in vpc-a (10.20.5.12) | USES | internal dns-mock service (port 5053)"
+},
+{
+"n": 1200,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "EDNS0 UDP size | AFFECTS | path MTU"
+},
+{
+"n": 1201,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "dns-mock service | HAS_VALUE | port 5053"
+},
+{
+"n": 1202,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "tcpdump | CHECKS | packet size"
+},
+{
+"n": 1203,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "customer private deployment | LOCATED_IN | vpc-a"
+},
+{
+"n": 1204,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "investigation | PROVIDES | capture commands tried, observed outputs, working hypothesis, and short reproducible checks"
+},
+{
+"n": 1205,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "tcpdump | LOCATED_IN | bastion"
+},
+{
+"n": 1206,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "oncall/next-person | REQUIRES | capture commands tried, observed outputs, working hypothesis, and short reproducible checks"
+},
+{
+"n": 1207,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "firewall appliance | USES | ICMP blackholing"
+},
+{
+"n": 1208,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "tcpdump | LOCATED_IN | peering hop"
+},
+{
+"n": 1209,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "query rate to large TXT/CAA/long-EDNS responses | HAS_VALUE | 30%"
+},
+{
+"n": 1210,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "bastion | HAS_VALUE | 10.20.5.12"
+},
+{
+"n": 1211,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "customer | RESPONSIBLE_FOR | customer private deployment"
+},
+{
+"n": 1212,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "dig | CHECKS | truncation"
+},
+{
+"n": 1213,
+"from": [
+"oa"
+],
+"case": "fresh-29",
+"fact": "UDP fragmentation | LOCATED_IN | peering path"
+},
+{
+"n": 1214,
+"from": [
+"ours"
+],
+"case": "fresh-29",
+"fact": "tcpdump on bastion and on peering hop | CHECKS | packet size and ICMP messages"
+}
+]

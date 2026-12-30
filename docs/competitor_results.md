@@ -60,6 +60,20 @@ Passages, answers and verdicts: [`examples/competitors/results`](../examples/com
 - **Not equal to the first test:** these 30 passages had been seen in the first test, and this project changed after it. Nothing was tuned on them for this run. Both tools ran once. ontology-anything ran without thinking.
 - **A failed first try:** on 2026-12-29 the wrong Docker image was started and ontology-anything gave no answers. That run was thrown away.
 
+### New pages, after the change (2026-12-30)
+
+| 30 new passages, `qwen3.8:27b` for both | This project | ontology-anything |
+|---|---|---|
+| Facts given | 490 | 782 |
+| True, judge A / B | 444 / **457** | **450** / 437 |
+| Wrong, judge A / B | **46 / 33** | 332 / 345 |
+| Share of its facts that is right | **91 to 93%** | 56 to 58% |
+| Time | **50 minutes** | 77 minutes |
+
+- **Unread passages:** one from each of 30 knowledge bases, drawn at random before the run. None was used in an earlier test or for development. Code `a8277ac`, one run per tool, nothing changed afterwards. There is no answer key for these pages.
+- **Judges:** blind as before. They agreed on true or not true for 1,166 of 1,214 facts.
+- **The tools find different things:** only 58 facts were given by both. ontology-anything gives more facts about parts of things and about what a rule applies to, this project more about who asked for, proposed or did something.
+
 ## ontology-anything: measured on its own public benchmark
 
 **First run.** 160 texts of the held-out set of ontology-anything, its labels, its schema of 3 classes and 9 relations, and its scoring rules. qwen3:8b for both, code `95669f5`, 2026-12-26.
