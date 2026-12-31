@@ -10,7 +10,8 @@ from .adapters.pgvector_store import PgVectorStorePort
 from .adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
 from .concept_models import ConceptRecord
 from .concept_retrieval import concept_surface_variants, normalize_concept_surface
-from .graph_analytics import GraphAnalyticsEngine, _is_acl_allowed
+from .graph_analytics import GraphAnalyticsEngine, communities_are_current
+from .source_records import entity_for
 from .models import (
     EnterpriseCompiledTBox,
     EvidenceCitation,
@@ -428,7 +429,7 @@ class EnterpriseHybridGraphRAGEngine:
                 request.tenant_id, include_shared=True
             )
             top_c = 4 if route == QueryRouteDecision.GLOBAL_SENSEMAKING else 3
-            if persisted:
+            if communities_are_current(persisted, request.tenant_id):
                 global_res = await run_blocking(lambda: self.graph_analytics.query_persisted_communities(
                     tenant_id=request.tenant_id,
                     query=request.query,
@@ -620,10 +621,9 @@ class EnterpriseHybridGraphRAGEngine:
             )
             for sim_ent, _ in sim_entities:
                 full_ent = await self.graph_store.get_entity_by_id(request.tenant_id, sim_ent.entity_id)
-                ent = full_ent or sim_ent
-                if not request.include_quarantined_overflow and ent.governance_bucket != OntologyStatus.APPROVED:
-                    continue
-                if not _is_acl_allowed(ent.acl_groups, request.caller_acl_groups):
+                # The vector table knows no readers. Without the node itself, only a caller who may read all gets it
+                ent = entity_for(full_ent, request.caller_acl_groups) if full_ent else (sim_ent if request.caller_acl_groups is None else None)
+                if ent is None or (not request.include_quarantined_overflow and ent.governance_bucket != OntologyStatus.APPROVED):
                     continue
                 if request.domain_filter and ent.domain_path and not domain_matches_filter(
                     ent.domain_path, request.domain_filter
@@ -758,17 +758,9 @@ class EnterpriseHybridGraphRAGEngine:
             params=cypher_params,
         )
         if request.caller_acl_groups is not None:
-            allowed_entity_names = {
-                ent.canonical_name
-                for ent in ego_entities.values()
-                if _is_acl_allowed(ent.acl_groups, request.caller_acl_groups)
-            }
-            for gf in graph_facts:
-                allowed_entity_names.add(gf.source_name)
-                allowed_entity_names.add(gf.target_name)
-            allowed_fact_pairs = {
-                (gf.source_name, gf.predicate, gf.target_name) for gf in graph_facts
-            }
+            # The query reads the graph without looking at readers. A row counts only as a fact that this caller got
+            # above, and only with the values of that fact
+            allowed_facts = {(gf.source_name, gf.predicate, gf.target_name): gf for gf in graph_facts}
             opencypher_rows = []
             for row in raw_opencypher_rows:
                 src_val = row.get("source")
@@ -778,11 +770,14 @@ class EnterpriseHybridGraphRAGEngine:
                 # verified (source, predicate, target) columns matching permitted subgraph facts!
                 if not isinstance(src_val, str) or not isinstance(tgt_val, str) or not isinstance(pred_val, str):
                     continue
-                if src_val not in allowed_entity_names or tgt_val not in allowed_entity_names:
+                fact = allowed_facts.get((src_val, pred_val, tgt_val))
+                if fact is None:
                     continue
-                if (src_val, pred_val, tgt_val) not in allowed_fact_pairs:
-                    continue
-                opencypher_rows.append(row)
+                known = {
+                    "source": src_val, "predicate": pred_val, "target": tgt_val, "source_class": fact.source_class,
+                    "target_class": fact.target_class, "source_kbs": fact.source_kb_ids, "t_valid": fact.t_valid,
+                }
+                opencypher_rows.append({k: known[k] for k in row if k in known})
         else:
             opencypher_rows = raw_opencypher_rows
 

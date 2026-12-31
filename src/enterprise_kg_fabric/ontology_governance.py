@@ -32,6 +32,7 @@ from .models import (
     UpperOntologyCategory,
     utc_now_iso,
 )
+from .source_records import graph_for
 from .schema_ontology_inducer import (
     TableArchetype,
     RelationalSchemaOntologyInducer,
@@ -1267,18 +1268,11 @@ def compute_blast_radius_from_graph(
     cname = request.concept_name.strip()
     caller_acls = request.caller_acl_groups
 
-    visible_entities = {
-        eid: ent
-        for eid, ent in entities.items()
-        if _is_acl_visible(ent.acl_groups, caller_acls)
-    }
+    visible_entities, active_edges = graph_for(entities, active_edges, caller_acls)
     visible_edges = [
         e
         for e in active_edges
-        if e.t_invalid == "ACTIVE"
-        and e.source_entity_id in visible_entities
-        and e.target_entity_id in visible_entities
-        and _is_acl_visible(e.acl_groups, caller_acls)
+        if e.t_invalid == "ACTIVE" and e.source_entity_id in visible_entities and e.target_entity_id in visible_entities
     ]
 
     affected_tables: set[str] = set()
@@ -2099,12 +2093,8 @@ def export_osi_semantic_model_yaml(
     Restricted DataTables, columns, metrics, terms, and join relationships outside
     `caller_acl_groups` are omitted.
     """
-    visible_entities = {
-        eid: ent
-        for eid, ent in entities.items()
-        if ent.governance_bucket != OntologyStatus.DEPRECATED
-        and _is_acl_visible(ent.acl_groups, caller_acl_groups)
-    }
+    readable, active_edges = graph_for(entities, active_edges, caller_acl_groups)
+    visible_entities = {eid: ent for eid, ent in readable.items() if ent.governance_bucket != OntologyStatus.DEPRECATED}
     visible_edges = [
         e
         for e in active_edges
@@ -2112,7 +2102,6 @@ def export_osi_semantic_model_yaml(
         and e.governance_bucket != OntologyStatus.DEPRECATED
         and e.source_entity_id in visible_entities
         and e.target_entity_id in visible_entities
-        and _is_acl_visible(e.acl_groups, caller_acl_groups)
     ]
 
     table_entities = {

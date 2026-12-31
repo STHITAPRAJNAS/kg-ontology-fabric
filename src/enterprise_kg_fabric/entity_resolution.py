@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Sequence
 
@@ -10,9 +11,12 @@ from .models import (
     KGEntityNode,
     KGRelationEdge,
     OntologyStatus,
+    SourceRecord,
     UpperOntologyCategory,
+    normalize_domain_path,
     utc_now_iso,
 )
+from .source_records import add_source, records_of, refresh
 from .vector_clustering import EmbeddingProvider, cosine_similarity
 
 
@@ -129,6 +133,25 @@ class CrossKBEntityResolver:
         core = tokens - cls._NOISE_SUFFIX_WORDS
         return core if core else tokens
 
+    @classmethod
+    def entity_id(cls, tenant_id: str, ontology_class: str, name: str, acl_groups: Sequence[str]) -> str:
+        """An id everyone may see. A page that is not public gives no readable one, because its name for a thing
+        can be a secret to people who know the thing by another name."""
+        slug = cls.normalize_entity_slug(name)
+        if "public" not in {g.lower() for g in acl_groups}:
+            slug = "x" + hashlib.sha256(slug.encode()).hexdigest()[:20]
+        return f"ent::{tenant_id}::{ontology_class.lower()}::{slug}"
+
+    @classmethod
+    def possible_ids(cls, extractions: Sequence[ChunkExtractionResult], tbox: EnterpriseCompiledTBox) -> set[str]:
+        """Ids under which an earlier build may have stored what these pages name."""
+        named = {(tbox.resolve_class(m.proposed_class), m.surface_name) for x in extractions for m in x.entities}
+        named |= {
+            (tbox.resolve_class(c), n) for x in extractions for t in x.triples
+            for c, n in ((t.subject_class, t.subject_name), (t.object_class, t.object_name))
+        }
+        return {cls.entity_id(tbox.tenant_id, c, n, acl) for c, n in named for acl in (["public"], [])}
+
     def resolve_extractions(
         self,
         extractions: Sequence[ChunkExtractionResult],
@@ -146,6 +169,7 @@ class CrossKBEntityResolver:
             dict(existing_entities) if existing_entities else {}
         )
         surface_to_entity_id: dict[str, str] = {}
+        read_now: set[tuple[str, str]] = set()  # (node, page): what such a page said in an earlier build is replaced once
         slug_to_entity_id: dict[str, str] = {}
         # Token-inverted blocking index: `(ontology_class, token) -> list[entity_id]`
         # Reduces candidate comparison from O(N^2) to O(N) while preserving 100% identical
@@ -167,6 +191,7 @@ class CrossKBEntityResolver:
             surface_to_entity_id[f"{ent.upper_category.value}::{ent.canonical_name.lower()}"] = eid
             for alias in ent.aliases:
                 surface_to_entity_id[f"{ent.upper_category.value}::{alias.lower()}"] = eid
+                slug_to_entity_id.setdefault(f"{ent.upper_category.value}::{self.normalize_entity_slug(alias)}", eid)
             _index_entity_tokens(eid, ent)
 
         # Pre-compute batched embeddings for all unique `(canon_cls, surface_name)` mentions
@@ -222,11 +247,21 @@ class CrossKBEntityResolver:
                 else OntologyStatus.QUARANTINED_CANDIDATE
             )
 
+            raw_dom = str(mention.attributes.get("domain_path") or (cls_def.domain_path if cls_def else "") or "")
+            said = SourceRecord(
+                kb_ids=[kb_id], chunk_ids=[chunk_id], acl_groups=chunk_acls, name=mention.surface_name, ontology_class=canon_cls,
+                domain_path=normalize_domain_path(raw_dom) if raw_dom else "", summary=mention.summary,
+                properties=dict(mention.attributes), confidence=mention.confidence,
+            )
+
+            def _merge_into(entity: KGEntityNode) -> KGEntityNode:
+                self._merge_provenance_into_entity(entity, mention, said, first=(entity.entity_id, chunk_id) not in read_now)
+                read_now.add((entity.entity_id, chunk_id))
+                return entity
+
             exact_key = f"{upper_cat.value}::{mention.surface_name.lower()}"
             if exact_key in surface_to_entity_id:
-                target_ent = canonical_entities[surface_to_entity_id[exact_key]]
-                self._merge_provenance_into_entity(target_ent, mention, kb_id, chunk_id, chunk_acls)
-                return target_ent
+                return _merge_into(canonical_entities[surface_to_entity_id[exact_key]])
 
             slug = self.normalize_entity_slug(mention.surface_name)
             slug_key = f"{upper_cat.value}::{slug}"
@@ -237,8 +272,7 @@ class CrossKBEntityResolver:
                 )
                 if can_merge:
                     surface_to_entity_id[exact_key] = candidate_ent.entity_id
-                    self._merge_provenance_into_entity(candidate_ent, mention, kb_id, chunk_id, chunk_acls)
-                    return candidate_ent
+                    return _merge_into(candidate_ent)
                 else:
                     sibling_collisions_prevented += 1
 
@@ -283,11 +317,9 @@ class CrossKBEntityResolver:
             if best_match is not None:
                 surface_to_entity_id[exact_key] = best_match.entity_id
                 slug_to_entity_id[slug_key] = best_match.entity_id
-                self._merge_provenance_into_entity(best_match, mention, kb_id, chunk_id, chunk_acls)
-                return best_match
+                return _merge_into(best_match)
 
-            entity_id = f"ent::{tbox.tenant_id}::{canon_cls.lower()}::{slug}"
-            raw_dom = str(mention.attributes.get("domain_path") or (cls_def.domain_path if cls_def else "") or "")
+            entity_id = self.entity_id(tbox.tenant_id, canon_cls, mention.surface_name, chunk_acls)
             new_node = KGEntityNode(
                 entity_id=entity_id,
                 tenant_id=tbox.tenant_id,
@@ -305,7 +337,9 @@ class CrossKBEntityResolver:
                 confidence=mention.confidence,
                 governance_bucket=gov_bucket,
                 embedding=mention_vec,
+                sources=[said],
             )
+            read_now.add((entity_id, chunk_id))
             canonical_entities[entity_id] = new_node
             surface_to_entity_id[exact_key] = entity_id
             slug_to_entity_id[slug_key] = entity_id
@@ -356,6 +390,11 @@ class CrossKBEntityResolver:
                     else OntologyStatus.QUARANTINED_CANDIDATE
                 )
 
+                said = SourceRecord(
+                    kb_ids=[chunk_res.kb_id], chunk_ids=[chunk_res.chunk_id], acl_groups=list(chunk_res.acl_groups),
+                    quotes=[triple.evidence_snippet] if triple.evidence_snippet else [], qualifiers=dict(triple.qualifiers),
+                    t_valid=triple.t_valid, confidence=triple.confidence,
+                )
                 edge_sig = f"{subj_node.entity_id}--{canon_pred}-->{obj_node.entity_id}"
                 if edge_sig not in edges_by_signature:
                     edges_by_signature[edge_sig] = KGRelationEdge(
@@ -374,9 +413,11 @@ class CrossKBEntityResolver:
                         qualifiers=dict(triple.qualifiers),
                         acl_groups=list(chunk_res.acl_groups),
                         governance_bucket=gov_bucket,
+                        sources=[said],
                     )
                 else:
                     existing_edge = edges_by_signature[edge_sig]
+                    add_source(existing_edge, said)
                     if chunk_res.kb_id not in existing_edge.source_kb_ids:
                         existing_edge.source_kb_ids.append(chunk_res.kb_id)
                     if chunk_res.chunk_id not in existing_edge.source_chunk_ids:
@@ -409,19 +450,21 @@ class CrossKBEntityResolver:
     def _merge_provenance_into_entity(
         entity: KGEntityNode,
         mention: ExtractedEntityMention,
-        kb_id: str,
-        chunk_id: str,
-        acl_groups: list[str] | None = None,
+        said: SourceRecord,
+        *,
+        first: bool,
     ) -> None:
+        """
+        The sum of all sources, for building and for administrators. What each page said goes to `entity.sources`,
+        and `source_records.entity_for` shows a caller only the readable part.
+        """
+        acl_groups = said.acl_groups
+        entity.sources = records_of(entity)  # before anything of this page is added
         if mention.surface_name not in entity.aliases:
             entity.aliases.append(mention.surface_name)
         # Prefer compact hyphenated technical identifier as canonical_name when merging spaced surface variants
         if " " in entity.canonical_name and " " not in mention.surface_name and "-" in mention.surface_name:
             entity.canonical_name = mention.surface_name
-        if kb_id not in entity.source_kb_ids:
-            entity.source_kb_ids.append(kb_id)
-        if chunk_id not in entity.source_chunk_ids:
-            entity.source_chunk_ids.append(chunk_id)
         was_public = "public" in {g.lower() for g in entity.acl_groups}
         adds_public = "public" in {g.lower() for g in (acl_groups or [])}
         is_authoritative_okf = bool(
@@ -445,14 +488,12 @@ class CrossKBEntityResolver:
             not entity.domain_path
             or (is_authoritative_okf and (was_public == adds_public or adds_public))
         ):
-            from .models import normalize_domain_path
-
             entity.domain_path = normalize_domain_path(str(mention.attributes["domain_path"]))
             if entity.domain_path:
                 entity.properties["domain_path"] = entity.domain_path
-        for acl in acl_groups or []:
-            if acl not in entity.acl_groups:
-                entity.acl_groups.append(acl)
+        add_source(entity, said, replace_chunk=first and said.chunk_ids[0] in entity.source_chunk_ids)
+        if first:
+            refresh(entity)
         entity.mention_count += 1
         entity.confidence = max(entity.confidence, mention.confidence)
         entity.updated_at = utc_now_iso()

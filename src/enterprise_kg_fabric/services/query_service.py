@@ -36,7 +36,7 @@ from ..chunk_clusters import (
     train_centroids,
 )
 from ..eval_harness import GraphRAGEvaluationHarness
-from ..graph_analytics import GraphAnalyticsEngine, _is_acl_allowed
+from ..graph_analytics import GraphAnalyticsEngine, _is_acl_allowed, communities_are_current
 from ..llama_index_bridge import LlamaIndexSchemaAndDynamicExtractor
 from ..llm_extractor import StructuredLLMExtractorAdapter
 from ..models import (
@@ -72,6 +72,7 @@ from ..pii_redaction import PIIRedactionMode, PresidioPIIRedactor
 from ..quality_auditor import KGQualityAuditor
 from ..query_demand import build_query_miss, miss_logging_enabled
 from ..rag_engine import EnterpriseHybridGraphRAGEngine
+from ..source_records import entity_for, graph_for
 from ..vector_clustering import (
     EmbeddingProvider,
     FederatedEmbeddingModelRouter,
@@ -359,7 +360,7 @@ class GraphQueryAndRetrievalService:
             request.tenant_id, request.caller_acl_groups
         )
         self._metrics["answerability_checks_total"] += 1
-        tbox = await self.governance.load_or_get_tbox(safe_tenant)
+        tbox = await self.governance.visible_tbox(safe_tenant, safe_acls)
         indexed_entities = await self.graph_store.search_entities_indexed(
             tenant_id=safe_tenant,
             query=request.query,
@@ -1258,7 +1259,7 @@ class GraphQueryAndRetrievalService:
             if not s_clean:
                 continue
             direct = await self.graph_store.get_entity_by_id(tenant_id, s_clean)
-            if direct is not None:
+            if direct is not None and entity_for(direct, caller_acl_groups) is not None:
                 if direct.entity_id not in resolved_ids:
                     resolved_ids.append(direct.entity_id)
                 continue
@@ -1311,13 +1312,14 @@ class GraphQueryAndRetrievalService:
                 full_ent = await self.graph_store.get_entity_by_id(
                     safe_tenant, sim_ent.entity_id
                 )
-                ent = full_ent or sim_ent
+                # The vector table knows no readers. Without the node itself, only a caller who may read all gets it
+                ent = entity_for(full_ent, safe_acls) if full_ent else (sim_ent if safe_acls is None else None)
+                if ent is None:
+                    continue
                 if (
                     not request.include_quarantined
                     and ent.governance_bucket != OntologyStatus.APPROVED
                 ):
-                    continue
-                if not _is_acl_allowed(ent.acl_groups, safe_acls):
                     continue
                 if (
                     request.ontology_class_filter
@@ -1382,7 +1384,8 @@ class GraphQueryAndRetrievalService:
             tenant_id, caller_acl_groups, required_role="reader"
         )
         ent = await self.graph_store.get_entity_by_id(safe_tenant, entity_id)
-        if ent is None or not _is_acl_allowed(ent.acl_groups, safe_acls):
+        ent = entity_for(ent, safe_acls) if ent is not None else None
+        if ent is None:
             return None
         facts, bridges = await self.graph_store.expand_k_hop_subgraph(
             tenant_id=safe_tenant,
@@ -1470,7 +1473,7 @@ class GraphQueryAndRetrievalService:
         persisted = await self.vector_store.load_community_summaries(
             safe_tenant, include_shared=True
         )
-        if persisted:
+        if communities_are_current(persisted, safe_tenant):
             return await run_blocking(
                 lambda: self.graph_analytics.query_persisted_communities(
                     tenant_id=safe_tenant,
@@ -1517,15 +1520,17 @@ class GraphQueryAndRetrievalService:
         service_handle: Any = None,
     ) -> KGQualityScorecardReport:
         required_role = "writer" if use_llm_judge else "reader"
-        safe_tenant, _ = self.security.enforce_principal(tenant_id, required_role=required_role)
+        safe_tenant, safe_acls = self.security.enforce_principal(tenant_id, required_role=required_role)
         self._metrics["quality_audits_total"] += 1
         report = await KGQualityAuditor.audit_tenant(
             service=service_handle or self,
             tenant_id=safe_tenant,
             sample_size_faithfulness=sample_size_faithfulness,
             use_llm_judge=use_llm_judge,
+            caller_acl_groups=safe_acls,
         )
-        self._last_quality_scores[safe_tenant] = report.overall_score
+        if safe_acls is None:  # the score of the whole graph, not of the part one person sees
+            self._last_quality_scores[safe_tenant] = report.overall_score
         return report
 
     @staticmethod
@@ -1700,8 +1705,10 @@ class GraphQueryAndRetrievalService:
     ) -> dict[str, Any]:
         kbs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
         entities = await self.graph_store.get_all_entities(tenant_id)
-        active_edges = await self.graph_store.get_all_edges(tenant_id, active_only=True)
         all_edges = await self.graph_store.get_all_edges(tenant_id, active_only=False)
+        _, acls = self.security.enforce_principal(tenant_id)
+        entities, all_edges = graph_for(entities, all_edges, acls)
+        active_edges = [e for e in all_edges if e.t_invalid == "ACTIVE"]
         tbox = await self.governance.load_or_get_tbox(tenant_id)
 
         domains: dict[str, int] = {}

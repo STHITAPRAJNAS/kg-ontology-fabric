@@ -630,6 +630,27 @@ class ChunkExtractionResult(BaseModel):
     held_triples: list[HeldFactRecord] = Field(default_factory=list)
 
 
+class SourceRecord(BaseModel):
+    """What pages with the same readers said about a node or an edge. See `source_records.py`."""
+
+    kb_ids: list[str] = Field(default_factory=list)
+    chunk_ids: list[str] = Field(default_factory=list)
+    acl_groups: list[str]
+    needs_all_groups: bool = Field(default=False, description="Several pages that can no longer be told apart: only for people who may read all of them")
+    # of a node
+    name: str = ""
+    aliases: list[str] = Field(default_factory=list)
+    ontology_class: str = ""
+    domain_path: str = ""
+    summary: str = ""
+    properties: dict[str, Any] = Field(default_factory=dict)
+    # of an edge
+    quotes: list[str] = Field(default_factory=list)
+    qualifiers: dict[str, Any] = Field(default_factory=dict)
+    t_valid: str = ""
+    confidence: float = 0.90
+
+
 class KGEntityNode(BaseModel):
     """
     Canonical Knowledge Graph Entity Node (ABox) stored in Neo4j/Neptune
@@ -656,6 +677,8 @@ class KGEntityNode(BaseModel):
     governance_bucket: OntologyStatus = OntologyStatus.APPROVED
     embedding: list[float] = Field(default_factory=list)
     updated_at: str = Field(default_factory=utc_now_iso)
+    # Never part of an answer. Callers get what `source_records.entity_for` makes of it
+    sources: list[SourceRecord] = Field(default_factory=list, exclude=True, repr=False)
 
     def model_post_init(self, __context: Any) -> None:
         raw_dom = self.domain_path or str(self.properties.get("domain_path") or "")
@@ -685,6 +708,7 @@ class KGRelationEdge(BaseModel):
     qualifiers: dict[str, Any] = Field(default_factory=dict)
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     governance_bucket: OntologyStatus = OntologyStatus.APPROVED
+    sources: list[SourceRecord] = Field(default_factory=list, exclude=True, repr=False)
 
 
 class KBWatermarkState(BaseModel):
@@ -1106,6 +1130,10 @@ class CommunitySummaryRecord(BaseModel):
     high_level_themes: list[str] = Field(default_factory=list)
     acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     member_entity_acls: dict[str, list[str]] = Field(default_factory=dict)
+    members: list[dict[str, Any]] = Field(
+        default_factory=list, repr=False,
+        description="For administrators: every member and relation with what each of its sources says. Callers get a summary made from what they may read.",
+    )
     embedding: list[float] = Field(default_factory=list)
 
 

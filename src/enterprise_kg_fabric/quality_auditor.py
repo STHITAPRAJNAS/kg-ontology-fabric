@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, deque
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from .models import (
     QualityIssueFinding,
 )
 from .ontology_inducer import OWLSHACLCompiler
+from .source_records import graph_for
 from .vector_clustering import EmbeddingProvider, cosine_similarity
 
 if TYPE_CHECKING:
@@ -250,15 +252,16 @@ class KGQualityAuditor:
         tenant_id: str = "enterprise_default",
         sample_size_faithfulness: int = 25,
         use_llm_judge: bool = False,
+        caller_acl_groups: Sequence[str] | None = None,
     ) -> KGQualityScorecardReport:
-        tbox: EnterpriseCompiledTBox = await service.load_or_get_tbox(tenant_id)
+        """With `caller_acl_groups`, the report is about the part of the graph that this caller may read."""
+        tbox: EnterpriseCompiledTBox = await service.governance.visible_tbox(tenant_id, caller_acl_groups)
         entities: dict[str, KGEntityNode] = await service.graph_store.get_all_entities(tenant_id)
-        active_edges: list[KGRelationEdge] = await service.graph_store.get_all_edges(
-            tenant_id, active_only=True
-        )
         all_edges: list[KGRelationEdge] = await service.graph_store.get_all_edges(
             tenant_id, active_only=False
         )
+        entities, all_edges = graph_for(entities, all_edges, caller_acl_groups)
+        active_edges = [e for e in all_edges if e.t_invalid == "ACTIVE"]
         registered_kbs = await service.vector_store.list_registered_kbs(tenant_id=tenant_id)
         dlq_records = await service.list_dlq_records_async(tenant_id=tenant_id)
 

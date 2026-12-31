@@ -80,6 +80,7 @@ from ..schema_ontology_inducer import (
     SchemaOntologyInductionRequest,
     SchemaOntologyInductionResult,
 )
+from ..source_records import graph_for
 from ..vector_clustering import (
     EmbeddingProvider,
     SemanticFeatureHashEmbeddingProvider,
@@ -1904,6 +1905,8 @@ class OntologyGovernanceService:
         if safe_tenant != SHARED_TENANT_ID:
             for s_eid, s_ent in (await self.graph_store.get_all_entities(SHARED_TENANT_ID)).items():
                 existing_entities.setdefault(s_eid, s_ent)
+        # A link in the bundle must not tell its author a name that the author may not read
+        existing_entities, _ = graph_for(existing_entities, [], caller_acls)
         draft_tbox, docs, stats = compile_okf_bundle(
             files=files,
             base_tbox=base_tbox,
@@ -2054,7 +2057,8 @@ class OntologyGovernanceService:
     async def visible_tbox(self, tenant_id: str, caller_acl_groups: list[str] | None = None) -> EnterpriseCompiledTBox:
         """
         The ontology as this caller may see it. A class or relation that builds found only in knowledge
-        bases the caller cannot read is left out: its name and description come from their text. What a
+        bases the caller cannot read is left out: its name and description come from their text. One that they
+        share with a readable knowledge base is shown without description and synonyms. What a
         reviewed file or a domain pack defines is for the whole tenant.
         """
         return await self._tbox_for(*self.security.enforce_principal(tenant_id, caller_acl_groups))
@@ -2077,6 +2081,10 @@ class OntologyGovernanceService:
                 if d.source_kb_ids and set(d.source_kb_ids) <= hidden and not d.defined_in:
                     del defs[name]
                 else:
+                    if hidden.intersection(d.source_kb_ids) and not d.defined_in:
+                        # Nobody noted which knowledge base gave these words
+                        d.description = ""
+                        d.synonyms = []
                     d.source_kb_ids = [kb for kb in d.source_kb_ids if kb not in hidden]
         return out
 
@@ -2118,6 +2126,8 @@ class OntologyGovernanceService:
                 for rname, rdef in shared_tbox.relations.items():
                     tbox.relations.setdefault(rname, rdef)
 
+        readable, _ = graph_for(entities, [], safe_acls)
+
         kbs = await self.vector_store.list_registered_kbs(
             tenant_id=safe_tenant, include_shared=include_shared
         )
@@ -2142,10 +2152,8 @@ class OntologyGovernanceService:
 
             wanted_cids: list[str] = []
             seen_cids: set[str] = set()
-            for ent in entities.values():
+            for ent in readable.values():
                 if ent.governance_bucket == OntologyStatus.DEPRECATED:
-                    continue
-                if not _is_acl_allowed(ent.acl_groups, safe_acls):
                     continue
                 if kb_allow is not None and not (set(ent.source_kb_ids) & kb_allow):
                     continue

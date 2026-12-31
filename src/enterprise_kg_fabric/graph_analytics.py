@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from .models import (
     CommunitySummaryRecord,
@@ -12,7 +12,9 @@ from .models import (
     OntologyStatus,
     PPRSearchResponse,
     RetrievedGraphFact,
+    SourceRecord,
 )
+from .source_records import graph_for, may_read, records_of
 from .vector_clustering import EmbeddingProvider, cosine_similarity
 
 
@@ -27,6 +29,11 @@ def _is_acl_allowed(item_acls: Sequence[str], caller_acls: Sequence[str] | None)
     if "public" in item_set:
         return True
     return bool(caller_set.intersection(item_set))
+
+
+def communities_are_current(communities: Sequence[CommunitySummaryRecord], tenant_id: str) -> bool:
+    """False if there are none, or if they were saved without their members, so that nobody can tell who may read what."""
+    return bool(communities) and all(c.members for c in communities if c.tenant_id == tenant_id)
 
 
 def _is_edge_active_at(edge: KGRelationEdge, as_of_iso: str | None) -> bool:
@@ -172,11 +179,11 @@ class GraphAnalyticsEngine:
              dense/hybrid passage seeds (`seed_passage_weights`).
           4. Simultaneously ranks multi-hop graph facts AND associative multi-hop provenance passages!
         """
+        entities, edges = graph_for(entities, edges, caller_acl_groups)
         allowed_entities = {
             eid: ent
             for eid, ent in entities.items()
             if (include_quarantined or ent.governance_bucket == OntologyStatus.APPROVED)
-            and _is_acl_allowed(ent.acl_groups, caller_acl_groups)
         }
         allowed_edges = [
             e
@@ -185,7 +192,6 @@ class GraphAnalyticsEngine:
             and e.target_entity_id in allowed_entities
             and (include_quarantined or e.governance_bucket == OntologyStatus.APPROVED)
             and _is_edge_active_at(e, as_of_iso)
-            and _is_acl_allowed(e.acl_groups, caller_acl_groups)
         ]
 
         node_degree: dict[str, int] = defaultdict(int)
@@ -352,11 +358,11 @@ class GraphAnalyticsEngine:
         Reuses `leidenalg` + `igraph` or `networkx.community.louvain_communities` when
         installed, falling back cleanly to label-propagation modularity partitioning.
         """
+        entities, edges = graph_for(entities, edges, caller_acl_groups)
         allowed_entities = {
             eid: ent
             for eid, ent in entities.items()
             if ent.governance_bucket == OntologyStatus.APPROVED
-            and _is_acl_allowed(ent.acl_groups, caller_acl_groups)
         }
         active_edges = [
             e
@@ -364,7 +370,6 @@ class GraphAnalyticsEngine:
             if e.t_invalid == "ACTIVE"
             and e.source_entity_id in allowed_entities
             and e.target_entity_id in allowed_entities
-            and _is_acl_allowed(e.acl_groups, caller_acl_groups)
         ]
 
         if not allowed_entities:
@@ -450,18 +455,8 @@ class GraphAnalyticsEngine:
             for ce in comm_edges:
                 kbs.update(ce.source_kb_ids)
 
-            # High-level themes (LightRAG dual-level indexing)
-            themes = [f"{cls} ecosystem" for cls in member_classes[:3]] + [
-                f"{p.lower().replace('_', ' ')} governance" for p in top_preds[:3]
-            ]
-            hub_preview = ", ".join(member_names[:5])
-            title = f"Community #{idx}: {', '.join(member_classes[:2])} ({hub_preview})"
-            summary = (
-                f"Cross-KB cluster spanning {len(kbs)} KB(s) with {len(member_ents)} entities "
-                f"({', '.join(member_names[:8])}) across classes {member_classes}. "
-                f"Dominant relationships: {top_preds or ['standalone_concept']}. "
-                f"High-level themes: {', '.join(themes)}."
-            )
+            text = self._describe(idx, member_names, member_classes, top_preds, sorted(kbs))
+            title, summary, themes = text["title"], text["summary"], text["high_level_themes"]
             member_entity_acls = {
                 e.canonical_name: sorted(set(e.acl_groups or ["public"]))
                 for e in member_ents
@@ -469,6 +464,11 @@ class GraphAnalyticsEngine:
             comm_acls = sorted(
                 {g for acls in member_entity_acls.values() for g in acls}
             ) or ["public"]
+            place = {e.entity_id: i for i, e in enumerate(member_ents)}
+            members = [{"entity": e.canonical_name, "sources": self._shared_sources(e)} for e in member_ents] + [
+                {"predicate": e.predicate, "ends": [place[e.source_entity_id], place[e.target_entity_id]], "sources": self._shared_sources(e)}
+                for e in comm_edges
+            ]
 
             emb = self.embedding_provider.embed_text(
                 f"{title} {summary} {' '.join(themes)}", dim=self.canonical_dim
@@ -487,6 +487,7 @@ class GraphAnalyticsEngine:
                     high_level_themes=themes,
                     acl_groups=comm_acls,
                     member_entity_acls=member_entity_acls,
+                    members=members,
                     embedding=emb,
                 )
             )
@@ -494,57 +495,74 @@ class GraphAnalyticsEngine:
         return summaries, engine_used
 
     @staticmethod
+    def _describe(idx: int, names: Sequence[str], classes: Sequence[str], predicates: Sequence[str], kb_ids: Sequence[str]) -> dict[str, Any]:
+        themes = [f"{cls} ecosystem" for cls in classes[:3]] + [f"{p.lower().replace('_', ' ')} governance" for p in predicates[:3]]
+        return {
+            "title": f"Community #{idx}: {', '.join(classes[:2])} ({', '.join(names[:5])})",
+            "summary": (
+                f"Cross-KB cluster spanning {len(kb_ids)} KB(s) with {len(names)} entities "
+                f"({', '.join(names[:8])}) across classes {list(classes)}. "
+                f"Dominant relationships: {list(predicates) or ['standalone_concept']}. "
+                f"High-level themes: {', '.join(themes)}."
+            ),
+            "high_level_themes": themes,
+        }
+
+    @staticmethod
+    def _shared_sources(item: KGEntityNode | KGRelationEdge) -> list[dict[str, Any]]:
+        """Names, readers and knowledge bases of the pages behind an item, once each. No text."""
+        out: list[dict[str, Any]] = []
+        for rec in records_of(item):
+            d = rec.model_dump(include={"name", "ontology_class", "kb_ids", "acl_groups", "needs_all_groups"}, exclude_defaults=True)
+            if d not in out:
+                out.append(d)
+        return out
+
+    @classmethod
     def filter_communities_by_acl(
+        cls,
         communities: Sequence[CommunitySummaryRecord],
         caller_acl_groups: Sequence[str] | None = None,
     ) -> list[CommunitySummaryRecord]:
         """
-        Applies strict ABAC filtering over build-time persisted `CommunitySummaryRecord`s:
-        strips any member entities the caller cannot access and regenerates the title/summary
-        from only the permitted entities so confidential entity names NEVER leak.
+        What this caller may know of each community: names, classes, relations and knowledge bases come only from
+        pages that the caller may read. A community saved without its members is left out, since nobody can tell.
         """
         if caller_acl_groups is None:
-            return list(communities)
-
-        filtered: list[CommunitySummaryRecord] = []
+            return [c.model_copy(update={"members": []}) for c in communities]
+        out: list[CommunitySummaryRecord] = []
         for idx, c in enumerate(communities, start=1):
-            if not _is_acl_allowed(c.acl_groups, caller_acl_groups):
-                continue
-            if c.member_entity_acls:
-                allowed_names = [
-                    name
-                    for name in c.member_entity_names
-                    if _is_acl_allowed(c.member_entity_acls.get(name, ["public"]), caller_acl_groups)
-                ]
-                if not allowed_names:
+            shown: dict[int, SourceRecord] = {}
+            acls: dict[str, list[str]] = {}
+            kbs: set[str] = set()
+            predicates: Counter[str] = Counter()
+            for i, member in enumerate(c.members):
+                if any(end not in shown for end in member.get("ends", ())):
                     continue
-                if len(allowed_names) < len(c.member_entity_names):
-                    hub_preview = ", ".join(allowed_names[:5])
-                    safe_title = f"Community #{idx}: {', '.join(c.member_classes[:2])} ({hub_preview})"
-                    safe_summary = (
-                        f"Cross-KB cluster spanning {len(c.contributing_kb_ids)} KB(s) with "
-                        f"{len(allowed_names)} entities ({', '.join(allowed_names[:8])}) across "
-                        f"classes {c.member_classes}. Dominant relationships: "
-                        f"{c.top_predicates or ['standalone_concept']}. "
-                        f"High-level themes: {', '.join(c.high_level_themes)}."
-                    )
-                    filtered.append(
-                        c.model_copy(
-                            update={
-                                "title": safe_title,
-                                "summary": safe_summary,
-                                "member_entity_names": allowed_names,
-                                "member_entity_acls": {
-                                    k: v for k, v in c.member_entity_acls.items() if k in allowed_names
-                                },
-                            }
-                        )
-                    )
-                else:
-                    filtered.append(c)
-            else:
-                filtered.append(c)
-        return filtered
+                readable = [r for s in member["sources"] if may_read(r := SourceRecord.model_validate(s), caller_acl_groups)]
+                if not readable:
+                    continue
+                kbs.update(k for r in readable for k in r.kb_ids)
+                if "predicate" in member:
+                    predicates[member["predicate"]] += 1
+                    continue
+                shown[i] = next((r for r in readable if r.name == member["entity"]), readable[0])
+                acls[shown[i].name] = sorted({g for r in readable for g in r.acl_groups})
+            if not shown:
+                continue
+            names = sorted(acls)
+            classes = [k for k, _ in Counter(r.ontology_class for r in shown.values()).most_common(5)]
+            top = [p for p, _ in predicates.most_common(5)]
+            out.append(
+                c.model_copy(
+                    update={
+                        **cls._describe(idx, names, classes, top, sorted(kbs)),
+                        "member_entity_names": names, "member_classes": classes, "contributing_kb_ids": sorted(kbs), "top_predicates": top,
+                        "member_entity_acls": acls, "acl_groups": sorted({g for gs in acls.values() for g in gs}), "members": [],
+                    }
+                )
+            )
+        return out
 
     def query_persisted_communities(
         self,
@@ -572,7 +590,7 @@ class GraphAnalyticsEngine:
             for comm in communities
         ]
         scored.sort(key=lambda x: x[1], reverse=True)
-        top_comms = [c for c, _ in scored[:top_k_communities]]
+        top_comms = [c.model_copy(update={"embedding": [], "members": []}) for c, _ in scored[:top_k_communities]]
 
         lines = [f"### Global Sensemaking Synthesis ({engine_used} across {len(communities)} Graph Communities)"]
         for c in top_comms:
@@ -618,7 +636,7 @@ class GraphAnalyticsEngine:
             for comm in communities
         ]
         scored.sort(key=lambda x: x[1], reverse=True)
-        top_comms = [c for c, _ in scored[:top_k_communities]]
+        top_comms = [c.model_copy(update={"embedding": [], "members": []}) for c, _ in scored[:top_k_communities]]
 
         lines = [f"### Global Sensemaking Synthesis ({engine_used} across {len(communities)} Graph Communities)"]
         for c in top_comms:

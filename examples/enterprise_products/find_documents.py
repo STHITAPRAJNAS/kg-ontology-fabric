@@ -1,10 +1,12 @@
 """
 Finding documents: this project against Onyx, an open-source enterprise search. Same documents, same questions, each
-over its public HTTP API with its default settings. No LLM is used.
+over its public HTTP API with its default settings. No LLM is used, unless `--with-model` is given: Onyx then rewrites
+the question and picks the results with its default model, as in its chat.
 
     python find_documents.py load-onyx --docs DOCS --onyx http://localhost:3000 --token TOKEN --pair ID
     python find_documents.py ask-onyx  --questions questions.jsonl --onyx http://localhost:3000 --token TOKEN --out onyx.jsonl
-    python find_documents.py ask-ours  --questions questions.jsonl --app http://localhost:8080 --out ours.jsonl
+    python find_documents.py ask-onyx  --questions questions.jsonl --onyx http://localhost:3000 --token TOKEN --out onyx_model.jsonl --with-model
+    python find_documents.py ask-ours  --questions questions.jsonl --app http://localhost:8080 --token API_KEY --out ours.jsonl
     python find_documents.py score ours.jsonl onyx.jsonl
 
 DOCS is a folder of EnterpriseRAG-Bench documents (JSON). This project loads the same folder with
@@ -85,10 +87,13 @@ async def ask(a: argparse.Namespace, search: Any) -> None:
 
 
 async def ask_onyx(a: argparse.Namespace) -> None:
-    async with httpx.AsyncClient(base_url=a.onyx, headers={"Authorization": f"Bearer {a.token}"}, timeout=120) as http:
+    async with httpx.AsyncClient(base_url=a.onyx, headers={"Authorization": f"Bearer {a.token}"}, timeout=900) as http:
 
         async def search(question: str) -> list[str]:
-            r = await http.post("/api/search/raw", json={"query": question[:2048], "context_chunks": 0})
+            if a.with_model:
+                r = await http.post("/api/search", json={"query": question[:2048]})
+            else:
+                r = await http.post("/api/search/raw", json={"query": question[:2048], "context_chunks": 0})
             r.raise_for_status()
             return [x["document_id"] for x in r.json()["results"]]
 
@@ -96,7 +101,7 @@ async def ask_onyx(a: argparse.Namespace) -> None:
 
 
 async def ask_ours(a: argparse.Namespace) -> None:
-    headers = {"Authorization": f"Bearer {a.token}"} if a.token else {}
+    headers = {"X-API-Key": a.token} if a.token else {}
     async with httpx.AsyncClient(base_url=a.app, headers=headers, timeout=120) as http:
 
         async def search(question: str) -> list[str]:
@@ -136,6 +141,7 @@ if __name__ == "__main__":
     p.add_argument("--tenant", default="bench")
     p.add_argument("--token", default=os.environ.get("BENCH_TOKEN", ""))
     p.add_argument("--pair", type=int, default=1)
+    p.add_argument("--with-model", action="store_true")
     p.add_argument("--parallel", type=int, default=4)
     p.add_argument("--out", default="")
     args = p.parse_args()

@@ -664,6 +664,12 @@ async def s17() -> None:
 
 
 async def _after_the_build() -> None:
+    async with Api("root", ADMIN) as root:
+        # Whether the build found the case that matters: one fact, stated by pages with different readers
+        g = good(await root.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
+        shared = [e for e in g["edges"] if len(e["source_chunk_ids"]) > 1]
+        name = {x["id"]: x["label"] for x in g["nodes"]}
+        note("17", "facts that several pages state (for reading, no limit)", True, facts=len(g["edges"]), of_several_pages=len(shared), which=[f"{name[e['source']]} {e['predicate']} {name[e['target']]}: {len(e['source_chunk_ids'])} pages" for e in shared][:8])
     async with Api("ops", ADMIN) as ops:
         n = good(await ops.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
         note("17", "the graph for somebody without groups (for reading, no limit)", True, size=len(json.dumps(n)))

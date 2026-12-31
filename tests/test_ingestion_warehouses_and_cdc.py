@@ -694,6 +694,10 @@ def test_enterprise_hyperscale_five_upgrades() -> None:
             emitted_queries.append(query)
             if "count(n) AS cnt" in query:
                 return [{"cnt": 2}]
+            if "n.entity_id IN $entity_ids" in query:  # the walk goes on only from nodes that exist
+                return [
+                    {"entity_id": "e1", "tenant_id": "t_nep", "canonical_name": "payments-svc-01", "ontology_class": "Service", "upper_category": "p:SystemOrAsset"}
+                ]
             return []
 
         neptune._run_neptune_cypher = _record_cypher  # type: ignore[method-assign]

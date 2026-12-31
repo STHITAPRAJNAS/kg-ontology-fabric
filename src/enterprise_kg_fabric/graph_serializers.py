@@ -16,6 +16,7 @@ from .models import (
     domain_matches_filter,
 )
 from .ontology_inducer import OWLSHACLCompiler
+from .source_records import graph_for
 
 SUPPORTED_GRAPH_EXPORT_FORMATS = (
     "property_graph",
@@ -49,23 +50,20 @@ def filter_graph_for_export(
     active_only: bool = True,
 ) -> tuple[list[KGEntityNode], list[KGRelationEdge], list[HeldFactRecord]]:
     dom_filters = [domain_prefix] if (domain_prefix and domain_prefix.strip()) else None
+    nodes, links = graph_for({e.entity_id: e for e in entities}, edges, caller_acl_groups)
     vis_entities: list[KGEntityNode] = []
     vis_ids: set[str] = set()
-    for ent in entities:
-        if not _acl_visible(ent.acl_groups, caller_acl_groups):
-            continue
+    for ent in nodes.values():
         if dom_filters and not domain_matches_filter(ent.domain_path, dom_filters):
             continue
         vis_entities.append(ent)
         vis_ids.add(ent.entity_id)
 
     vis_edges: list[KGRelationEdge] = []
-    for edge in edges:
+    for edge in links:
         if active_only and edge.t_invalid != "ACTIVE":
             continue
         if edge.source_entity_id not in vis_ids or edge.target_entity_id not in vis_ids:
-            continue
-        if not _acl_visible(edge.acl_groups, caller_acl_groups):
             continue
         vis_edges.append(edge)
 

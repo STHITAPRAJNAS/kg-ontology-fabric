@@ -38,6 +38,7 @@ from .models import (
 )
 from .okf_concepts import concept_from_okf
 from .ontology_governance import CORE_META_CLASSES, _is_acl_visible, _NoAliasSafeLoader
+from .source_records import graph_for
 from .schema_ontology_inducer import RelationalSchemaOntologyInducer, TableArchetype
 
 MAX_OKF_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap across uncompressed bundle files
@@ -2406,10 +2407,10 @@ def export_okf_bundle_files(
         section inside their parent `DataTable` concept file, and links to a column point to its table page.
     """
     fold_columns = not (include_column_pages or include_columns_as_files)
+    all_entities = entities
+    entities, active_edges = graph_for(entities, active_edges, caller_acl_groups)
 
     def _is_exportable_entity(ent: KGEntityNode) -> bool:
-        if not _is_acl_visible(ent.acl_groups, caller_acl_groups):
-            return False
         if ent.governance_bucket == OntologyStatus.DEPRECATED:
             return include_deprecated or bool(str(ent.properties.get("superseded_by") or "").strip())
         return True
@@ -2439,12 +2440,13 @@ def export_okf_bundle_files(
                 if al:
                     visible_surface_low.add(al.lower())
 
+    # also the names that only hidden pages give to a visible entity
+    shown_names = {eid: {n.lower() for n in (e.canonical_name, *e.aliases)} for eid, e in entities.items()}
     hidden_names = {
-        ent.canonical_name
-        for eid, ent in entities.items()
-        if not _is_acl_visible(ent.acl_groups, caller_acl_groups)
-        and ent.canonical_name
-        and ent.canonical_name.lower() not in visible_surface_low
+        name
+        for eid, ent in (all_entities.items() if caller_acl_groups is not None else ())
+        for name in (ent.canonical_name, *(ent.aliases if eid in entities else ()))
+        if name and name.lower() not in shown_names.get(eid, ()) and name.lower() not in visible_surface_low
     }
     for c_item in all_concepts_list:
         if not _is_acl_visible(c_item.acl_groups, caller_acl_groups):
@@ -2470,7 +2472,6 @@ def export_okf_bundle_files(
                 and edge.predicate == "HAS_COLUMN"
                 and edge.source_entity_id in acl_visible_entities
                 and edge.target_entity_id in acl_visible_entities
-                and _is_acl_visible(edge.acl_groups, caller_acl_groups)
             ):
                 tgt_col = acl_visible_entities[edge.target_entity_id]
                 if tgt_col.ontology_class == "DataColumn":
@@ -2518,8 +2519,6 @@ def export_okf_bundle_files(
         if e.t_invalid != "ACTIVE" or e.governance_bucket == OntologyStatus.DEPRECATED:
             continue
         if fold_columns and e.predicate == "HAS_COLUMN":
-            continue
-        if not _is_acl_visible(e.acl_groups, caller_acl_groups):
             continue
         if kb_allow is not None and e.source_kb_ids and not bool(set(e.source_kb_ids) & kb_allow):
             continue

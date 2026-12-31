@@ -12,6 +12,9 @@ from collections import deque
 from typing import Any, Sequence
 
 from .outage import store_is_gone
+from ..source_records import (
+    drop_pages, drop_quotes, dump_sources, edge_for, entity_for, graph_for, load_sources, merge_sources, rename_pages, set_readers,
+)
 from ..models import (
     SHARED_TENANT_ID,
     EnterpriseCompiledTBox,
@@ -43,6 +46,87 @@ def _loads_json_dict(raw: Any) -> dict[str, Any]:
         except Exception:
             return {}
     return {}
+
+
+def _row_list(row: Any, name: str, default: list[str] | None = None) -> list[str]:
+    """A list of a row: Neo4j stores lists, Neptune the JSON text of one."""
+    raw = row.get(name)
+    if raw is None:
+        raw = row.get(f"{name}_json")
+    if isinstance(raw, str) and raw:
+        raw = json.loads(raw)
+    return [str(x) for x in raw] if raw else list(default or [])
+
+
+def _node_from_row(row: Any) -> KGEntityNode:
+    return KGEntityNode(
+        entity_id=row["entity_id"],
+        tenant_id=row["tenant_id"],
+        canonical_name=row["canonical_name"],
+        ontology_class=row["ontology_class"],
+        upper_category=UpperOntologyCategory(row["upper_category"]),
+        domain_path=row.get("domain_path") or "",
+        properties=_loads_json_dict(row.get("properties_json")),
+        aliases=_row_list(row, "aliases"),
+        summary=row.get("summary") or "",
+        source_kb_ids=_row_list(row, "source_kb_ids"),
+        source_chunk_ids=_row_list(row, "source_chunk_ids"),
+        acl_groups=_row_list(row, "acl_groups", ["public"]),
+        mention_count=int(row.get("mention_count") or 1),
+        confidence=float(row.get("confidence") or 0.9),
+        governance_bucket=OntologyStatus(row.get("governance_bucket") or "APPROVED"),
+        sources=load_sources(row.get("sources_json")),
+    )
+
+
+def _edge_from_row(row: Any, tenant_id: str) -> KGRelationEdge:
+    return KGRelationEdge(
+        edge_id=row["edge_id"],
+        tenant_id=tenant_id,
+        source_entity_id=row["source_entity_id"],
+        target_entity_id=row["target_entity_id"],
+        predicate=row["predicate"],
+        is_functional=bool(row.get("is_functional")),
+        confidence=float(row.get("confidence") or 0.9),
+        t_valid=row["t_valid"],
+        t_invalid=row["t_invalid"],
+        source_kb_ids=_row_list(row, "source_kb_ids"),
+        source_chunk_ids=_row_list(row, "source_chunk_ids"),
+        evidence_snippets=_row_list(row, "evidence_snippets"),
+        acl_groups=_row_list(row, "acl_groups", ["public"]),
+        qualifiers=_loads_json_dict(row.get("qualifiers_json")),
+        governance_bucket=OntologyStatus(row.get("governance_bucket") or "APPROVED"),
+        sources=load_sources(row.get("sources_json")),
+    )
+
+
+def _fact(edge: KGRelationEdge, source: KGEntityNode, target: KGEntityNode, hop: int) -> RetrievedGraphFact:
+    return RetrievedGraphFact(
+        edge_id=edge.edge_id,
+        source_name=source.canonical_name,
+        source_class=source.ontology_class,
+        predicate=edge.predicate,
+        target_name=target.canonical_name,
+        target_class=target.ontology_class,
+        hop_distance=hop,
+        source_kb_ids=edge.source_kb_ids,
+        is_cross_kb_bridge=len({*source.source_kb_ids, *target.source_kb_ids, *edge.source_kb_ids}) >= 2,
+        t_valid=edge.t_valid,
+        t_invalid=edge.t_invalid,
+        confidence=edge.confidence,
+        qualifiers=edge.qualifiers,
+        acl_groups=edge.acl_groups,
+    )
+
+
+def _still_named(node: KGEntityNode, q_lower: str, tokens: Sequence[str]) -> bool:
+    """Whether a search finds the node by a name that this caller may see, and not only by a hidden one."""
+    names = [n.lower() for n in (node.canonical_name, *node.aliases)]
+    return not q_lower or any(q_lower in n or (len(n) >= 3 and n in q_lower) or any(t in n for t in tokens) for n in names)
+
+
+def _batches(rows: list[Any], size: int = 1000) -> list[list[Any]]:
+    return [rows[i : i + size] for i in range(0, len(rows), size)]
 
 
 class PropertyGraphStorePort(ABC):
@@ -133,8 +217,30 @@ class PropertyGraphStorePort(ABC):
         kb_id: str | None = None,
         remaining_chunk_acls: dict[str, list[str]] | None = None,
     ) -> tuple[list[str], int]:
-        """Removes deleted chunks/KB from graph provenance; deletes orphaned edges & entities and narrows surviving ACLs."""
-        return [], 0
+        """
+        Takes pages out of the graph, with everything that only they said. Nodes and edges that no other page
+        states are deleted. Returns the ids of deleted nodes and the number of deleted edges.
+        """
+        pages = set(chunk_ids)
+        if not pages and not kb_id:
+            return [], 0
+        nodes, edges = await self._touched(tenant_id, chunk_ids, kb_id)
+        left_nodes, left_edges, gone_nodes, gone_edges = [], [], [], []
+        for node in nodes:
+            if (left := drop_pages(node, pages, kb_id)) is None:
+                gone_nodes.append(node.entity_id)
+                continue
+            set_readers(left, remaining_chunk_acls or {})
+            left_nodes.append(left)
+        for edge in edges:
+            if (left_edge := drop_pages(edge, pages, kb_id)) is None:
+                gone_edges.append(edge.edge_id)
+                continue
+            set_readers(left_edge, remaining_chunk_acls or {})
+            left_edges.append(left_edge)
+        deleted_edges = await self._remove(tenant_id, gone_nodes, gone_edges)
+        await self._write(tenant_id, left_nodes, left_edges)
+        return gone_nodes, deleted_edges
 
     async def get_entity_by_id(
         self, tenant_id: str, entity_id: str, include_shared: bool = True
@@ -299,9 +405,66 @@ class PropertyGraphStorePort(ABC):
     ) -> list[Any]:
         return []
 
+    async def _touched(
+        self, tenant_id: str, chunk_ids: Sequence[str], kb_id: str | None = None
+    ) -> tuple[list[KGEntityNode], list[KGRelationEdge]]:
+        """Nodes and edges that one of these pages or this knowledge base states."""
+        pages = set(chunk_ids)
+
+        def hit(item: KGEntityNode | KGRelationEdge) -> bool:
+            return bool(pages.intersection(item.source_chunk_ids)) or (kb_id is not None and kb_id in item.source_kb_ids)
+
+        nodes = (await self.get_all_entities(tenant_id)).values()
+        return [n for n in nodes if hit(n)], [e for e in await self.get_all_edges(tenant_id, active_only=False) if hit(e)]
+
+    async def _write(self, tenant_id: str, nodes: Sequence[KGEntityNode], edges: Sequence[KGRelationEdge]) -> None:
+        """Stores these nodes and edges as they are. Both ends of an edge exist."""
+        raise NotImplementedError
+
+    async def _remove(self, tenant_id: str, node_ids: Sequence[str], edge_ids: Sequence[str]) -> int:
+        """Deletes nodes with their edges, and edges. Returns the number of edges."""
+        raise NotImplementedError
+
+    async def _with_stored(
+        self, tenant_id: str, entities: Sequence[KGEntityNode], edges: Sequence[KGRelationEdge]
+    ) -> tuple[list[KGEntityNode], list[KGRelationEdge]]:
+        """New nodes and edges together with what other pages said about them in earlier builds."""
+        known = await self.get_entities_by_ids(tenant_id, [e.entity_id for e in entities])
+        nodes: list[KGEntityNode] = []
+        for new in entities:
+            node = new.model_copy()
+            if (old := known.get(new.entity_id)) is not None and old is not new:
+                merge_sources(old, new)
+                node.sources = old.sources
+                node.source_kb_ids, node.source_chunk_ids, node.acl_groups = old.source_kb_ids, old.source_chunk_ids, old.acl_groups
+                node.aliases = list(dict.fromkeys([*new.aliases, *old.aliases]))
+            nodes.append(node)
+        known_edges = await self._edges_by_id(tenant_id, edges)
+        links: list[KGRelationEdge] = []
+        for new_edge in edges:
+            link = new_edge.model_copy()
+            if (old_edge := known_edges.get(new_edge.edge_id)) is not None and old_edge is not new_edge:
+                merge_sources(old_edge, new_edge)
+                link.sources = old_edge.sources
+                link.source_kb_ids, link.source_chunk_ids = old_edge.source_kb_ids, old_edge.source_chunk_ids
+                link.acl_groups, link.evidence_snippets = old_edge.acl_groups, old_edge.evidence_snippets
+                link.qualifiers = {**old_edge.qualifiers, **new_edge.qualifiers}
+                link.confidence = max(old_edge.confidence, new_edge.confidence)
+            links.append(link)
+        return nodes, links
+
+    async def _edges_by_id(self, tenant_id: str, edges: Sequence[KGRelationEdge]) -> dict[str, KGRelationEdge]:
+        wanted = {e.edge_id for e in edges}
+        return {e.edge_id: e for e in await self.get_all_edges(tenant_id, active_only=False) if e.edge_id in wanted} if wanted else {}
+
     async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
-        """Drops copied text snippets from edges sourced by `kb_id` (reference-mode KBs keep only chunk ids)."""
-        return 0
+        """Drops the quotes that pages of `kb_id` gave to edges (reference-mode KBs keep only chunk ids)."""
+        _, touched = await self._touched(tenant_id, [], kb_id)
+        edges = [e for e in touched if e.evidence_snippets]
+        for edge in edges:
+            drop_quotes(edge, kb_id)
+        await self._write(tenant_id, [], edges)
+        return len(edges)
 
     async def update_provenance_acls(
         self,
@@ -310,19 +473,30 @@ class PropertyGraphStorePort(ABC):
         chunk_acl_map: dict[str, list[str]],
     ) -> tuple[int, int]:
         """
-        Live zero-re-extraction ACL sync: updates `acl_groups` on entities & edges whose
-        `source_chunk_ids` intersect `chunk_ids` by recomputing the union of `chunk_acl_map[cid]`.
+        New readers of pages, without reading them again: only what these pages said gets the new readers.
         Returns `(entities_updated, edges_updated)`.
         """
-        return 0, 0
+        if not chunk_ids:
+            return 0, 0
+        nodes, edges = await self._touched(tenant_id, chunk_ids)
+        changed_nodes = [n for n in nodes if set_readers(n, chunk_acl_map)]
+        changed_edges = [e for e in edges if set_readers(e, chunk_acl_map)]
+        await self._write(tenant_id, changed_nodes, changed_edges)
+        return len(changed_nodes), len(changed_edges)
 
     async def rekey_chunk_provenance(
         self,
         tenant_id: str,
         old_to_new: dict[str, str],
     ) -> tuple[int, int]:
-        """Replaces re-indexed source chunk IDs in-place on entity and edge `source_chunk_ids`."""
-        return 0, 0
+        """Replaces the IDs of pages that were indexed again on nodes and edges."""
+        if not old_to_new:
+            return 0, 0
+        nodes, edges = await self._touched(tenant_id, list(old_to_new))
+        for item in (*nodes, *edges):
+            rename_pages(item, old_to_new)
+        await self._write(tenant_id, nodes, edges)
+        return len(nodes), len(edges)
 
     _QUERY_STOPWORDS: frozenset[str] = frozenset(
         {
@@ -419,8 +593,9 @@ class PropertyGraphStorePort(ABC):
                 continue
             if domain_filter and not domain_matches_filter(ent.domain_path, domain_filter):
                 continue
-            if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(ent.acl_groups, caller_acl_groups):
+            if (shown := entity_for(ent, caller_acl_groups)) is None:
                 continue
+            ent = shown
             cname = ent.canonical_name.lower()
             aliases = [a.lower() for a in ent.aliases]
             names = [cname] + aliases
@@ -457,7 +632,7 @@ class PropertyGraphStorePort(ABC):
         for tid in _graph_read_tenants(tenant_id, include_shared):
             all_ents.update(await self.get_all_entities(tid))
             all_edges.extend(await self.get_all_edges(tid, active_only=(as_of_iso is None)))
-        return all_ents, all_edges
+        return graph_for(all_ents, all_edges, caller_acl_groups)
 
     async def rename_concept_in_graph(
         self, tenant_id: str, concept_kind: str, old_name: str, new_name: str
@@ -540,100 +715,16 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                 co_refs.update(c for c in edge.source_chunk_ids if c not in chunk_set)
         return touched, sorted(co_refs)
 
-    async def delete_chunks_provenance(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        kb_id: str | None = None,
-        remaining_chunk_acls: dict[str, list[str]] | None = None,
-    ) -> tuple[list[str], int]:
-        chunk_set = set(chunk_ids)
-        if not chunk_set and not kb_id:
-            return [], 0
+    async def _write(self, tenant_id: str, nodes: Sequence[KGEntityNode], edges: Sequence[KGRelationEdge]) -> None:
+        self._entities.setdefault(tenant_id, {}).update({n.entity_id: n for n in nodes})
+        self._edges.setdefault(tenant_id, {}).update({e.edge_id: e for e in edges})
 
-        def _narrow_acls(rem_chunks: list[str], current_acls: list[str]) -> list[str]:
-            if remaining_chunk_acls is None:
-                return current_acls
-            recomputed = sorted(
-                {g for cid in rem_chunks for g in remaining_chunk_acls.get(cid, [])}
-            )
-            return recomputed if recomputed else current_acls
-
-        edge_store = self._edges.get(tenant_id, {})
-        edges_to_delete: list[str] = []
-        for eid, edge in edge_store.items():
-            touched = bool(chunk_set.intersection(edge.source_chunk_ids)) or (
-                kb_id is not None and kb_id in edge.source_kb_ids
-            )
-            if not touched:
-                continue
-            edge.source_chunk_ids = [c for c in edge.source_chunk_ids if c not in chunk_set]
-            if kb_id is not None:
-                edge.source_kb_ids = [k for k in edge.source_kb_ids if k != kb_id]
-            if not edge.source_chunk_ids or (kb_id is not None and not edge.source_kb_ids):
-                edges_to_delete.append(eid)
-            else:
-                edge.acl_groups = _narrow_acls(edge.source_chunk_ids, edge.acl_groups)
-        for eid in edges_to_delete:
-            edge_store.pop(eid, None)
-
-        ent_store = self._entities.get(tenant_id, {})
-        deleted_entity_ids: list[str] = []
-        for ent_id, ent in list(ent_store.items()):
-            touched = bool(chunk_set.intersection(ent.source_chunk_ids)) or (
-                kb_id is not None and kb_id in ent.source_kb_ids
-            )
-            if not touched:
-                continue
-            ent.source_chunk_ids = [c for c in ent.source_chunk_ids if c not in chunk_set]
-            if kb_id is not None:
-                ent.source_kb_ids = [k for k in ent.source_kb_ids if k != kb_id]
-            if not ent.source_chunk_ids or (kb_id is not None and not ent.source_kb_ids):
-                deleted_entity_ids.append(ent_id)
-                ent_store.pop(ent_id, None)
-            else:
-                ent.acl_groups = _narrow_acls(ent.source_chunk_ids, ent.acl_groups)
-
-        if deleted_entity_ids:
-            del_set = set(deleted_entity_ids)
-            for eid in [
-                k
-                for k, e in edge_store.items()
-                if e.source_entity_id in del_set or e.target_entity_id in del_set
-            ]:
-                edge_store.pop(eid, None)
-                edges_to_delete.append(eid)
-
-        return deleted_entity_ids, len(set(edges_to_delete))
-
-    async def rekey_chunk_provenance(
-        self,
-        tenant_id: str,
-        old_to_new: dict[str, str],
-    ) -> tuple[int, int]:
-        if not old_to_new:
-            return 0, 0
-        ent_updated = 0
-        edge_updated = 0
-        for ent in self._entities.get(tenant_id, {}).values():
-            if any(c in old_to_new for c in ent.source_chunk_ids):
-                new_cids: list[str] = []
-                for c in ent.source_chunk_ids:
-                    mapped = old_to_new.get(c, c)
-                    if mapped not in new_cids:
-                        new_cids.append(mapped)
-                ent.source_chunk_ids = new_cids
-                ent_updated += 1
-        for edge in self._edges.get(tenant_id, {}).values():
-            if any(c in old_to_new for c in edge.source_chunk_ids):
-                new_cids = []
-                for c in edge.source_chunk_ids:
-                    mapped = old_to_new.get(c, c)
-                    if mapped not in new_cids:
-                        new_cids.append(mapped)
-                edge.source_chunk_ids = new_cids
-                edge_updated += 1
-        return ent_updated, edge_updated
+    async def _remove(self, tenant_id: str, node_ids: Sequence[str], edge_ids: Sequence[str]) -> int:
+        nodes, edges, gone = self._entities.get(tenant_id, {}), self._edges.get(tenant_id, {}), set(node_ids)
+        for nid in node_ids:
+            nodes.pop(nid, None)
+        attached = [k for k, e in edges.items() if e.source_entity_id in gone or e.target_entity_id in gone]
+        return sum(edges.pop(eid, None) is not None for eid in {*edge_ids, *attached})
 
     async def purge_tenant(self, tenant_id: str) -> int:
         ent_count = len(self._entities.pop(tenant_id, {}))
@@ -656,12 +747,9 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                 ent_store[ent.entity_id] = ent
             else:
                 existing = ent_store[ent.entity_id]
-                for kb in ent.source_kb_ids:
-                    if kb not in existing.source_kb_ids:
-                        existing.source_kb_ids.append(kb)
-                for chk in ent.source_chunk_ids:
-                    if chk not in existing.source_chunk_ids:
-                        existing.source_chunk_ids.append(chk)
+                if existing is ent:
+                    continue
+                merge_sources(existing, ent)
                 for al in ent.aliases:
                     if al not in existing.aliases:
                         existing.aliases.append(al)
@@ -699,12 +787,9 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                 edge_store[new_edge.edge_id] = new_edge
             else:
                 ex = edge_store[new_edge.edge_id]
-                for kb in new_edge.source_kb_ids:
-                    if kb not in ex.source_kb_ids:
-                        ex.source_kb_ids.append(kb)
-                for chk in new_edge.source_chunk_ids:
-                    if chk not in ex.source_chunk_ids:
-                        ex.source_chunk_ids.append(chk)
+                if ex is not new_edge:
+                    merge_sources(ex, new_edge)
+                    ex.qualifiers = {**ex.qualifiers, **new_edge.qualifiers}
                 if new_edge.t_invalid != "ACTIVE":
                     ex.t_invalid = new_edge.t_invalid
 
@@ -752,94 +837,46 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         caller_acl_groups: Sequence[str] | None = None,
         include_shared: bool = True,
     ) -> tuple[list[RetrievedGraphFact], list[str]]:
-        ent_store: dict[str, KGEntityNode] = {}
-        edge_store: dict[str, KGRelationEdge] = {}
-        for tid in _graph_read_tenants(tenant_id, include_shared):
-            ent_store.update(self._entities.get(tid, {}))
-            edge_store.update(self._edges.get(tid, {}))
-
-        allowed_seeds = [
-            eid
-            for eid in seed_entity_ids
-            if eid in ent_store and self._is_acl_allowed(ent_store[eid].acl_groups, caller_acl_groups)
-        ]
-        visited_entities: set[str] = set(allowed_seeds)
+        nodes, edges = self._visible(tenant_id, include_shared, caller_acl_groups)
+        visited = {eid for eid in seed_entity_ids if eid in nodes}
         visited_edges: set[str] = set()
-        queue: deque[tuple[str, int]] = deque((eid, 0) for eid in allowed_seeds)
-
+        queue: deque[tuple[str, int]] = deque((eid, 0) for eid in seed_entity_ids if eid in nodes)
         facts: list[RetrievedGraphFact] = []
-        bridge_entities: set[str] = set()
-
+        bridges: set[str] = set()
         while queue:
             curr_id, curr_hop = queue.popleft()
-            curr_ent = ent_store.get(curr_id)
-            if curr_ent and len(curr_ent.source_kb_ids) >= 2:
-                bridge_entities.add(curr_ent.canonical_name)
-
+            if len(nodes[curr_id].source_kb_ids) >= 2:
+                bridges.add(nodes[curr_id].canonical_name)
             if curr_hop >= max_hops:
                 continue
-
-            for edge in edge_store.values():
-                if edge.edge_id in visited_edges:
+            for edge in edges:
+                if curr_id not in (edge.source_entity_id, edge.target_entity_id) or edge.edge_id in visited_edges:
                     continue
                 if not include_quarantined and edge.governance_bucket != OntologyStatus.APPROVED:
                     continue
                 if not self._is_edge_valid_at(edge, as_of_iso):
                     continue
-                if not self._is_acl_allowed(edge.acl_groups, caller_acl_groups):
-                    continue
-
-                neighbor_id: str | None = None
-                if edge.source_entity_id == curr_id:
-                    neighbor_id = edge.target_entity_id
-                elif edge.target_entity_id == curr_id:
-                    neighbor_id = edge.source_entity_id
-
-                if neighbor_id is None:
-                    continue
-
-                s_ent = ent_store.get(edge.source_entity_id)
-                t_ent = ent_store.get(edge.target_entity_id)
-                if s_ent is None or t_ent is None:
-                    continue
-                if not self._is_acl_allowed(s_ent.acl_groups, caller_acl_groups) or not self._is_acl_allowed(
-                    t_ent.acl_groups, caller_acl_groups
-                ):
-                    continue
-
                 visited_edges.add(edge.edge_id)
-                combined_kbs = sorted(set(s_ent.source_kb_ids) | set(t_ent.source_kb_ids) | set(edge.source_kb_ids))
-                is_bridge = len(combined_kbs) >= 2
-                if len(s_ent.source_kb_ids) >= 2:
-                    bridge_entities.add(s_ent.canonical_name)
-                if len(t_ent.source_kb_ids) >= 2:
-                    bridge_entities.add(t_ent.canonical_name)
-
-                facts.append(
-                    RetrievedGraphFact(
-                        edge_id=edge.edge_id,
-                        source_name=s_ent.canonical_name,
-                        source_class=s_ent.ontology_class,
-                        predicate=edge.predicate,
-                        target_name=t_ent.canonical_name,
-                        target_class=t_ent.ontology_class,
-                        hop_distance=curr_hop + 1,
-                        source_kb_ids=edge.source_kb_ids,
-                        is_cross_kb_bridge=is_bridge,
-                        t_valid=edge.t_valid,
-                        t_invalid=edge.t_invalid,
-                        confidence=edge.confidence,
-                        qualifiers=edge.qualifiers,
-                        acl_groups=edge.acl_groups,
-                    )
-                )
-
-                if neighbor_id not in visited_entities:
-                    visited_entities.add(neighbor_id)
-                    queue.append((neighbor_id, curr_hop + 1))
-
+                source, target = nodes[edge.source_entity_id], nodes[edge.target_entity_id]
+                bridges.update(n.canonical_name for n in (source, target) if len(n.source_kb_ids) >= 2)
+                facts.append(_fact(edge, source, target, curr_hop + 1))
+                neighbor = edge.target_entity_id if edge.source_entity_id == curr_id else edge.source_entity_id
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    queue.append((neighbor, curr_hop + 1))
         facts.sort(key=lambda f: (f.hop_distance, -int(f.is_cross_kb_bridge), -f.confidence))
-        return facts, sorted(bridge_entities)
+        return facts, sorted(bridges)
+
+    def _visible(
+        self, tenant_id: str, include_shared: bool, caller_acl_groups: Sequence[str] | None
+    ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
+        nodes: dict[str, KGEntityNode] = {}
+        edges: dict[str, KGRelationEdge] = {}
+        for tid in _graph_read_tenants(tenant_id, include_shared):
+            nodes.update(self._entities.get(tid, {}))
+            edges.update(self._edges.get(tid, {}))
+        linked = [e for e in edges.values() if e.source_entity_id in nodes and e.target_entity_id in nodes]
+        return graph_for(nodes, linked, caller_acl_groups)
 
     async def execute_opencypher(
         self,
@@ -946,8 +983,9 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
                     continue
                 if not include_quarantined and ent.governance_bucket != OntologyStatus.APPROVED:
                     continue
-                if not self._is_acl_allowed(ent.acl_groups, caller_acl_groups):
+                if (shown := entity_for(ent, caller_acl_groups)) is None:
                     continue
+                ent = shown
                 cname_low = ent.canonical_name.lower()
                 aliases_low = [a.lower() for a in ent.aliases]
                 tier = 99
@@ -966,35 +1004,6 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         scored.sort(key=lambda item: (item[0], item[1]))
         return [ent for _, _, ent in scored[:limit]]
 
-    async def update_provenance_acls(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        chunk_acl_map: dict[str, list[str]],
-    ) -> tuple[int, int]:
-        chunk_set = set(chunk_ids)
-        if not chunk_set:
-            return 0, 0
-        ent_updated = 0
-        edge_updated = 0
-        for ent in self._entities.get(tenant_id, {}).values():
-            if chunk_set.intersection(ent.source_chunk_ids):
-                new_acls = sorted(
-                    {g for cid in ent.source_chunk_ids for g in chunk_acl_map.get(cid, [])}
-                )
-                if new_acls and new_acls != sorted(ent.acl_groups):
-                    ent.acl_groups = new_acls
-                    ent_updated += 1
-        for edge in self._edges.get(tenant_id, {}).values():
-            if chunk_set.intersection(edge.source_chunk_ids):
-                new_acls = sorted(
-                    {g for cid in edge.source_chunk_ids for g in chunk_acl_map.get(cid, [])}
-                )
-                if new_acls and new_acls != sorted(edge.acl_groups):
-                    edge.acl_groups = new_acls
-                    edge_updated += 1
-        return ent_updated, edge_updated
-
     async def fetch_ego_subgraph(
         self,
         tenant_id: str,
@@ -1005,53 +1014,25 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         caller_acl_groups: Sequence[str] | None = None,
         include_shared: bool = True,
     ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
-        ent_store: dict[str, KGEntityNode] = {}
-        edge_store: dict[str, KGRelationEdge] = {}
-        for tid in _graph_read_tenants(tenant_id, include_shared):
-            ent_store.update(self._entities.get(tid, {}))
-            edge_store.update(self._edges.get(tid, {}))
-        frontier = {
-            eid
-            for eid in seed_entity_ids
-            if eid in ent_store
-            and (include_quarantined or ent_store[eid].governance_bucket == OntologyStatus.APPROVED)
-            and self._is_acl_allowed(ent_store[eid].acl_groups, caller_acl_groups)
-        }
-        visited_nodes = set(frontier)
-        collected_edges: dict[str, KGRelationEdge] = {}
+        nodes, edges = self._visible(tenant_id, include_shared, caller_acl_groups)
+        if not include_quarantined:
+            nodes = {eid: n for eid, n in nodes.items() if n.governance_bucket == OntologyStatus.APPROVED}
+            edges = [e for e in edges if e.governance_bucket == OntologyStatus.APPROVED]
+        edges = [
+            e for e in edges
+            if e.source_entity_id in nodes and e.target_entity_id in nodes and self._is_edge_valid_at(e, as_of_iso)
+        ]
+        frontier = {eid for eid in seed_entity_ids if eid in nodes}
+        visited = set(frontier)
+        collected: dict[str, KGRelationEdge] = {}
         for _ in range(max(1, max_hops)):
-            next_frontier: set[str] = set()
-            for edge in edge_store.values():
-                if not include_quarantined and edge.governance_bucket != OntologyStatus.APPROVED:
-                    continue
-                if not self._is_edge_valid_at(edge, as_of_iso):
-                    continue
-                if not self._is_acl_allowed(edge.acl_groups, caller_acl_groups):
-                    continue
-                if edge.source_entity_id in frontier or edge.target_entity_id in frontier:
-                    other = (
-                        edge.target_entity_id
-                        if edge.source_entity_id in frontier
-                        else edge.source_entity_id
-                    )
-                    other_ent = ent_store.get(other)
-                    if other_ent is None:
-                        continue
-                    if not include_quarantined and other_ent.governance_bucket != OntologyStatus.APPROVED:
-                        continue
-                    if not self._is_acl_allowed(other_ent.acl_groups, caller_acl_groups):
-                        continue
-                    collected_edges[edge.edge_id] = edge
-                    if other not in visited_nodes:
-                        visited_nodes.add(other)
-                        next_frontier.add(other)
-            frontier = next_frontier
+            touching = [e for e in edges if e.source_entity_id in frontier or e.target_entity_id in frontier]
+            collected.update({e.edge_id: e for e in touching})
+            frontier = {i for e in touching for i in (e.source_entity_id, e.target_entity_id)} - visited
+            visited |= frontier
             if not frontier:
                 break
-        return (
-            {eid: ent_store[eid] for eid in visited_nodes if eid in ent_store},
-            list(collected_edges.values()),
-        )
+        return {eid: nodes[eid] for eid in visited}, list(collected.values())
 
     async def rename_concept_in_graph(
         self, tenant_id: str, concept_kind: str, old_name: str, new_name: str
@@ -1059,6 +1040,9 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         updated = 0
         if concept_kind.upper() == "CLASS":
             for ent in self._entities.get(tenant_id, {}).values():
+                for rec in ent.sources:
+                    if rec.ontology_class == old_name:
+                        rec.ontology_class = new_name
                 if ent.ontology_class == old_name:
                     ent.ontology_class = new_name
                     updated += 1
@@ -1086,7 +1070,104 @@ class InMemoryOpenCypherGraphEmulator(PropertyGraphStorePort):
         return updated
 
 
-class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
+class _DatabaseGraph(PropertyGraphStorePort):
+    """What Neo4j and Neptune share: walking the graph in steps, one query for each hop."""
+
+    async def _step(
+        self, tenant_ids: list[str], frontier: list[str], include_quarantined: bool, as_of_iso: str | None,
+        caller_acl_groups: Sequence[str] | None,
+    ) -> list[dict[str, Any]]:
+        """Edges around these nodes, with `neighbor_id` and the number of edges of that neighbour (`nbr_deg`)."""
+        raise NotImplementedError
+
+    async def _walk(
+        self,
+        tenant_id: str,
+        seed_entity_ids: Sequence[str],
+        max_hops: int,
+        include_quarantined: bool,
+        as_of_iso: str | None,
+        caller_acl_groups: Sequence[str] | None,
+        include_shared: bool,
+        approved_nodes_only: bool,
+    ) -> tuple[dict[str, KGEntityNode], list[tuple[KGRelationEdge, int]]]:
+        """From the seeds outward, only over nodes and edges that the caller may see, as the caller may see them."""
+        nodes: dict[str, KGEntityNode] = {}
+        asked: set[str] = set()
+
+        async def load(ids: Sequence[str]) -> None:
+            new = [i for i in dict.fromkeys(ids) if i not in asked]
+            asked.update(new)
+            for eid, node in (await self.get_entities_by_ids(tenant_id, new, include_shared=include_shared)).items():
+                if approved_nodes_only and node.governance_bucket != OntologyStatus.APPROVED:
+                    continue
+                if (shown := entity_for(node, caller_acl_groups)) is not None:
+                    nodes[eid] = shown
+
+        await load(seed_entity_ids)
+        frontier = [i for i in dict.fromkeys(seed_entity_ids) if i in nodes]
+        visited = set(frontier)
+        found: dict[str, tuple[KGRelationEdge, int]] = {}
+        for hop in range(1, max_hops + 1):
+            if not frontier:
+                break
+            rows = await self._step(
+                _graph_read_tenants(tenant_id, include_shared), frontier, include_quarantined, as_of_iso, caller_acl_groups
+            )
+            await load([i for r in rows for i in (r["source_entity_id"], r["target_entity_id"])])
+            frontier = []
+            for r in rows:
+                if r["source_entity_id"] not in nodes or r["target_entity_id"] not in nodes:
+                    continue
+                if r["edge_id"] not in found:
+                    edge = edge_for(_edge_from_row(r, tenant_id), caller_acl_groups)
+                    if edge is None or not InMemoryOpenCypherGraphEmulator._is_edge_valid_at(edge, as_of_iso):
+                        continue
+                    found[edge.edge_id] = (edge, hop)
+                neighbor = r["neighbor_id"]
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    # A hub such as a standard or a region is shown, but not walked through to all its other users
+                    if int(r.get("nbr_deg") or 1) <= 30:
+                        frontier.append(neighbor)
+        return nodes, list(found.values())
+
+    async def expand_k_hop_subgraph(
+        self,
+        tenant_id: str,
+        seed_entity_ids: Sequence[str],
+        max_hops: int = 2,
+        include_quarantined: bool = False,
+        as_of_iso: str | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> tuple[list[RetrievedGraphFact], list[str]]:
+        nodes, found = await self._walk(
+            tenant_id, seed_entity_ids, max_hops, include_quarantined, as_of_iso, caller_acl_groups, include_shared, False
+        )
+        facts = [_fact(e, nodes[e.source_entity_id], nodes[e.target_entity_id], hop) for e, hop in found]
+        ends = {i for e, _ in found for i in (e.source_entity_id, e.target_entity_id)}
+        facts.sort(key=lambda f: (f.hop_distance, -int(f.is_cross_kb_bridge), -f.confidence))
+        return facts, sorted({nodes[i].canonical_name for i in ends if len(nodes[i].source_kb_ids) >= 2})
+
+    async def fetch_ego_subgraph(
+        self,
+        tenant_id: str,
+        seed_entity_ids: Sequence[str],
+        max_hops: int = 2,
+        include_quarantined: bool = False,
+        as_of_iso: str | None = None,
+        caller_acl_groups: Sequence[str] | None = None,
+        include_shared: bool = True,
+    ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
+        nodes, found = await self._walk(
+            tenant_id, seed_entity_ids, max(1, min(int(max_hops), 3)), include_quarantined, as_of_iso, caller_acl_groups,
+            include_shared, not include_quarantined,
+        )
+        return nodes, [e for e, _ in found]
+
+
+class Neo4jOpenCypherGraphAdapter(_DatabaseGraph):
     """
     Production Neo4j 5.x Bolt + OpenCypher Property Graph Adapter.
     100% live Bolt execution (zero in-memory dependency) using parameterized `UNWIND` batching
@@ -1195,10 +1276,12 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         edges: Sequence[KGRelationEdge],
     ) -> int:
         driver = self._get_driver()
+        entities, edges = await self._with_stored(tenant_id, entities, edges)
         ent_rows = []
         for e in entities:
             d = e.model_dump(exclude={"embedding"})
             d["properties_json"] = json.dumps(e.properties)
+            d["sources_json"] = dump_sources(e)
             ent_rows.append(d)
         sorted_edges = sorted(edges, key=lambda e: e.t_valid)
         superseded_closed = 0
@@ -1223,6 +1306,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                         n.mention_count = e.mention_count,
                         n.confidence = e.confidence,
                         n.governance_bucket = e.governance_bucket,
+                        n.sources_json = e.sources_json,
                         n.updated_at = e.updated_at
                     """,
                     entities=ent_rows,
@@ -1232,6 +1316,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             for edge in sorted_edges:
                 edge_dict = edge.model_dump(exclude={"qualifiers"})
                 edge_dict["qualifiers_json"] = json.dumps(edge.qualifiers)
+                edge_dict["sources_json"] = dump_sources(edge)
                 if not edge.is_functional:
                     non_functional_batch.append(edge_dict)
                     continue
@@ -1297,7 +1382,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                         rel.acl_groups = $r.acl_groups,
                         rel.qualifiers_json = $r.qualifiers_json,
                         rel.confidence = $r.confidence,
-                        rel.governance_bucket = $r.governance_bucket
+                        rel.governance_bucket = $r.governance_bucket,
+                        rel.sources_json = $r.sources_json
                     """,
                     r=edge_dict,
                 )
@@ -1319,7 +1405,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                         rel.acl_groups = r.acl_groups,
                         rel.qualifiers_json = r.qualifiers_json,
                         rel.confidence = r.confidence,
-                        rel.governance_bucket = r.governance_bucket
+                        rel.governance_bucket = r.governance_bucket,
+                        rel.sources_json = r.sources_json
                     """,
                     edges=non_functional_batch,
                 )
@@ -1370,7 +1457,6 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
     async def _fetch_entities(
         self, tenant_id: str, where_clause: str, params: dict[str, Any]
     ) -> dict[str, KGEntityNode]:
-        from ..models import UpperOntologyCategory
 
         driver = self._get_driver()
         async with driver.session() as session:
@@ -1392,7 +1478,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.acl_groups, ['public']) AS acl_groups,
                        coalesce(n.mention_count, 1) AS mention_count,
                        coalesce(n.confidence, 0.9) AS confidence,
-                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
                 """,
                 tenant_id=tenant_id,
                 **params,
@@ -1400,23 +1487,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             rows = await result.data()
         out: dict[str, KGEntityNode] = {}
         for r in rows:
-            out[r["entity_id"]] = KGEntityNode(
-                entity_id=r["entity_id"],
-                tenant_id=r["tenant_id"],
-                canonical_name=r["canonical_name"],
-                ontology_class=r["ontology_class"],
-                upper_category=UpperOntologyCategory(r["upper_category"]),
-                domain_path=r["domain_path"],
-                properties=_loads_json_dict(r["properties_json"]),
-                aliases=list(r["aliases"]),
-                summary=r["summary"],
-                source_kb_ids=list(r["source_kb_ids"]),
-                source_chunk_ids=list(r["source_chunk_ids"]),
-                acl_groups=list(r["acl_groups"]),
-                mention_count=int(r["mention_count"]),
-                confidence=float(r["confidence"]),
-                governance_bucket=OntologyStatus(r["governance_bucket"]),
-            )
+            out[r["entity_id"]] = _node_from_row(r)
         return out
 
     async def get_all_edges(self, tenant_id: str, active_only: bool = True) -> list[KGRelationEdge]:
@@ -1432,7 +1503,14 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 f"""
                 MATCH (s:Entity {{tenant_id: $tenant_id}})-[rel:KG_RELATION]->(t:Entity {{tenant_id: $tenant_id}})
                 {where_clause}
-                RETURN rel.edge_id AS edge_id,
+                RETURN {self._EDGE_COLUMNS}
+                """,
+                tenant_id=tenant_id,
+                **params,
+            )
+            return [_edge_from_row(r, tenant_id) for r in await result.data()]
+
+    _EDGE_COLUMNS = """rel.edge_id AS edge_id,
                        s.entity_id AS source_entity_id,
                        t.entity_id AS target_entity_id,
                        rel.predicate AS predicate,
@@ -1440,163 +1518,124 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(rel.confidence, 0.9) AS confidence,
                        rel.t_valid AS t_valid,
                        rel.t_invalid AS t_invalid,
-                       coalesce(rel.source_kb_ids, []) AS source_kb_ids,
-                       coalesce(rel.source_chunk_ids, []) AS source_chunk_ids,
-                       coalesce(rel.evidence_snippets, []) AS evidence_snippets,
-                       coalesce(rel.acl_groups, ['public']) AS acl_groups,
-                       coalesce(rel.qualifiers_json, '{{}}') AS qualifiers_json,
-                       coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
-                """,
-                tenant_id=tenant_id,
-                **params,
-            )
-            rows = await result.data()
-        out_edges: list[KGRelationEdge] = []
-        for r in rows:
-            try:
-                quals = json.loads(r["qualifiers_json"]) if isinstance(r["qualifiers_json"], str) else {}
-            except Exception:
-                quals = {}
-            out_edges.append(
-                KGRelationEdge(
-                    edge_id=r["edge_id"],
-                    tenant_id=tenant_id,
-                    source_entity_id=r["source_entity_id"],
-                    target_entity_id=r["target_entity_id"],
-                    predicate=r["predicate"],
-                    is_functional=bool(r["is_functional"]),
-                    confidence=float(r["confidence"]),
-                    t_valid=r["t_valid"],
-                    t_invalid=r["t_invalid"],
-                    source_kb_ids=list(r["source_kb_ids"]),
-                    source_chunk_ids=list(r["source_chunk_ids"]),
-                    evidence_snippets=list(r["evidence_snippets"]),
-                    acl_groups=list(r["acl_groups"]),
-                    qualifiers=quals if isinstance(quals, dict) else {},
-                    governance_bucket=OntologyStatus(r["governance_bucket"]),
-                )
-            )
-        return out_edges
+                       rel.source_kb_ids AS source_kb_ids,
+                       rel.source_chunk_ids AS source_chunk_ids,
+                       rel.evidence_snippets AS evidence_snippets,
+                       rel.acl_groups AS acl_groups,
+                       rel.qualifiers_json AS qualifiers_json,
+                       coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket,
+                       rel.sources_json AS sources_json"""
 
-    async def expand_k_hop_subgraph(
-        self,
-        tenant_id: str,
-        seed_entity_ids: Sequence[str],
-        max_hops: int = 2,
-        include_quarantined: bool = False,
-        as_of_iso: str | None = None,
-        caller_acl_groups: Sequence[str] | None = None,
-        include_shared: bool = True,
-    ) -> tuple[list[RetrievedGraphFact], list[str]]:
-        if not seed_entity_ids:
-            return [], []
+    async def _touched(
+        self, tenant_id: str, chunk_ids: Sequence[str], kb_id: str | None = None
+    ) -> tuple[list[KGEntityNode], list[KGRelationEdge]]:
+        params = {"pages": list(chunk_ids), "kb": kb_id}
+        where = "WHERE any(c IN coalesce({0}.source_chunk_ids, []) WHERE c IN $pages) OR ($kb IS NOT NULL AND $kb IN coalesce({0}.source_kb_ids, []))"
+        nodes = await self._fetch_entities(tenant_id, where.format("n"), params)
+        return list(nodes.values()), await self._fetch_edges(tenant_id, where.format("rel"), params)
 
-        driver = self._get_driver()
-        visited_entities: set[str] = set(seed_entity_ids)
-        frontier: list[str] = list(seed_entity_ids)
-        visited_edges: set[str] = set()
-        facts: list[RetrievedGraphFact] = []
-        bridge_entities: set[str] = set()
-        caller_acls_list = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
-        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
+    async def _edges_by_id(self, tenant_id: str, edges: Sequence[KGRelationEdge]) -> dict[str, KGRelationEdge]:
+        out: dict[str, KGRelationEdge] = {}
+        for part in _batches(list(edges)):
+            params = {"starts": sorted({e.source_entity_id for e in part}), "edge_ids": [e.edge_id for e in part]}
+            found = await self._fetch_edges(tenant_id, "WHERE s.entity_id IN $starts AND rel.edge_id IN $edge_ids", params)
+            out.update({e.edge_id: e for e in found})
+        return out
 
-        async with driver.session() as session:
-            for hop in range(1, max_hops + 1):
-                if not frontier:
-                    break
-                result = await session.run(
-                    """
-                    MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
-                    WHERE a.tenant_id IN $tenant_ids
-                      AND b.tenant_id = a.tenant_id
-                      AND a.entity_id IN $frontier
-                      AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
-                      AND (
-                        $caller_acls IS NULL
-                        OR 'public' IN coalesce(rel.acl_groups, ['public'])
-                        OR ANY(g IN coalesce(rel.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
-                      )
-                      AND (
-                        $caller_acls IS NULL
-                        OR 'public' IN coalesce(b.acl_groups, ['public'])
-                        OR ANY(g IN coalesce(b.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
-                      )
-                      AND (
-                        ($as_of IS NULL AND rel.t_invalid = 'ACTIVE')
-                        OR ($as_of IS NOT NULL AND rel.t_valid <= $as_of AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of))
-                      )
-                    WITH rel, startNode(rel) AS s, endNode(rel) AS t, b.entity_id AS neighbor_id,
-                         COUNT { (b)-[:KG_RELATION]-() } AS nbr_deg
-                    RETURN DISTINCT
-                           rel.edge_id AS edge_id,
-                           s.canonical_name AS source_name,
-                           s.ontology_class AS source_class,
-                           coalesce(s.source_kb_ids, []) AS s_kbs,
-                           rel.predicate AS predicate,
-                           t.canonical_name AS target_name,
-                           t.ontology_class AS target_class,
-                           coalesce(t.source_kb_ids, []) AS t_kbs,
-                           coalesce(rel.source_kb_ids, []) AS edge_kbs,
-                           coalesce(rel.acl_groups, ['public']) AS edge_acls,
-                           coalesce(rel.qualifiers_json, '{}') AS qualifiers_json,
-                           rel.t_valid AS t_valid,
-                           rel.t_invalid AS t_invalid,
-                           coalesce(rel.confidence, 0.9) AS confidence,
-                           neighbor_id,
-                           nbr_deg
+    async def _write(self, tenant_id: str, nodes: Sequence[KGEntityNode], edges: Sequence[KGRelationEdge]) -> None:
+        async with self._get_driver().session() as session:
+            for part in _batches(list(nodes)):
+                rows = [
+                    {
+                        **n.model_dump(include=set(self._NODE_FIELDS) | {"entity_id"}),
+                        "properties_json": json.dumps(n.properties), "sources_json": dump_sources(n),
+                    }
+                    for n in part
+                ]
+                await session.run(
+                    f"""
+                    UNWIND $rows AS u
+                    MATCH (n:Entity {{tenant_id: $tenant_id, entity_id: u.entity_id}})
+                    SET {", ".join(f"n.{f} = u.{f}" for f in (*self._NODE_FIELDS, "properties_json", "sources_json"))}
                     """,
-                    tenant_ids=tenant_ids,
-                    frontier=frontier,
-                    include_q=include_quarantined,
-                    as_of=as_of_iso,
-                    caller_acls=caller_acls_list,
+                    tenant_id=tenant_id,
+                    rows=rows,
                 )
-                rows = await result.data()
-                next_frontier: list[str] = []
-                for r in rows:
-                    if r["neighbor_id"] not in visited_entities:
-                        visited_entities.add(r["neighbor_id"])
-                        # Hub-Fanout Gate: record edges into shared taxonomy hubs (e.g. PCI-DSS-4.0, eu-central-1)
-                        # without bouncing back out into hundreds of unrelated sibling services!
-                        if int(r.get("nbr_deg", 1)) <= 30:
-                            next_frontier.append(r["neighbor_id"])
-                    if r["edge_id"] in visited_edges:
-                        continue
-                    visited_edges.add(r["edge_id"])
-                    s_kbs = list(r["s_kbs"])
-                    t_kbs = list(r["t_kbs"])
-                    edge_kbs = list(r["edge_kbs"])
-                    combined = set(s_kbs) | set(t_kbs) | set(edge_kbs)
-                    if len(s_kbs) >= 2:
-                        bridge_entities.add(r["source_name"])
-                    if len(t_kbs) >= 2:
-                        bridge_entities.add(r["target_name"])
-                    try:
-                        quals = json.loads(r["qualifiers_json"]) if isinstance(r.get("qualifiers_json"), str) else {}
-                    except Exception:
-                        quals = {}
-                    facts.append(
-                        RetrievedGraphFact(
-                            edge_id=r["edge_id"],
-                            source_name=r["source_name"],
-                            source_class=r["source_class"],
-                            predicate=r["predicate"],
-                            target_name=r["target_name"],
-                            target_class=r["target_class"],
-                            hop_distance=hop,
-                            source_kb_ids=edge_kbs,
-                            is_cross_kb_bridge=(len(combined) >= 2),
-                            t_valid=r["t_valid"],
-                            t_invalid=r["t_invalid"],
-                            confidence=float(r["confidence"]),
-                            acl_groups=list(r.get("edge_acls", ["public"])),
-                            qualifiers=quals if isinstance(quals, dict) else {},
-                        )
-                    )
-                frontier = next_frontier
+            for part in _batches(list(edges)):
+                rows = [
+                    {
+                        **e.model_dump(include=set(self._EDGE_FIELDS) | {"edge_id", "source_entity_id"}),
+                        "qualifiers_json": json.dumps(e.qualifiers), "sources_json": dump_sources(e),
+                    }
+                    for e in part
+                ]
+                await session.run(
+                    f"""
+                    UNWIND $rows AS u
+                    MATCH (:Entity {{tenant_id: $tenant_id, entity_id: u.source_entity_id}})-[rel:KG_RELATION {{edge_id: u.edge_id}}]->(:Entity)
+                    SET {", ".join(f"rel.{f} = u.{f}" for f in (*self._EDGE_FIELDS, "qualifiers_json", "sources_json"))}
+                    """,
+                    tenant_id=tenant_id,
+                    rows=rows,
+                )
 
-        facts.sort(key=lambda f: (f.hop_distance, -int(f.is_cross_kb_bridge), -f.confidence))
-        return facts, sorted(bridge_entities)
+    # what the pages behind a node or an edge decide. The rest (governance, end of validity) stays as it is
+    _NODE_FIELDS = (
+        "canonical_name", "ontology_class", "domain_path", "aliases", "summary", "source_kb_ids", "source_chunk_ids",
+        "acl_groups", "mention_count", "confidence",
+    )
+    _EDGE_FIELDS = ("source_kb_ids", "source_chunk_ids", "evidence_snippets", "acl_groups", "confidence", "t_valid")
+
+    async def _remove(self, tenant_id: str, node_ids: Sequence[str], edge_ids: Sequence[str]) -> int:
+        async with self._get_driver().session() as session:
+            for part in _batches(list(edge_ids)):
+                await session.run(
+                    "MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity) WHERE rel.edge_id IN $ids DELETE rel",
+                    tenant_id=tenant_id, ids=part,
+                )
+            for part in _batches(list(node_ids)):
+                await session.run(
+                    "MATCH (n:Entity {tenant_id: $tenant_id}) WHERE n.entity_id IN $ids DETACH DELETE n", tenant_id=tenant_id, ids=part,
+                )
+        return len(edge_ids)
+
+    async def _step(
+        self, tenant_ids: list[str], frontier: list[str], include_quarantined: bool, as_of_iso: str | None,
+        caller_acl_groups: Sequence[str] | None,
+    ) -> list[dict[str, Any]]:
+        async with self._get_driver().session() as session:
+            result = await session.run(
+                f"""
+                MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
+                WHERE a.tenant_id IN $tenant_ids
+                  AND b.tenant_id = a.tenant_id
+                  AND a.entity_id IN $frontier
+                  AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
+                  AND (
+                    $caller_acls IS NULL
+                    OR 'public' IN coalesce(rel.acl_groups, ['public'])
+                    OR ANY(g IN coalesce(rel.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
+                  )
+                  AND (
+                    $caller_acls IS NULL
+                    OR 'public' IN coalesce(b.acl_groups, ['public'])
+                    OR ANY(g IN coalesce(b.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
+                  )
+                  AND (
+                    ($as_of IS NULL AND rel.t_invalid = 'ACTIVE')
+                    OR ($as_of IS NOT NULL AND rel.t_valid <= $as_of AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of))
+                  )
+                WITH rel, startNode(rel) AS s, endNode(rel) AS t, b.entity_id AS neighbor_id,
+                     COUNT {{ (b)-[:KG_RELATION]-() }} AS nbr_deg
+                RETURN DISTINCT {self._EDGE_COLUMNS}, neighbor_id, nbr_deg
+                """,
+                tenant_ids=tenant_ids,
+                frontier=frontier,
+                include_q=include_quarantined,
+                as_of=as_of_iso,
+                caller_acls=None if caller_acl_groups is None else [g.lower() for g in caller_acl_groups],
+            )
+            return await result.data()
 
     async def execute_opencypher(
         self,
@@ -1660,200 +1699,6 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 co_refs.update(str(c) for c in (r["cids"] or []) if str(c) not in chunk_set)
         return touched, sorted(co_refs)
 
-    async def delete_chunks_provenance(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        kb_id: str | None = None,
-        remaining_chunk_acls: dict[str, list[str]] | None = None,
-    ) -> tuple[list[str], int]:
-        chunk_list = list(chunk_ids)
-        if not chunk_list and not kb_id:
-            return [], 0
-        driver = self._get_driver()
-        deleted_edges = 0
-        deleted_entities: list[str] = []
-        async with driver.session() as session:
-            # 1. Narrow & prune edges
-            res_e = await session.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
-                WHERE ANY(c IN coalesce(rel.source_chunk_ids, []) WHERE c IN $chunk_ids)
-                   OR ($kb_id IS NOT NULL AND $kb_id IN coalesce(rel.source_kb_ids, []))
-                SET rel.source_chunk_ids = [c IN coalesce(rel.source_chunk_ids, []) WHERE NOT c IN $chunk_ids],
-                    rel.source_kb_ids = CASE
-                        WHEN $kb_id IS NOT NULL
-                        THEN [k IN coalesce(rel.source_kb_ids, []) WHERE k <> $kb_id]
-                        ELSE coalesce(rel.source_kb_ids, [])
-                    END
-                RETURN rel.edge_id AS edge_id,
-                       rel.source_chunk_ids AS rem_chunks,
-                       rel.source_kb_ids AS rem_kbs
-                """,
-                tenant_id=tenant_id,
-                chunk_ids=chunk_list,
-                kb_id=kb_id,
-            )
-            edge_rows = await res_e.data()
-            del_edge_ids: list[str] = []
-            edge_acl_updates: list[dict[str, Any]] = []
-            for r in edge_rows:
-                rem_c = list(r.get("rem_chunks") or [])
-                rem_k = list(r.get("rem_kbs") or [])
-                eid = str(r["edge_id"])
-                if not rem_c or (kb_id is not None and not rem_k):
-                    del_edge_ids.append(eid)
-                elif remaining_chunk_acls is not None:
-                    narrowed = sorted(
-                        {g for cid in rem_c for g in remaining_chunk_acls.get(str(cid), [])}
-                    )
-                    if narrowed:
-                        edge_acl_updates.append({"edge_id": eid, "acl_groups": narrowed})
-            if del_edge_ids:
-                await session.run(
-                    """
-                    MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
-                    WHERE rel.edge_id IN $edge_ids
-                    DELETE rel
-                    """,
-                    tenant_id=tenant_id,
-                    edge_ids=del_edge_ids,
-                )
-                deleted_edges = len(del_edge_ids)
-            if edge_acl_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(t:Entity {tenant_id: $tenant_id})
-                    SET rel.acl_groups = u.acl_groups
-                    """,
-                    tenant_id=tenant_id,
-                    updates=edge_acl_updates,
-                )
-
-            # 2. Narrow & prune entities
-            res_n = await session.run(
-                """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE ANY(c IN coalesce(n.source_chunk_ids, []) WHERE c IN $chunk_ids)
-                   OR ($kb_id IS NOT NULL AND $kb_id IN coalesce(n.source_kb_ids, []))
-                SET n.source_chunk_ids = [c IN coalesce(n.source_chunk_ids, []) WHERE NOT c IN $chunk_ids],
-                    n.source_kb_ids = CASE
-                        WHEN $kb_id IS NOT NULL
-                        THEN [k IN coalesce(n.source_kb_ids, []) WHERE k <> $kb_id]
-                        ELSE coalesce(n.source_kb_ids, [])
-                    END
-                RETURN n.entity_id AS eid,
-                       n.source_chunk_ids AS rem_chunks,
-                       n.source_kb_ids AS rem_kbs
-                """,
-                tenant_id=tenant_id,
-                chunk_ids=chunk_list,
-                kb_id=kb_id,
-            )
-            node_rows = await res_n.data()
-            node_acl_updates: list[dict[str, Any]] = []
-            for r in node_rows:
-                rem_c = list(r.get("rem_chunks") or [])
-                rem_k = list(r.get("rem_kbs") or [])
-                eid = str(r["eid"])
-                if not rem_c or (kb_id is not None and not rem_k):
-                    deleted_entities.append(eid)
-                elif remaining_chunk_acls is not None:
-                    narrowed = sorted(
-                        {g for cid in rem_c for g in remaining_chunk_acls.get(str(cid), [])}
-                    )
-                    if narrowed:
-                        node_acl_updates.append({"entity_id": eid, "acl_groups": narrowed})
-            if deleted_entities:
-                await session.run(
-                    """
-                    MATCH (n:Entity {tenant_id: $tenant_id})
-                    WHERE n.entity_id IN $entity_ids
-                    DETACH DELETE n
-                    """,
-                    tenant_id=tenant_id,
-                    entity_ids=deleted_entities,
-                )
-            if node_acl_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
-                    SET n.acl_groups = u.acl_groups
-                    """,
-                    tenant_id=tenant_id,
-                    updates=node_acl_updates,
-                )
-        return deleted_entities, deleted_edges
-
-    async def rekey_chunk_provenance(
-        self,
-        tenant_id: str,
-        old_to_new: dict[str, str],
-    ) -> tuple[int, int]:
-        if not old_to_new:
-            return 0, 0
-        driver = self._get_driver()
-        old_ids = list(old_to_new.keys())
-        async with driver.session() as session:
-            res_n = await session.run(
-                """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE ANY(c IN coalesce(n.source_chunk_ids, []) WHERE c IN $old_ids)
-                RETURN n.entity_id AS entity_id, coalesce(n.source_chunk_ids, []) AS cids
-                """,
-                tenant_id=tenant_id,
-                old_ids=old_ids,
-            )
-            node_updates = []
-            for r in await res_n.data():
-                new_cids: list[str] = []
-                for c in r["cids"] or []:
-                    mapped = old_to_new.get(str(c), str(c))
-                    if mapped not in new_cids:
-                        new_cids.append(mapped)
-                node_updates.append({"entity_id": str(r["entity_id"]), "cids": new_cids})
-            if node_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
-                    SET n.source_chunk_ids = u.cids
-                    """,
-                    tenant_id=tenant_id,
-                    updates=node_updates,
-                )
-
-            res_e = await session.run(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
-                WHERE ANY(c IN coalesce(rel.source_chunk_ids, []) WHERE c IN $old_ids)
-                RETURN rel.edge_id AS edge_id, coalesce(rel.source_chunk_ids, []) AS cids
-                """,
-                tenant_id=tenant_id,
-                old_ids=old_ids,
-            )
-            edge_updates = []
-            for r in await res_e.data():
-                new_cids = []
-                for c in r["cids"] or []:
-                    mapped = old_to_new.get(str(c), str(c))
-                    if mapped not in new_cids:
-                        new_cids.append(mapped)
-                edge_updates.append({"edge_id": str(r["edge_id"]), "cids": new_cids})
-            if edge_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(t:Entity {tenant_id: $tenant_id})
-                    SET rel.source_chunk_ids = u.cids
-                    """,
-                    tenant_id=tenant_id,
-                    updates=edge_updates,
-                )
-        return len(node_updates), len(edge_updates)
-
     async def get_entity_by_id(
         self, tenant_id: str, entity_id: str, include_shared: bool = True
     ) -> KGEntityNode | None:
@@ -1878,7 +1723,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.acl_groups, ['public']) AS acl_groups,
                        coalesce(n.mention_count, 1) AS mention_count,
                        coalesce(n.confidence, 0.9) AS confidence,
-                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
                 LIMIT 1
                 """,
                 tenant_ids=tenant_ids,
@@ -1887,23 +1733,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             r = await res.single()
             if not r:
                 return None
-            return KGEntityNode(
-                entity_id=r["entity_id"],
-                tenant_id=r["tenant_id"],
-                canonical_name=r["canonical_name"],
-                ontology_class=r["ontology_class"],
-                upper_category=UpperOntologyCategory(r["upper_category"]),
-                domain_path=r["domain_path"],
-                properties=_loads_json_dict(r["properties_json"]),
-                aliases=list(r["aliases"]),
-                summary=r["summary"],
-                source_kb_ids=list(r["source_kb_ids"]),
-                source_chunk_ids=list(r["source_chunk_ids"]),
-                acl_groups=list(r["acl_groups"]) if r["acl_groups"] else ["public"],
-                mention_count=int(r["mention_count"]),
-                confidence=float(r["confidence"]),
-                governance_bucket=OntologyStatus(r["governance_bucket"]),
-            )
+            return _node_from_row(r)
 
     async def get_entities_by_ids(
         self, tenant_id: str, entity_ids: Sequence[str], include_shared: bool = False
@@ -1933,29 +1763,14 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.acl_groups, ['public']) AS acl_groups,
                        coalesce(n.mention_count, 1) AS mention_count,
                        coalesce(n.confidence, 0.9) AS confidence,
-                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
                 """,
                 tenant_ids=tenant_ids,
                 entity_ids=ids,
             )
             async for r in res:
-                out[r["entity_id"]] = KGEntityNode(
-                    entity_id=r["entity_id"],
-                    tenant_id=r["tenant_id"],
-                    canonical_name=r["canonical_name"],
-                    ontology_class=r["ontology_class"],
-                    upper_category=UpperOntologyCategory(r["upper_category"]),
-                    domain_path=r["domain_path"],
-                    properties=_loads_json_dict(r["properties_json"]),
-                    aliases=list(r["aliases"]),
-                    summary=r["summary"],
-                    source_kb_ids=list(r["source_kb_ids"]),
-                    source_chunk_ids=list(r["source_chunk_ids"]),
-                    acl_groups=list(r["acl_groups"]) if r["acl_groups"] else ["public"],
-                    mention_count=int(r["mention_count"]),
-                    confidence=float(r["confidence"]),
-                    governance_bucket=OntologyStatus(r["governance_bucket"]),
-                )
+                out[r["entity_id"]] = _node_from_row(r)
         return out
 
     async def count_entities(self, tenant_id: str) -> int:
@@ -2054,84 +1869,6 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
             return [ChunkClusterRecord.model_validate(dict(r["p"])) async for r in res]
 
-    async def clear_kb_evidence_snippets(self, tenant_id: str, kb_id: str) -> int:
-        driver = self._get_driver()
-        async with driver.session() as session:
-            res = await session.run(
-                """
-                MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity {tenant_id: $tenant_id})
-                WHERE $kb_id IN coalesce(rel.source_kb_ids, []) AND size(coalesce(rel.evidence_snippets, [])) > 0
-                SET rel.evidence_snippets = []
-                RETURN count(rel) AS cnt
-                """,
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-            )
-            rec = await res.single()
-            return int(rec["cnt"]) if rec else 0
-
-    async def update_provenance_acls(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        chunk_acl_map: dict[str, list[str]],
-    ) -> tuple[int, int]:
-        cids = list(dict.fromkeys(chunk_ids))
-        if not cids:
-            return 0, 0
-        driver = self._get_driver()
-        ent_updates: list[dict[str, Any]] = []
-        edge_updates: list[dict[str, Any]] = []
-        async with driver.session() as session:
-            e_res = await session.run(
-                """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE any(c IN coalesce(n.source_chunk_ids, []) WHERE c IN $chunk_ids)
-                RETURN n.entity_id AS entity_id, coalesce(n.source_chunk_ids, []) AS cids
-                """,
-                tenant_id=tenant_id,
-                chunk_ids=cids,
-            )
-            async for r in e_res:
-                new_acls = sorted({g for cid in r["cids"] for g in chunk_acl_map.get(cid, [])})
-                if new_acls:
-                    ent_updates.append({"entity_id": r["entity_id"], "acl_groups": new_acls})
-            if ent_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
-                    SET n.acl_groups = u.acl_groups
-                    """,
-                    tenant_id=tenant_id,
-                    updates=ent_updates,
-                )
-
-            r_res = await session.run(
-                """
-                MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity {tenant_id: $tenant_id})
-                WHERE any(c IN coalesce(rel.source_chunk_ids, []) WHERE c IN $chunk_ids)
-                RETURN rel.edge_id AS edge_id, coalesce(rel.source_chunk_ids, []) AS cids
-                """,
-                tenant_id=tenant_id,
-                chunk_ids=cids,
-            )
-            async for r in r_res:
-                new_acls = sorted({g for cid in r["cids"] for g in chunk_acl_map.get(cid, [])})
-                if new_acls:
-                    edge_updates.append({"edge_id": r["edge_id"], "acl_groups": new_acls})
-            if edge_updates:
-                await session.run(
-                    """
-                    UNWIND $updates AS u
-                    MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(:Entity {tenant_id: $tenant_id})
-                    SET rel.acl_groups = u.acl_groups
-                    """,
-                    tenant_id=tenant_id,
-                    updates=edge_updates,
-                )
-        return len(ent_updates), len(edge_updates)
-
     async def search_entities_indexed(
         self,
         tenant_id: str,
@@ -2203,7 +1940,8 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                        coalesce(n.acl_groups, ['public']) AS acl_groups,
                        coalesce(n.mention_count, 1) AS mention_count,
                        coalesce(n.confidence, 0.9) AS confidence,
-                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
                 """,
                 tenant_ids=tenant_ids,
                 include_q=include_quarantined,
@@ -2213,235 +1951,19 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 raw_q=raw_q,
                 q=q_low,
                 tokens=q_tokens,
-                lim=limit,
+                lim=limit if caller_acl_groups is None else limit * 4,  # some are only found by a hidden name
             )
             rows = await res.data()
         out: list[KGEntityNode] = []
         for r in rows:
-            acls = list(r["acl_groups"]) if r["acl_groups"] else ["public"]
-            if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(acls, caller_acl_groups):
+            node = _node_from_row(r)
+            shown = entity_for(node, caller_acl_groups)
+            if shown is None or (shown is not node and not _still_named(shown, q_low, q_tokens)):
                 continue
-            out.append(
-                KGEntityNode(
-                    entity_id=r["entity_id"],
-                    tenant_id=r["tenant_id"],
-                    canonical_name=r["canonical_name"],
-                    ontology_class=r["ontology_class"],
-                    upper_category=UpperOntologyCategory(r["upper_category"]),
-                    domain_path=r["domain_path"],
-                    properties=_loads_json_dict(r["properties_json"]),
-                    aliases=list(r["aliases"]),
-                    summary=r["summary"],
-                    source_kb_ids=list(r["source_kb_ids"]),
-                    source_chunk_ids=list(r["source_chunk_ids"]),
-                    acl_groups=acls,
-                    mention_count=int(r["mention_count"]),
-                    confidence=float(r["confidence"]),
-                    governance_bucket=OntologyStatus(r["governance_bucket"]),
-                )
-            )
+            out.append(shown)
             if len(out) >= limit:
                 break
         return out
-
-    async def fetch_ego_subgraph(
-        self,
-        tenant_id: str,
-        seed_entity_ids: Sequence[str],
-        max_hops: int = 2,
-        include_quarantined: bool = False,
-        as_of_iso: str | None = None,
-        caller_acl_groups: Sequence[str] | None = None,
-        include_shared: bool = True,
-    ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
-        if not seed_entity_ids:
-            return {}, []
-        hops = max(1, min(int(max_hops), 3))
-        driver = self._get_driver()
-        entities: dict[str, KGEntityNode] = {}
-        edges_by_id: dict[str, KGRelationEdge] = {}
-        visited_eids: set[str] = set(seed_entity_ids)
-        frontier: list[str] = list(seed_entity_ids)
-        caller_acls_list = [g.lower() for g in caller_acl_groups] if caller_acl_groups is not None else None
-        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
-
-        def _parse_node(nd: dict[str, Any]) -> KGEntityNode | None:
-            eid = nd.get("entity_id")
-            if not eid:
-                return None
-            gb = OntologyStatus(nd.get("governance_bucket", "APPROVED"))
-            if not include_quarantined and gb != OntologyStatus.APPROVED:
-                return None
-            acls = list(nd.get("acl_groups") or ["public"])
-            if not InMemoryOpenCypherGraphEmulator._is_acl_allowed(acls, caller_acl_groups):
-                return None
-            return KGEntityNode(
-                entity_id=eid,
-                tenant_id=nd.get("tenant_id", tenant_id),
-                canonical_name=nd["canonical_name"],
-                ontology_class=nd["ontology_class"],
-                upper_category=UpperOntologyCategory(nd["upper_category"]),
-                domain_path=nd.get("domain_path") or "",
-                properties=_loads_json_dict(nd.get("properties_json")),
-                aliases=list(nd.get("aliases") or []),
-                summary=nd.get("summary") or "",
-                source_kb_ids=list(nd.get("source_kb_ids") or []),
-                source_chunk_ids=list(nd.get("source_chunk_ids") or []),
-                acl_groups=acls,
-                mention_count=int(nd.get("mention_count", 1)),
-                confidence=float(nd.get("confidence", 0.9)),
-                governance_bucket=gb,
-            )
-
-        async with driver.session() as session:
-            # Load seed nodes first
-            seed_res = await session.run(
-                """
-                MATCH (n:Entity)
-                WHERE n.tenant_id IN $tenant_ids AND n.entity_id IN $seed_ids
-                RETURN n.entity_id AS entity_id,
-                       n.tenant_id AS tenant_id,
-                       n.canonical_name AS canonical_name,
-                       n.ontology_class AS ontology_class,
-                       n.upper_category AS upper_category,
-                       coalesce(n.domain_path, '') AS domain_path,
-                       coalesce(n.properties_json, '{}') AS properties_json,
-                       coalesce(n.aliases, []) AS aliases,
-                       coalesce(n.summary, '') AS summary,
-                       coalesce(n.source_kb_ids, []) AS source_kb_ids,
-                       coalesce(n.source_chunk_ids, []) AS source_chunk_ids,
-                       coalesce(n.acl_groups, ['public']) AS acl_groups,
-                       coalesce(n.mention_count, 1) AS mention_count,
-                       coalesce(n.confidence, 0.9) AS confidence,
-                       coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
-                """,
-                tenant_ids=tenant_ids,
-                seed_ids=frontier,
-            )
-            for sr in await seed_res.data():
-                parsed_seed = _parse_node(sr)
-                if parsed_seed is not None:
-                    entities[parsed_seed.entity_id] = parsed_seed
-
-            # Hop-by-hop frontier expansion with O(1) Neo4j degree header Hub-Fanout Gate (`nbr_deg <= 30`)
-            for _hop in range(1, hops + 1):
-                if not frontier:
-                    break
-                step_res = await session.run(
-                    """
-                    MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
-                    WHERE a.tenant_id IN $tenant_ids
-                      AND b.tenant_id = a.tenant_id
-                      AND a.entity_id IN $frontier
-                      AND ($include_q OR coalesce(rel.governance_bucket, 'APPROVED') = 'APPROVED')
-                      AND (
-                        $caller_acls IS NULL
-                        OR 'public' IN coalesce(rel.acl_groups, ['public'])
-                        OR ANY(g IN coalesce(rel.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
-                      )
-                      AND (
-                        $caller_acls IS NULL
-                        OR 'public' IN coalesce(b.acl_groups, ['public'])
-                        OR ANY(g IN coalesce(b.acl_groups, ['public']) WHERE toLower(g) IN $caller_acls)
-                      )
-                      AND (
-                        ($as_of IS NULL AND rel.t_invalid = 'ACTIVE')
-                        OR ($as_of IS NOT NULL AND rel.t_valid <= $as_of AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of))
-                      )
-                    WITH rel, startNode(rel) AS s, endNode(rel) AS t, b,
-                         COUNT { (b)-[:KG_RELATION]-() } AS nbr_deg
-                    RETURN b.entity_id AS b_id,
-                           b.tenant_id AS b_tenant_id,
-                           b.canonical_name AS b_name,
-                           b.ontology_class AS b_cls,
-                           b.upper_category AS b_cat,
-                           coalesce(b.domain_path, '') AS b_dom,
-                           coalesce(b.properties_json, '{}') AS b_props,
-                           coalesce(b.aliases, []) AS b_aliases,
-                           coalesce(b.summary, '') AS b_summary,
-                           coalesce(b.source_kb_ids, []) AS b_kbs,
-                           coalesce(b.source_chunk_ids, []) AS b_chunks,
-                           coalesce(b.acl_groups, ['public']) AS b_acls,
-                           coalesce(b.mention_count, 1) AS b_mentions,
-                           coalesce(b.confidence, 0.9) AS b_conf,
-                           coalesce(b.governance_bucket, 'APPROVED') AS b_gov,
-                           nbr_deg,
-                           rel.edge_id AS edge_id,
-                           s.entity_id AS source_entity_id,
-                           t.entity_id AS target_entity_id,
-                           rel.predicate AS predicate,
-                           rel.t_valid AS t_valid,
-                           rel.t_invalid AS t_invalid,
-                           coalesce(rel.is_functional, false) AS is_functional,
-                           coalesce(rel.source_kb_ids, []) AS e_kbs,
-                           coalesce(rel.source_chunk_ids, []) AS e_chunks,
-                           coalesce(rel.evidence_snippets, []) AS e_snips,
-                           coalesce(rel.acl_groups, ['public']) AS e_acls,
-                           coalesce(rel.qualifiers_json, '{}') AS qualifiers_json,
-                           coalesce(rel.confidence, 0.9) AS e_conf,
-                           coalesce(rel.governance_bucket, 'APPROVED') AS e_gov
-                    """,
-                    tenant_ids=tenant_ids,
-                    frontier=frontier,
-                    include_q=include_quarantined,
-                    as_of=as_of_iso,
-                    caller_acls=caller_acls_list,
-                )
-                next_f: list[str] = []
-                for r in await step_res.data():
-                    b_id = r["b_id"]
-                    if b_id not in entities:
-                        p_nbr = _parse_node(
-                            {
-                                "entity_id": b_id,
-                                "tenant_id": r["b_tenant_id"],
-                                "canonical_name": r["b_name"],
-                                "ontology_class": r["b_cls"],
-                                "upper_category": r["b_cat"],
-                                "domain_path": r["b_dom"],
-                                "properties_json": r["b_props"],
-                                "aliases": r["b_aliases"],
-                                "summary": r["b_summary"],
-                                "source_kb_ids": r["b_kbs"],
-                                "source_chunk_ids": r["b_chunks"],
-                                "acl_groups": r["b_acls"],
-                                "mention_count": r["b_mentions"],
-                                "confidence": r["b_conf"],
-                                "governance_bucket": r["b_gov"],
-                            }
-                        )
-                        if p_nbr is not None:
-                            entities[b_id] = p_nbr
-                    if b_id not in visited_eids and b_id in entities:
-                        visited_eids.add(b_id)
-                        if int(r.get("nbr_deg", 1)) <= 30:
-                            next_f.append(b_id)
-
-                    eid = r["edge_id"]
-                    if eid and eid not in edges_by_id and r["source_entity_id"] in entities and r["target_entity_id"] in entities:
-                        e_acls = list(r["e_acls"] or ["public"])
-                        if InMemoryOpenCypherGraphEmulator._is_acl_allowed(e_acls, caller_acl_groups):
-                            edge = KGRelationEdge(
-                                edge_id=eid,
-                                tenant_id=tenant_id,
-                                source_entity_id=r["source_entity_id"],
-                                target_entity_id=r["target_entity_id"],
-                                predicate=r["predicate"],
-                                t_valid=r["t_valid"],
-                                t_invalid=r["t_invalid"],
-                                is_functional=bool(r["is_functional"]),
-                                source_kb_ids=list(r["e_kbs"]),
-                                source_chunk_ids=list(r["e_chunks"]),
-                                evidence_snippets=list(r["e_snips"]),
-                                acl_groups=e_acls,
-                                qualifiers=json.loads(r["qualifiers_json"]) if r.get("qualifiers_json") else {},
-                                confidence=float(r["e_conf"]),
-                                governance_bucket=OntologyStatus(r["e_gov"]),
-                            )
-                            if InMemoryOpenCypherGraphEmulator._is_edge_valid_at(edge, as_of_iso):
-                                edges_by_id[eid] = edge
-                frontier = next_f
-        return entities, list(edges_by_id.values())
 
     async def rename_concept_in_graph(
         self, tenant_id: str, concept_kind: str, old_name: str, new_name: str
@@ -2452,12 +1974,15 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 res = await session.run(
                     """
                     MATCH (n:Entity {tenant_id: $tenant_id, ontology_class: $old_name})
-                    SET n.ontology_class = $new_name
+                    SET n.ontology_class = $new_name,
+                        n.sources_json = replace(n.sources_json, $old_json, $new_json)
                     RETURN count(n) AS cnt
                     """,
                     tenant_id=tenant_id,
                     old_name=old_name,
                     new_name=new_name,
+                    old_json=f'"ontology_class": {json.dumps(old_name)}',
+                    new_json=f'"ontology_class": {json.dumps(new_name)}',
                 )
             else:
                 res = await session.run(
@@ -2518,7 +2043,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             return int(rec["cnt"]) if rec and rec["cnt"] is not None else 0
 
 
-class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
+class NeptuneOpenCypherGraphAdapter(_DatabaseGraph):
     """
     Production Amazon Neptune Database / Neptune Analytics OpenCypher Adapter.
     Uses `boto3` `neptunedata` client (`execute_open_cypher_query`) with AWS SigV4
@@ -2595,11 +2120,13 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         entities: Sequence[KGEntityNode],
         edges: Sequence[KGRelationEdge],
     ) -> int:
+        entities, edges = await self._with_stored(tenant_id, entities, edges)
         ent_rows = []
         for e in entities:
             d = e.model_dump(exclude={"embedding"})
             d["aliases_json"] = json.dumps(e.aliases)
             d["properties_json"] = json.dumps(e.properties)
+            d["sources_json"] = dump_sources(e)
             d["source_kb_ids_json"] = json.dumps(e.source_kb_ids)
             d["source_chunk_ids_json"] = json.dumps(e.source_chunk_ids)
             d["acl_groups_json"] = json.dumps(e.acl_groups)
@@ -2622,6 +2149,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                     n.mention_count = e.mention_count,
                     n.confidence = e.confidence,
                     n.governance_bucket = e.governance_bucket,
+                        n.sources_json = e.sources_json,
                     n.updated_at = e.updated_at
                 """,
                 {"entities": ent_rows},
@@ -2637,6 +2165,7 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             ed["evidence_snippets_json"] = json.dumps(edge.evidence_snippets)
             ed["acl_groups_json"] = json.dumps(edge.acl_groups)
             ed["qualifiers_json"] = json.dumps(edge.qualifiers)
+            ed["sources_json"] = dump_sources(edge)
 
             if not edge.is_functional:
                 non_func_rows.append(ed)
@@ -2703,7 +2232,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                     rel.acl_groups_json = $r.acl_groups_json,
                     rel.qualifiers_json = $r.qualifiers_json,
                     rel.confidence = $r.confidence,
-                    rel.governance_bucket = $r.governance_bucket
+                    rel.governance_bucket = $r.governance_bucket,
+                        rel.sources_json = $r.sources_json
                 """,
                 {"r": ed},
             )
@@ -2725,7 +2255,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                     rel.acl_groups_json = r.acl_groups_json,
                     rel.qualifiers_json = r.qualifiers_json,
                     rel.confidence = r.confidence,
-                    rel.governance_bucket = r.governance_bucket
+                    rel.governance_bucket = r.governance_bucket,
+                        rel.sources_json = r.sources_json
                 """,
                 {"edges": non_func_rows},
             )
@@ -2800,7 +2331,6 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
     async def _fetch_entities(
         self, tenant_id: str, where_clause: str, params: dict[str, Any]
     ) -> dict[str, KGEntityNode]:
-        from ..models import UpperOntologyCategory
 
         rows = await self._run_neptune_cypher(
             f"""
@@ -2820,29 +2350,14 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    n.acl_groups_json AS acl_groups_json,
                    coalesce(n.mention_count, 1) AS mention_count,
                    coalesce(n.confidence, 0.9) AS confidence,
-                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
             """,
             {"tenant_id": tenant_id, **params},
         )
         out: dict[str, KGEntityNode] = {}
         for r in rows:
-            out[r["entity_id"]] = KGEntityNode(
-                entity_id=r["entity_id"],
-                tenant_id=r["tenant_id"],
-                canonical_name=r["canonical_name"],
-                ontology_class=r["ontology_class"],
-                upper_category=UpperOntologyCategory(r["upper_category"]),
-                domain_path=r.get("domain_path", ""),
-                properties=_loads_json_dict(r.get("properties_json")),
-                aliases=self._loads_list(r.get("aliases_json")),
-                summary=r.get("summary", ""),
-                source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
-                source_chunk_ids=self._loads_list(r.get("source_chunk_ids_json")),
-                acl_groups=self._loads_list(r.get("acl_groups_json"), ["public"]),
-                mention_count=int(r.get("mention_count", 1)),
-                confidence=float(r.get("confidence", 0.9)),
-                governance_bucket=OntologyStatus(r.get("governance_bucket", "APPROVED")),
-            )
+            out[r["entity_id"]] = _node_from_row(r)
         return out
 
     async def get_all_edges(self, tenant_id: str, active_only: bool = True) -> list[KGRelationEdge]:
@@ -2856,7 +2371,13 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             f"""
             MATCH (s:Entity {{tenant_id: $tenant_id}})-[rel:KG_RELATION]->(t:Entity {{tenant_id: $tenant_id}})
             {where_clause}
-            RETURN rel.edge_id AS edge_id,
+            RETURN {self._EDGE_COLUMNS}
+            """,
+            {"tenant_id": tenant_id, **params},
+        )
+        return [_edge_from_row(r, tenant_id) for r in rows]
+
+    _EDGE_COLUMNS = """rel.edge_id AS edge_id,
                    s.entity_id AS source_entity_id,
                    t.entity_id AS target_entity_id,
                    rel.predicate AS predicate,
@@ -2869,30 +2390,66 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    rel.evidence_snippets_json AS evidence_snippets_json,
                    rel.acl_groups_json AS acl_groups_json,
                    rel.qualifiers_json AS qualifiers_json,
-                   coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
-            """,
-            {"tenant_id": tenant_id, **params},
-        )
-        return [
-            KGRelationEdge(
-                edge_id=r["edge_id"],
-                tenant_id=tenant_id,
-                source_entity_id=r["source_entity_id"],
-                target_entity_id=r["target_entity_id"],
-                predicate=r["predicate"],
-                is_functional=bool(r.get("is_functional", False)),
-                confidence=float(r.get("confidence", 0.9)),
-                t_valid=r["t_valid"],
-                t_invalid=r["t_invalid"],
-                source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
-                source_chunk_ids=self._loads_list(r.get("source_chunk_ids_json")),
-                evidence_snippets=self._loads_list(r.get("evidence_snippets_json")),
-                acl_groups=self._loads_list(r.get("acl_groups_json"), ["public"]),
-                qualifiers=self._loads_dict(r.get("qualifiers_json")),
-                governance_bucket=OntologyStatus(r.get("governance_bucket", "APPROVED")),
+                   coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket,
+                   rel.sources_json AS sources_json"""
+
+    async def _edges_by_id(self, tenant_id: str, edges: Sequence[KGRelationEdge]) -> dict[str, KGRelationEdge]:
+        out: dict[str, KGRelationEdge] = {}
+        for part in _batches(list(edges)):
+            params = {"starts": sorted({e.source_entity_id for e in part}), "edge_ids": [e.edge_id for e in part]}
+            found = await self._fetch_edges(tenant_id, "WHERE s.entity_id IN $starts AND rel.edge_id IN $edge_ids", params)
+            out.update({e.edge_id: e for e in found})
+        return out
+
+    async def _write(self, tenant_id: str, nodes: Sequence[KGEntityNode], edges: Sequence[KGRelationEdge]) -> None:
+        lists = ("aliases", "source_kb_ids", "source_chunk_ids", "acl_groups")
+        for part in _batches(list(nodes)):
+            rows = [
+                {
+                    "entity_id": n.entity_id, "canonical_name": n.canonical_name, "ontology_class": n.ontology_class,
+                    "domain_path": n.domain_path, "summary": n.summary, "mention_count": n.mention_count, "confidence": n.confidence,
+                    "properties_json": json.dumps(n.properties), "sources_json": dump_sources(n),
+                    **{f"{f}_json": json.dumps(getattr(n, f)) for f in lists},
+                }
+                for n in part
+            ]
+            await self._run_neptune_cypher(
+                f"""
+                UNWIND $rows AS u
+                MATCH (n:Entity {{tenant_id: $tenant_id, entity_id: u.entity_id}})
+                SET {", ".join(f"n.{f} = u.{f}" for f in rows[0] if f != "entity_id")}
+                """,
+                {"tenant_id": tenant_id, "rows": rows},
             )
-            for r in rows
-        ]
+        for part in _batches(list(edges)):
+            rows = [
+                {
+                    "edge_id": e.edge_id, "source_entity_id": e.source_entity_id, "confidence": e.confidence, "t_valid": e.t_valid,
+                    "qualifiers_json": json.dumps(e.qualifiers), "sources_json": dump_sources(e),
+                    **{f"{f}_json": json.dumps(getattr(e, f)) for f in (*lists[1:], "evidence_snippets")},
+                }
+                for e in part
+            ]
+            await self._run_neptune_cypher(
+                f"""
+                UNWIND $rows AS u
+                MATCH (:Entity {{tenant_id: $tenant_id, entity_id: u.source_entity_id}})-[rel:KG_RELATION {{edge_id: u.edge_id}}]->(:Entity)
+                SET {", ".join(f"rel.{f} = u.{f}" for f in rows[0] if f not in ("edge_id", "source_entity_id"))}
+                """,
+                {"tenant_id": tenant_id, "rows": rows},
+            )
+
+    async def _remove(self, tenant_id: str, node_ids: Sequence[str], edge_ids: Sequence[str]) -> int:
+        for part in _batches(list(edge_ids)):
+            await self._run_neptune_cypher(
+                "MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(:Entity) WHERE rel.edge_id IN $ids DELETE rel",
+                {"tenant_id": tenant_id, "ids": part},
+            )
+        for part in _batches(list(node_ids)):
+            await self._run_neptune_cypher(
+                "MATCH (n:Entity {tenant_id: $tenant_id}) WHERE n.entity_id IN $ids DETACH DELETE n", {"tenant_id": tenant_id, "ids": part}
+            )
+        return len(edge_ids)
 
     async def get_entity_by_id(
         self, tenant_id: str, entity_id: str, include_shared: bool = True
@@ -2925,29 +2482,14 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    n.acl_groups_json AS acl_groups_json,
                    coalesce(n.mention_count, 1) AS mention_count,
                    coalesce(n.confidence, 0.9) AS confidence,
-                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
             """,
             {"tenant_ids": tenant_ids, "entity_ids": ids},
         )
         out: dict[str, KGEntityNode] = {}
         for r in rows:
-            out[r["entity_id"]] = KGEntityNode(
-                entity_id=r["entity_id"],
-                tenant_id=r["tenant_id"],
-                canonical_name=r["canonical_name"],
-                ontology_class=r["ontology_class"],
-                upper_category=UpperOntologyCategory(r["upper_category"]),
-                domain_path=r.get("domain_path", ""),
-                properties=_loads_json_dict(r.get("properties_json")),
-                aliases=self._loads_list(r.get("aliases_json")),
-                summary=r.get("summary", ""),
-                source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
-                source_chunk_ids=self._loads_list(r.get("source_chunk_ids_json")),
-                acl_groups=self._loads_list(r.get("acl_groups_json"), ["public"]),
-                mention_count=int(r.get("mention_count", 1)),
-                confidence=float(r.get("confidence", 0.9)),
-                governance_bucket=OntologyStatus(r.get("governance_bucket", "APPROVED")),
-            )
+            out[r["entity_id"]] = _node_from_row(r)
         return out
 
     async def count_entities(self, tenant_id: str) -> int:
@@ -3016,7 +2558,8 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
                    n.acl_groups_json AS acl_groups_json,
                    coalesce(n.mention_count, 1) AS mention_count,
                    coalesce(n.confidence, 0.9) AS confidence,
-                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket
+                   coalesce(n.governance_bucket, 'APPROVED') AS governance_bucket,
+                       n.sources_json AS sources_json
             ORDER BY match_tier ASC, coalesce(n.mention_count, 1) DESC
             LIMIT $scan_limit
             """,
@@ -3030,264 +2573,43 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
         )
         matched: list[KGEntityNode] = []
         for r in rows:
-            acls = self._loads_list(r.get("acl_groups_json"), ["public"])
-            if not self._is_acl_allowed(acls, caller_acl_groups):
+            node = _node_from_row(r)
+            shown = entity_for(node, caller_acl_groups)
+            if shown is None or (shown is not node and not _still_named(shown, q_lower, tokens)):
                 continue
-            dom_val = r.get("domain_path", "")
-            if domain_filter and not domain_matches_filter(dom_val, domain_filter):
+            if domain_filter and not domain_matches_filter(shown.domain_path, domain_filter):
                 continue
-            matched.append(
-                KGEntityNode(
-                    entity_id=r["entity_id"],
-                    tenant_id=r["tenant_id"],
-                    canonical_name=r["canonical_name"],
-                    ontology_class=r["ontology_class"],
-                    upper_category=UpperOntologyCategory(r["upper_category"]),
-                    domain_path=dom_val,
-                    properties=_loads_json_dict(r.get("properties_json")),
-                    aliases=self._loads_list(r.get("aliases_json")),
-                    summary=r.get("summary", ""),
-                    source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
-                    source_chunk_ids=self._loads_list(r.get("source_chunk_ids_json")),
-                    acl_groups=acls,
-                    mention_count=int(r.get("mention_count", 1)),
-                    confidence=float(r.get("confidence", 0.9)),
-                    governance_bucket=OntologyStatus(r.get("governance_bucket", "APPROVED")),
-                )
-            )
+            matched.append(shown)
             if len(matched) >= limit:
                 break
         return matched
 
-    async def expand_k_hop_subgraph(
-        self,
-        tenant_id: str,
-        seed_entity_ids: Sequence[str],
-        max_hops: int = 2,
-        include_quarantined: bool = False,
-        as_of_iso: str | None = None,
-        caller_acl_groups: Sequence[str] | None = None,
-        include_shared: bool = True,
-    ) -> tuple[list[RetrievedGraphFact], list[str]]:
-        """
-        Strict OpenCypher 9 hop-by-hop bounded expansion for Amazon Neptune (zero full-tenant
-        scan, zero Neo4j 5 `COUNT { ... }` syntax). Uses OpenCypher 9 `OPTIONAL MATCH` + `count()`
-        for the Hub-Fanout Frontier Gate (`nbr_deg <= 30`).
-        """
-        if not seed_entity_ids:
-            return [], []
-        frontier = list(dict.fromkeys(seed_entity_ids))
-        visited: set[str] = set(frontier)
-        facts_by_edge: dict[str, RetrievedGraphFact] = {}
-        bridge_names: set[str] = set()
-        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
-        gov_clause = "" if include_quarantined else "AND r.governance_bucket = 'APPROVED' AND b.governance_bucket = 'APPROVED'"
+    async def _step(
+        self, tenant_ids: list[str], frontier: list[str], include_quarantined: bool, as_of_iso: str | None,
+        caller_acl_groups: Sequence[str] | None,
+    ) -> list[dict[str, Any]]:
+        """openCypher 9 only: no `COUNT { ... }`, no list properties. Readers are checked by the caller."""
+        gov_clause = "" if include_quarantined else "AND rel.governance_bucket = 'APPROVED' AND b.governance_bucket = 'APPROVED'"
         temporal_clause = (
-            "AND r.t_invalid = 'ACTIVE'"
+            "AND rel.t_invalid = 'ACTIVE'"
             if as_of_iso is None
-            else "AND r.t_valid <= $as_of_iso AND (r.t_invalid = 'ACTIVE' OR r.t_invalid > $as_of_iso)"
+            else "AND rel.t_valid <= $as_of_iso AND (rel.t_invalid = 'ACTIVE' OR rel.t_invalid > $as_of_iso)"
         )
-        for hop in range(1, max(1, max_hops) + 1):
-            if not frontier:
-                break
-            rows = await self._run_neptune_cypher(
-                f"""
-                MATCH (a:Entity)-[r:KG_RELATION]-(b:Entity)
-                WHERE a.tenant_id IN $tenant_ids
-                  AND b.tenant_id = a.tenant_id
-                  AND a.entity_id IN $frontier
-                {gov_clause}
-                {temporal_clause}
-                OPTIONAL MATCH (b)-[deg_r:KG_RELATION]-()
-                WITH a, r, b, count(deg_r) AS nbr_deg
-                RETURN startNode(r).entity_id AS src_id,
-                       startNode(r).canonical_name AS src_name,
-                       startNode(r).ontology_class AS src_class,
-                       startNode(r).source_kb_ids_json AS src_kbs_json,
-                       startNode(r).acl_groups_json AS src_acls_json,
-                       endNode(r).entity_id AS tgt_id,
-                       endNode(r).canonical_name AS tgt_name,
-                       endNode(r).ontology_class AS tgt_class,
-                       endNode(r).source_kb_ids_json AS tgt_kbs_json,
-                       endNode(r).acl_groups_json AS tgt_acls_json,
-                       b.entity_id AS nbr_id,
-                       nbr_deg AS nbr_deg,
-                       r.edge_id AS edge_id,
-                       r.predicate AS predicate,
-                       r.source_kb_ids_json AS edge_kbs_json,
-                       r.source_chunk_ids_json AS edge_cids_json,
-                       r.evidence_snippets_json AS evidence_json,
-                       r.acl_groups_json AS edge_acls_json,
-                       r.qualifiers_json AS qualifiers_json,
-                       r.t_valid AS t_valid,
-                       r.t_invalid AS t_invalid,
-                       coalesce(r.confidence, 0.9) AS confidence
-                LIMIT 400
-                """,
-                {
-                    "tenant_ids": tenant_ids,
-                    "frontier": frontier[:60],
-                    "as_of_iso": as_of_iso or "",
-                },
-            )
-            next_frontier: list[str] = []
-            for row in rows:
-                src_acls = self._loads_list(row.get("src_acls_json"), ["public"])
-                tgt_acls = self._loads_list(row.get("tgt_acls_json"), ["public"])
-                edge_acls = self._loads_list(row.get("edge_acls_json"), ["public"])
-                if not (
-                    self._is_acl_allowed(src_acls, caller_acl_groups)
-                    and self._is_acl_allowed(tgt_acls, caller_acl_groups)
-                    and self._is_acl_allowed(edge_acls, caller_acl_groups)
-                ):
-                    continue
-                eid = row["edge_id"]
-                if eid not in facts_by_edge:
-                    ev = self._loads_list(row.get("evidence_json"))
-                    facts_by_edge[eid] = RetrievedGraphFact(
-                        edge_id=eid,
-                        source_name=row["src_name"],
-                        source_class=row["src_class"],
-                        predicate=row["predicate"],
-                        target_name=row["tgt_name"],
-                        target_class=row["tgt_class"],
-                        hop_distance=hop,
-                        source_kb_ids=self._loads_list(row.get("edge_kbs_json")),
-                        source_chunk_ids=self._loads_list(row.get("edge_cids_json")),
-                        evidence_snippet=ev[0] if ev else "",
-                        t_valid=row["t_valid"],
-                        t_invalid=row["t_invalid"],
-                        confidence=float(row.get("confidence", 0.9)),
-                        qualifiers=self._loads_dict(row.get("qualifiers_json")),
-                        acl_groups=edge_acls,
-                    )
-                if len(self._loads_list(row.get("src_kbs_json"))) >= 2:
-                    bridge_names.add(row["src_name"])
-                if len(self._loads_list(row.get("tgt_kbs_json"))) >= 2:
-                    bridge_names.add(row["tgt_name"])
-                nbr_id = row["nbr_id"]
-                if nbr_id not in visited and int(row.get("nbr_deg", 0)) <= 30:
-                    visited.add(nbr_id)
-                    next_frontier.append(nbr_id)
-            frontier = next_frontier
-        return list(facts_by_edge.values()), sorted(bridge_names)
-
-    async def fetch_ego_subgraph(
-        self,
-        tenant_id: str,
-        seed_entity_ids: Sequence[str],
-        max_hops: int = 2,
-        include_quarantined: bool = False,
-        as_of_iso: str | None = None,
-        caller_acl_groups: Sequence[str] | None = None,
-        include_shared: bool = True,
-    ) -> tuple[dict[str, KGEntityNode], list[KGRelationEdge]]:
-        """Bounded OpenCypher 9 ego-subgraph fetch for HippoRAG 2 PPR on Amazon Neptune."""
-        facts, _ = await self.expand_k_hop_subgraph(
-            tenant_id=tenant_id,
-            seed_entity_ids=seed_entity_ids,
-            max_hops=max_hops,
-            include_quarantined=include_quarantined,
-            as_of_iso=as_of_iso,
-            caller_acl_groups=caller_acl_groups,
-            include_shared=include_shared,
-        )
-        if not facts:
-            ents = await self.get_entities_by_ids(tenant_id, seed_entity_ids, include_shared=include_shared)
-            return ents, []
-        edge_ids = [f.edge_id for f in facts]
-        tenant_ids = _graph_read_tenants(tenant_id, include_shared)
-        rows = await self._run_neptune_cypher(
-            """
-            MATCH (s:Entity)-[rel:KG_RELATION]->(t:Entity)
-            WHERE s.tenant_id IN $tenant_ids AND t.tenant_id = s.tenant_id AND rel.edge_id IN $edge_ids
-            RETURN rel.edge_id AS edge_id,
-                   s.entity_id AS source_entity_id,
-                   t.entity_id AS target_entity_id,
-                   rel.predicate AS predicate,
-                   coalesce(rel.is_functional, false) AS is_functional,
-                   coalesce(rel.confidence, 0.9) AS confidence,
-                   rel.t_valid AS t_valid,
-                   rel.t_invalid AS t_invalid,
-                   rel.source_kb_ids_json AS source_kb_ids_json,
-                   rel.source_chunk_ids_json AS source_chunk_ids_json,
-                   rel.evidence_snippets_json AS evidence_snippets_json,
-                   rel.acl_groups_json AS acl_groups_json,
-                   rel.qualifiers_json AS qualifiers_json,
-                   coalesce(rel.governance_bucket, 'APPROVED') AS governance_bucket
+        return await self._run_neptune_cypher(
+            f"""
+            MATCH (a:Entity)-[rel:KG_RELATION]-(b:Entity)
+            WHERE a.tenant_id IN $tenant_ids
+              AND b.tenant_id = a.tenant_id
+              AND a.entity_id IN $frontier
+            {gov_clause}
+            {temporal_clause}
+            OPTIONAL MATCH (b)-[deg_r:KG_RELATION]-()
+            WITH rel, startNode(rel) AS s, endNode(rel) AS t, b, count(deg_r) AS nbr_deg
+            RETURN {self._EDGE_COLUMNS}, b.entity_id AS neighbor_id, nbr_deg AS nbr_deg
+            LIMIT 400
             """,
-            {"tenant_ids": tenant_ids, "edge_ids": edge_ids},
+            {"tenant_ids": tenant_ids, "frontier": frontier[:60], "as_of_iso": as_of_iso or ""},
         )
-        edges: list[KGRelationEdge] = []
-        ent_ids: set[str] = set(seed_entity_ids)
-        for r in rows:
-            edges.append(
-                KGRelationEdge(
-                    edge_id=r["edge_id"],
-                    tenant_id=tenant_id,
-                    source_entity_id=r["source_entity_id"],
-                    target_entity_id=r["target_entity_id"],
-                    predicate=r["predicate"],
-                    is_functional=bool(r.get("is_functional", False)),
-                    confidence=float(r.get("confidence", 0.9)),
-                    t_valid=r["t_valid"],
-                    t_invalid=r["t_invalid"],
-                    source_kb_ids=self._loads_list(r.get("source_kb_ids_json")),
-                    source_chunk_ids=self._loads_list(r.get("source_chunk_ids_json")),
-                    evidence_snippets=self._loads_list(r.get("evidence_snippets_json")),
-                    acl_groups=self._loads_list(r.get("acl_groups_json"), ["public"]),
-                    qualifiers=self._loads_dict(r.get("qualifiers_json")),
-                    governance_bucket=OntologyStatus(r.get("governance_bucket", "APPROVED")),
-                )
-            )
-            ent_ids.add(r["source_entity_id"])
-            ent_ids.add(r["target_entity_id"])
-        ents = await self.get_entities_by_ids(tenant_id, list(ent_ids), include_shared=include_shared)
-        return ents, edges
-
-    async def update_provenance_acls(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        chunk_acl_map: dict[str, list[str]],
-    ) -> tuple[int, int]:
-        """Strict OpenCypher 9 zero-re-extraction ACL sync on Amazon Neptune."""
-        chunk_set = set(chunk_ids)
-        if not chunk_set:
-            return 0, 0
-        all_entities = await self.get_all_entities(tenant_id)
-        all_edges = await self.get_all_edges(tenant_id, active_only=False)
-        upd_ents: list[dict[str, Any]] = []
-        upd_edges: list[dict[str, Any]] = []
-        for ent in all_entities.values():
-            if chunk_set.intersection(ent.source_chunk_ids):
-                new_acls = sorted({g for cid in ent.source_chunk_ids for g in chunk_acl_map.get(cid, [])})
-                if new_acls and new_acls != sorted(ent.acl_groups):
-                    upd_ents.append({"entity_id": ent.entity_id, "acl_groups_json": json.dumps(new_acls)})
-        for edge in all_edges:
-            if chunk_set.intersection(edge.source_chunk_ids):
-                new_acls = sorted({g for cid in edge.source_chunk_ids for g in chunk_acl_map.get(cid, [])})
-                if new_acls and new_acls != sorted(edge.acl_groups):
-                    upd_edges.append({"edge_id": edge.edge_id, "acl_groups_json": json.dumps(new_acls)})
-        if upd_ents:
-            await self._run_neptune_cypher(
-                """
-                UNWIND $updates AS u
-                MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
-                SET n.acl_groups_json = u.acl_groups_json
-                """,
-                {"tenant_id": tenant_id, "updates": upd_ents},
-            )
-        if upd_edges:
-            await self._run_neptune_cypher(
-                """
-                UNWIND $updates AS u
-                MATCH (:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(:Entity {tenant_id: $tenant_id})
-                SET rel.acl_groups_json = u.acl_groups_json
-                """,
-                {"tenant_id": tenant_id, "updates": upd_edges},
-            )
-        return len(upd_ents), len(upd_edges)
 
     async def ping(self) -> None:
         await self.execute_opencypher("RETURN 1 AS ok")
@@ -3300,104 +2622,6 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
     ) -> list[dict[str, Any]]:
         return await self._run_neptune_cypher(cypher_query, params or {})
 
-    async def delete_chunks_provenance(
-        self,
-        tenant_id: str,
-        chunk_ids: Sequence[str],
-        kb_id: str | None = None,
-        remaining_chunk_acls: dict[str, list[str]] | None = None,
-    ) -> tuple[list[str], int]:
-        chunk_set = set(chunk_ids)
-        if not chunk_set and not kb_id:
-            return [], 0
-        all_entities = await self.get_all_entities(tenant_id)
-        all_edges = await self.get_all_edges(tenant_id, active_only=False)
-        del_edge_ids: list[str] = []
-        upd_edges: list[dict[str, Any]] = []
-        del_entity_ids: list[str] = []
-        upd_entities: list[dict[str, Any]] = []
-        for edge in all_edges:
-            if chunk_set.intersection(edge.source_chunk_ids) or (kb_id and kb_id in edge.source_kb_ids):
-                rem_c = [c for c in edge.source_chunk_ids if c not in chunk_set]
-                rem_k = [k for k in edge.source_kb_ids if k != kb_id] if kb_id else edge.source_kb_ids
-                if not rem_c or (kb_id and not rem_k):
-                    del_edge_ids.append(edge.edge_id)
-                else:
-                    narrowed = (
-                        sorted({g for cid in rem_c for g in remaining_chunk_acls.get(cid, [])})
-                        if remaining_chunk_acls is not None
-                        else edge.acl_groups
-                    ) or edge.acl_groups
-                    upd_edges.append(
-                        {
-                            "edge_id": edge.edge_id,
-                            "source_chunk_ids_json": json.dumps(rem_c),
-                            "source_kb_ids_json": json.dumps(rem_k),
-                            "acl_groups_json": json.dumps(narrowed),
-                        }
-                    )
-        if del_edge_ids:
-            await self._run_neptune_cypher(
-                """
-                MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION]->(t:Entity {tenant_id: $tenant_id})
-                WHERE rel.edge_id IN $edge_ids
-                DELETE rel
-                """,
-                {"tenant_id": tenant_id, "edge_ids": del_edge_ids},
-            )
-        if upd_edges:
-            await self._run_neptune_cypher(
-                """
-                UNWIND $updates AS u
-                MATCH (s:Entity {tenant_id: $tenant_id})-[rel:KG_RELATION {edge_id: u.edge_id}]->(t:Entity {tenant_id: $tenant_id})
-                SET rel.source_chunk_ids_json = u.source_chunk_ids_json,
-                    rel.source_kb_ids_json = u.source_kb_ids_json,
-                    rel.acl_groups_json = u.acl_groups_json
-                """,
-                {"tenant_id": tenant_id, "updates": upd_edges},
-            )
-        for ent in all_entities.values():
-            if chunk_set.intersection(ent.source_chunk_ids) or (kb_id and kb_id in ent.source_kb_ids):
-                rem_c = [c for c in ent.source_chunk_ids if c not in chunk_set]
-                rem_k = [k for k in ent.source_kb_ids if k != kb_id] if kb_id else ent.source_kb_ids
-                if not rem_c or (kb_id and not rem_k):
-                    del_entity_ids.append(ent.entity_id)
-                else:
-                    narrowed = (
-                        sorted({g for cid in rem_c for g in remaining_chunk_acls.get(cid, [])})
-                        if remaining_chunk_acls is not None
-                        else ent.acl_groups
-                    ) or ent.acl_groups
-                    upd_entities.append(
-                        {
-                            "entity_id": ent.entity_id,
-                            "source_chunk_ids_json": json.dumps(rem_c),
-                            "source_kb_ids_json": json.dumps(rem_k),
-                            "acl_groups_json": json.dumps(narrowed),
-                        }
-                    )
-        if del_entity_ids:
-            await self._run_neptune_cypher(
-                """
-                MATCH (n:Entity {tenant_id: $tenant_id})
-                WHERE n.entity_id IN $entity_ids
-                DETACH DELETE n
-                """,
-                {"tenant_id": tenant_id, "entity_ids": del_entity_ids},
-            )
-        if upd_entities:
-            await self._run_neptune_cypher(
-                """
-                UNWIND $updates AS u
-                MATCH (n:Entity {tenant_id: $tenant_id, entity_id: u.entity_id})
-                SET n.source_chunk_ids_json = u.source_chunk_ids_json,
-                    n.source_kb_ids_json = u.source_kb_ids_json,
-                    n.acl_groups_json = u.acl_groups_json
-                """,
-                {"tenant_id": tenant_id, "updates": upd_entities},
-            )
-        return del_entity_ids, len(del_edge_ids)
-
     async def rename_concept_in_graph(
         self, tenant_id: str, concept_kind: str, old_name: str, new_name: str
     ) -> int:
@@ -3405,10 +2629,14 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             res = await self._run_neptune_cypher(
                 """
                 MATCH (n:Entity {tenant_id: $tenant_id, ontology_class: $old_name})
-                SET n.ontology_class = $new_name
+                SET n.ontology_class = $new_name,
+                    n.sources_json = replace(n.sources_json, $old_json, $new_json)
                 RETURN count(n) AS cnt
                 """,
-                {"tenant_id": tenant_id, "old_name": old_name, "new_name": new_name},
+                {
+                    "tenant_id": tenant_id, "old_name": old_name, "new_name": new_name,
+                    "old_json": f'"ontology_class": {json.dumps(old_name)}', "new_json": f'"ontology_class": {json.dumps(new_name)}',
+                },
             )
         else:
             res = await self._run_neptune_cypher(

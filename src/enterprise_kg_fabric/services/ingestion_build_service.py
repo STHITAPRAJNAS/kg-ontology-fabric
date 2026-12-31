@@ -72,6 +72,7 @@ from ..ontology_inducer import OWLSHACLCompiler
 from ..page_reader import KeptPages
 from ..promotion_policy import PromotionPolicy
 from ..schema_ontology_inducer import SchemaOntologyInductionRequest
+from ..source_records import graph_for
 from ..vector_clustering import EmbeddingProvider, SemanticFeatureHashEmbeddingProvider, make_room_for_calls, run_blocking
 from .job_service import JobService
 from .source_service import SourceService
@@ -114,6 +115,9 @@ class _NoOpGovernanceFallback:
         self._vector_store = vector_store
         self._graph_store = graph_store
         self._cache: dict[str, EnterpriseCompiledTBox] = {}
+
+    async def visible_tbox(self, tenant_id: str, caller_acl_groups: list[str] | None = None) -> EnterpriseCompiledTBox:
+        return await self.load_or_get_tbox(tenant_id)
 
     async def load_or_get_tbox(self, tenant_id: str = "enterprise_default") -> EnterpriseCompiledTBox:
         persisted = await self._vector_store.load_tbox(tenant_id)
@@ -1487,8 +1491,7 @@ class GraphIngestionAndBuildService:
             for ent in lex_hits:
                 candidate_ids.add(ent.entity_id)
 
-        if not candidate_ids:
-            return {}
+        candidate_ids |= self.entity_resolver.possible_ids(extractions, await self.governance.load_or_get_tbox(tenant_id))
         return await self.graph_store.get_entities_by_ids(tenant_id, list(candidate_ids))
 
     @staticmethod
@@ -2550,9 +2553,11 @@ class GraphIngestionAndBuildService:
         safe_tenant, safe_acls = self.security.enforce_principal(
             tenant_id, requested_acls=caller_acl_groups, required_role="reader"
         )
-        tbox = await self.governance.load_or_get_tbox(safe_tenant)
+        tbox = await self.governance.visible_tbox(safe_tenant, safe_acls)
         all_entities = list((await self.graph_store.get_all_entities(safe_tenant)).values())
         all_edges = await self.graph_store.get_all_edges(safe_tenant, active_only=True)
+        nodes, all_edges = graph_for({e.entity_id: e for e in all_entities}, all_edges, safe_acls)
+        hidden_entities, all_entities = all_entities, list(nodes.values())
         held_list = (
             await self.vector_store.list_held_facts(
                 tenant_id=safe_tenant,
@@ -2588,7 +2593,7 @@ class GraphIngestionAndBuildService:
             )
             files = export_okf_bundle_files(
                 tbox=tbox,
-                entities={e.entity_id: e for e in all_entities},
+                entities={e.entity_id: e for e in hidden_entities},  # takes hidden names out of texts
                 active_edges=all_edges,
                 tenant_id=safe_tenant,
                 caller_acl_groups=safe_acls,
@@ -2857,6 +2862,9 @@ class GraphIngestionAndBuildService:
                     await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)
                 if refresh_communities:
                     await self.refresh_tenant_communities(safe_tenant)
+                elif ent_updated or edge_updated:
+                    # They hold the old readers. The next question that needs communities makes them again
+                    await self.vector_store.save_community_summaries(safe_tenant, [])
 
             return {
                 "tenant_id": safe_tenant,

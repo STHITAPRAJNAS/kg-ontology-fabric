@@ -46,6 +46,8 @@ Database Cluster (PostgreSQL 16 NOBYPASSRLS + Neo4j 5 / Neptune)
     └── 4. acl_groups  --> Fine-grained ABAC visibility on every chunk, cluster, entity & edge:
            e.g. ["public"], ["treasury"], ["secops"], ["clinical"].
            A caller only ever sees facts, passages, clusters, and exports permitted by their groups.
+           A fact that several pages state is one edge, but each page keeps its own quotes, names,
+           attributes and readers. A caller gets the edge as if only the readable pages existed.
 ```
 
 ---
