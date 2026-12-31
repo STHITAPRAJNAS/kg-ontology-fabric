@@ -1,0 +1,22 @@
+{
+ "12": {
+  "checks": {
+   "fewer than 0.1% errors": {
+    "ok": true,
+    "questions": 639,
+    "lost": 0,
+    "errors": {},
+    "median_ms": 4805,
+    "p95_ms": 11066,
+    "slowest_ms": 17335
+   },
+   "95% within 3 seconds": {
+    "ok": false,
+    "p95_ms": 11066,
+    "median_ms": 4805
+   }
+  },
+  "ok": false,
+  "at": "2026-12-31 04:07:25"
+ }
+}

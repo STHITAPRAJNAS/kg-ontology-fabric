@@ -1,0 +1,60 @@
+{
+ "17": {
+  "checks": {
+   "all pages: the build ends without an error": {
+    "ok": true,
+    "minutes": 54.1,
+    "llm_calls": 353,
+    "error": null
+   },
+   "the graph for somebody without groups (for reading, no limit)": {
+    "ok": true,
+    "size": 18229
+   },
+   "there are definitions": {
+    "ok": true,
+    "definitions": 5,
+    "titles": [
+     "Return Policy",
+     "Price match",
+     "Return policy",
+     "Payment terminal runbook",
+     "Store handbook: online orders"
+    ]
+   },
+   "facts of the graph reach a question": {
+    "ok": false,
+    "facts": []
+   },
+   "nobody gets what they may not see (with the graph)": {
+    "ok": true,
+    "looked_at": 350,
+    "leaks": []
+   },
+   "those who may see it find it (with the graph)": {
+    "ok": true,
+    "missed": []
+   },
+   "every route answers (with the graph)": {
+    "ok": true,
+    "broken": []
+   }
+  },
+  "ok": false,
+  "at": "2026-12-31 05:08:25"
+ },
+ "4": {
+  "checks": {
+   "right documents among the first five": {
+    "ok": true,
+    "percent": 71.5,
+    "limit": 65,
+    "in_the_package": 83.0,
+    "questions": 80,
+    "median_ms": 546
+   }
+  },
+  "ok": true,
+  "at": "2026-12-31 05:09:15"
+ }
+}

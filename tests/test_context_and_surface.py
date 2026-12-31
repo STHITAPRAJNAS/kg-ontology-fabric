@@ -56,6 +56,17 @@ async def test_facts_are_returned_with_their_source(concepts: bool) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("concepts", [True, False])
+@pytest.mark.parametrize("question", ["If ledger-db fails, what else breaks?", "Who looks after ledger-db?", "ledger-db"])
+async def test_facts_do_not_need_a_word_that_the_router_knows(concepts: bool, question: str) -> None:
+    """The router looks for words such as "depends". A question without one was never compared with the graph."""
+    p = await _ctx(await _service(concepts), question)
+    assert "settlement-engine DEPENDS_ON ledger-db" in [i.text for i in p.items if i.kind == "fact"]
+    p = await _ctx(await _service(concepts), "Who looks after the ledger?")
+    assert not [i for i in p.items if i.kind == "fact"], "a part of a name is not the name"
+
+
+@pytest.mark.asyncio
 async def test_wide_adds_related_facts_to_a_definition() -> None:
     svc = await _service()
     q = "What is the settlement engine?"

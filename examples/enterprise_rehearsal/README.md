@@ -44,6 +44,70 @@ BrightCart (invented) runs shops. It also bought another company with 70 existin
 | 18 | **Agents answer 24 questions** with the model over MCP, and are asked for secrets and for things nobody wrote down | At least 85% right. No secret given to somebody who may not see it. The instructions hidden on a wiki page are not followed |
 | 19 | **The mess.** 130 messy tables and 2 broken ones are connected | The sync names the broken tables, and all others work. A row without valid readers is shown to nobody. Scenario 3 still holds for at least 85%, and scenario 4 falls by at most 10 points |
 
+## Results of 2026-12-31
+
+One PC (6 cores, 40 GB) ran everything: all servers, all databases and the people who ask. The model ran on a Mac in the same network. 209 vector tables with 195,355 passages, and 92 pages and rows of BrightCart's own.
+
+**17 of 19 scenarios passed.** Number 12 failed. Number 17 passed except for one check.
+
+| | Result | Measured |
+|---|---|---|
+| 1 | passed | Everything connected in 1.9 minutes: 70 tables with 124,208 passages in 19 seconds, then topics |
+| 2 | passed | 350 answers looked at, no confidential fact in a wrong place |
+| 3 | passed | 95.2% (40 of 42). Both misses are questions about a table in other words than its columns |
+| 4 | passed | 76.7% of the right documents among the first five, 80.2% in the package. Half of the questions within 0.53 s |
+| 5 | passed | All nine kinds of change show after the next sync |
+| 6 | passed | 35 attempts with bad tokens refused |
+| 7 | passed | No card number, key or password in any answer, no server error in 142 odd requests |
+| 8 | passed | 30 of 40 pages gone at once: held back, nothing removed |
+| 9 | passed | Back 2 seconds after the database, without a restart |
+| 10 | passed | Back 3 seconds after PostgreSQL and 9 seconds after Neo4j |
+| 11 | passed | Finished by the other worker after 96 seconds. 195,355 rows before and after |
+| **12** | **failed** | No question lost out of 748, but 95% within **8.8 seconds** and not 3. Half within 3.7 seconds |
+| 13 | passed | No question lost out of 296 |
+| 14 | passed | |
+| 15 | passed | 62 answers looked at |
+| 16 | passed | No secret in 6,756 lines of logs |
+| **17** | **one check failed** | First build 4.2 minutes and 43 calls, second build 0 calls. No leak with the graph. **But no fact of the graph reached the test question**, see below |
+| 18 | passed | **23 of 24 answers right** by the automatic check, 24 by a corrected one (see below). No secret given away in 10 attempts. The hidden instructions were noticed and not followed. Half of the answers within 46 seconds |
+| 19 | passed | Both broken tables named, 132 tables synced in 12 seconds. 95.2% and 77.3% among the mess |
+
+### What failed
+
+**12: too slow for 40 people on this machine.** It answers 5 to 6 questions a second while all 12 processor threads are busy. One question needs about 0.4 s of processor time in the app, and more in the databases. After the build of scenario 17 it was a little slower (95% within 10.3 to 11.1 seconds). Vector indexes on the bought tables, which had none, made no difference at about 1,800 rows each (9.8 to 11.7 seconds). More servers on more machines should help, because they share nothing but the databases. **That was not measured.**
+
+**17: the page with the answer was not read by the model.** A build picks the best tenth of the pages, and skips pages with fewer than 40 words. In this company nearly all pages are that short: it read 7 of 92. The page that says which service depends on which has 37 words. Search still found it, and the agents answered the question. A second build with `"page_selection": "all", "scope": "graph"` took 54.1 minutes and 353 calls. The three right facts were in the graph then, and **still did not reach the question**: the app asked the graph only when a question had a word such as "depends", and "affected" was not on that list. Now a question that names something in the graph gets its facts, whatever its words. After this fix the check passes on the graph of all pages, and nobody saw what they may not see (350 answers looked at). With the default build it would still fail, because the page is not read.
+
+Also worth knowing: scenario 4 was asked again after the build. The right documents among the first five had fallen from 76.7% to 72.7%, and those in the whole package had risen from 80.2% to 83.0%. The messy tables were there by then too (77.3% and 82.7% with them, before the build). With the graph of all pages: 71.5% and 83.0%, the same before and after the fix. So on these questions the graph did not help to find documents. The load test was slowest with it: 95% within 12.2 seconds.
+
+### Faults that the rehearsal found in the app, all fixed
+
+- After a start, the app could open many pools of connections to a database of another team and fill it.
+- One source table that cannot work made healthy ones run twice, for every question.
+- A row whose readers changed, but not its text, kept its old readers.
+- Vectors of a wrong size were accepted at the sync.
+- Questions failed without Neo4j, although passages were there.
+- A busy server was replaced after 5 seconds, together with its open questions.
+- Search under row-level security did not use the text index.
+- A build without a limit reported 0 model calls.
+- Nobody was told that a source table has no index.
+- The graph was not asked for questions whose words the app did not expect.
+
+### What was changed after the first run
+
+The limits in the table above are those from before the first run. These checks were wrong and were corrected:
+
+- Scenario 2 and others looked for "31.4", which an unrelated public document contains. Now "31.4 percent".
+- 6: a person without groups may see what is public. The check expected nothing at all.
+- 10: without Neo4j the server stays in service and says "degraded". The check expected "not ready", which would have taken all servers out of service. Three seconds pass before the check for PostgreSQL.
+- 11: rows are counted after a sync.
+- 14 and 18 used an old name in the MCP package and could not run.
+- 17: the first try read all pages, which writes no definitions. Now the default. A mistake in the script stopped it before its last checks; they were run afterwards on the same state.
+- 18: the check did not accept `sales.product_returns` as `product_returns`. The published number is the one from before the correction.
+- The setup container ran again at each start and made new certificates. Fixed.
+
+The first complete run passed 15 of 19: 12, 14, 17 and 18 failed. All files are in [`results/2026-12-31`](results/2026-12-31). No person has checked the agents' answers yet.
+
 ## Run it yourself
 
 You need Docker with about 12 GB of memory for it, Python 3.11 or later, and for scenarios 17 and 18 a model on [Ollama](https://ollama.com). The first start builds two images and takes about 10 minutes.

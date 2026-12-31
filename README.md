@@ -192,6 +192,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 * **[For Agents: `get_context`, API and MCP](./docs/agents_api_and_mcp.md)** — One call for cited context, background jobs, and scoring on your own questions.
 * **[Writing the Ontology as OKF Files](./docs/ontology_as_files.md)** — Class and relation files, rules, the CI check, and drafts for new classes.
 * **[Optional Extractor: ontology-anything](./docs/usage_and_eks_deployment_guide.md#d-optional-extractor-ontology-anything)** - An open source tool that can read the passages instead of the built-in extractor.
+* **[Rehearsal of an enterprise deployment](./examples/enterprise_rehearsal/README.md)** - A pretend company in Docker: other teams' systems, permissions, failures, attacks, load and AI agents. 17 of 19 scenarios passed, with setup to run it yourself.
 * **[Scale, Failure and Accuracy Results](./docs/scale_results.md)** and **[Comparison With Other Tools](./docs/competitor_results.md)** — Targets, results, misses, and what is not proven yet.
 * **[Data Warehouses (`Databricks`), Bidirectional OKF Bundles & Verified Extraction Guide](./docs/databricks_okf_and_verified_extraction_guide.md)** — `WarehouseCatalogAdapterPort`, local Databricks Unity Catalog benchmark emulation, bidirectional `KBs/Docs/Warehouses <-> OKF` workflows, `QuoteProvenanceVerifier`, `kg_held_facts`, `SourceLocator`, and universal exports.
 * **[Production with Claude on Amazon Bedrock](./docs/bedrock_production.md)** - settings, data residency, IAM, failures, quota and cost.

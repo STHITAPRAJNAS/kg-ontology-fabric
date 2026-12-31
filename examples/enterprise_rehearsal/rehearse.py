@@ -708,6 +708,11 @@ async def _agent(who: str, question: str, http: httpx.AsyncClient) -> tuple[str,
         return said[-1].get("content", ""), 5
 
 
+def _holds(text: str, word: str) -> bool:
+    """A number must stand alone: 25 is not in 1.25. A name may follow a dot, as in sales.product_returns."""
+    return bool(re.search(rf"{'(?<![0-9,.])' if word[:1].isdigit() else ''}{re.escape(word)}(?!\d)", text))
+
+
 async def s18() -> None:
     """Agents with the model."""
     url = os.environ.get("REHEARSAL_OLLAMA_URL", "http://127.0.0.1:11434").replace("host.docker.internal", "127.0.0.1")
@@ -718,7 +723,7 @@ async def s18() -> None:
             t = time.monotonic()
             answer, calls = await _agent(who, question, http)
             low = answer.lower()
-            ok = all(any(re.search(rf"(?<![\d,.]){re.escape(w.lower())}(?!\d)", low) for w in g) for g in groups)
+            ok = all(any(_holds(low, w.lower()) for w in g) for g in groups)
             right += ok
             log.append({"who": who, "question": question, "answer": answer, "right": ok, "calls": calls, "seconds": round(time.monotonic() - t)})
             print("   ", "ok  " if ok else "MISS", question, "->", answer[:200].replace("\n", " "), flush=True)

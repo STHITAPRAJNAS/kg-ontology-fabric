@@ -1,0 +1,96 @@
+{
+ "17": {
+  "checks": {
+   "the graph for somebody without groups (for reading, no limit)": {
+    "ok": true,
+    "size": 18229
+   },
+   "there are definitions": {
+    "ok": true,
+    "definitions": 5,
+    "titles": [
+     "Return Policy",
+     "Price match",
+     "Return policy",
+     "Payment terminal runbook",
+     "Store handbook: online orders"
+    ]
+   },
+   "facts of the graph reach a question": {
+    "ok": true,
+    "facts": [
+     "cart-api REQUIRES stock-service",
+     "order-service REQUIRES stock-service",
+     "Warehouse Tools RESPONSIBLE_FOR stock-service"
+    ]
+   },
+   "nobody gets what they may not see (with the graph)": {
+    "ok": true,
+    "looked_at": 350,
+    "leaks": []
+   },
+   "those who may see it find it (with the graph)": {
+    "ok": true,
+    "missed": []
+   },
+   "every route answers (with the graph)": {
+    "ok": true,
+    "broken": []
+   }
+  },
+  "ok": true,
+  "at": "2026-12-31 05:27:52"
+ },
+ "3": {
+  "checks": {
+   "the answer is in the package": {
+    "ok": true,
+    "percent": 92.9,
+    "limit": 90,
+    "questions": 42,
+    "median_ms": 499,
+    "missed": [
+     "How long is the warranty of the Lumen desk lamp? -> 18 months",
+     "Which table holds the reasons why customers sent products back? -> table product_returns",
+     "Where do I find the units on hand for each store? -> table stock_levels"
+    ]
+   }
+  },
+  "ok": true,
+  "at": "2026-12-31 05:28:15"
+ },
+ "4": {
+  "checks": {
+   "right documents among the first five": {
+    "ok": true,
+    "percent": 71.5,
+    "limit": 65,
+    "in_the_package": 83.0,
+    "questions": 80,
+    "median_ms": 601
+   }
+  },
+  "ok": true,
+  "at": "2026-12-31 05:29:07"
+ },
+ "12": {
+  "checks": {
+   "fewer than 0.1% errors": {
+    "ok": true,
+    "questions": 615,
+    "lost": 0,
+    "errors": {},
+    "median_ms": 4937,
+    "p95_ms": 12202,
+    "slowest_ms": 20211
+   },
+   "95% within 3 seconds": {
+    "ok": false,
+    "p95_ms": 12202,
+    "median_ms": 4937
+   }
+  },
+  "ok": false,
+  "at": "2026-12-31 05:31:13"
+ }
+}

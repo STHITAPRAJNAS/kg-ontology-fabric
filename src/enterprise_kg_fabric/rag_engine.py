@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -349,6 +348,21 @@ class EnterpriseHybridGraphRAGEngine:
             resp.fallback_reason = concept_flow.NO_CONCEPT
         return await self._finish(request, resp, allow_llm_calls, t0)
 
+    async def _entities_in_question(self, request: GraphRAGQueryRequest) -> list[KGEntityNode]:
+        """What the question names, among what this caller may see. A table is also found by the last part of its name."""
+        kw: dict[str, Any] = {} if request.domain_filter is None else {"domain_filter": request.domain_filter}
+        q_lower = request.query.lower()
+        out: dict[str, KGEntityNode] = {}
+        for ent in await self.graph_store.search_entities_indexed(
+            tenant_id=request.tenant_id, query=request.query, limit=12, include_quarantined=request.include_quarantined_overflow,
+            caller_acl_groups=request.caller_acl_groups, **kw,
+        ):
+            names = [ent.canonical_name, *ent.aliases]
+            names += [tail for n in names if "." in n and len(tail := n.rsplit(".", 1)[-1]) >= 4]
+            if any(n.lower() in q_lower for n in names if len(n) >= 3):
+                out.setdefault(ent.entity_id, ent)
+        return list(out.values())
+
     async def query_related(
         self, request: GraphRAGQueryRequest, tbox: EnterpriseCompiledTBox, concepts: Sequence[ConceptRecord]
     ) -> GraphRAGQueryResponse:
@@ -545,6 +559,18 @@ class EnterpriseHybridGraphRAGEngine:
                 if (request.synthesize_with_llm and allow_llm_calls and chunk_contexts)
                 else det_fast
             )
+            # No word of the question asked for relations, but it may name something that the graph knows
+            seeds = [
+                e for e in await self._entities_in_question(request)
+                if concept_flow.named_seed_surfaces(request.query, [e.canonical_name, *e.aliases], ())
+            ]
+            facts: list[Any] = []
+            if seeds:
+                facts, _ = await self.graph_store.expand_k_hop_subgraph(
+                    tenant_id=request.tenant_id, seed_entity_ids=[e.entity_id for e in seeds], max_hops=1,
+                    include_quarantined=request.include_quarantined_overflow, as_of_iso=request.as_of_iso,
+                    caller_acl_groups=request.caller_acl_groups,
+                )
             return GraphRAGQueryResponse(
                 query=request.query,
                 tenant_id=request.tenant_id,
@@ -553,6 +579,8 @@ class EnterpriseHybridGraphRAGEngine:
                 route_explanation=route_exp,
                 synthesized_answer=fast_ans,
                 generated_opencypher_query="-- Skipped via AdaptiveQueryRouter (FACTUAL_VECTOR)",
+                seed_entities_matched=[e.canonical_name for e in seeds],
+                graph_facts=facts,
                 chunk_contexts=chunk_contexts,
                 provenance_kbs_contributing=sorted({c.kb_id for c in chunk_contexts}),
                 retrieval_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -560,36 +588,12 @@ class EnterpriseHybridGraphRAGEngine:
 
         # Path 3: Indexed Seed Entity Discovery (zero full-tenant graph scan!)
         q_lower = request.query.lower()
-        q_tokens = set(re.findall(r"[a-z0-9_\-\.]+", q_lower))
-        seed_entity_ids: list[str] = []
-        seed_entities: list[KGEntityNode] = []
-
         # 3a. Indexed lexical / alias lookup in graph store (Neo4j index / InMemory)
         search_kw: dict[str, Any] = {}
         if request.domain_filter is not None:
             search_kw["domain_filter"] = request.domain_filter
-        indexed_matches = await self.graph_store.search_entities_indexed(
-            tenant_id=request.tenant_id,
-            query=request.query,
-            limit=12,
-            include_quarantined=request.include_quarantined_overflow,
-            caller_acl_groups=request.caller_acl_groups,
-            **search_kw,
-        )
-        for ent in indexed_matches:
-            names_to_check = [ent.canonical_name] + list(ent.aliases)
-            # Also match unqualified table/column tails for dotted warehouse FQNs (e.g. prod.payments.ledger_txns -> ledger_txns)
-            expanded_names: list[str] = []
-            for n in names_to_check:
-                expanded_names.append(n)
-                if "." in n:
-                    tail = n.rsplit(".", 1)[-1]
-                    if len(tail) >= 4:
-                        expanded_names.append(tail)
-            if any(n.lower() in q_lower or n.lower() in q_tokens for n in expanded_names if len(n) >= 3):
-                if ent.entity_id not in seed_entity_ids:
-                    seed_entity_ids.append(ent.entity_id)
-                    seed_entities.append(ent)
+        seed_entities = await self._entities_in_question(request)
+        seed_entity_ids = [e.entity_id for e in seed_entities]
 
         # A concept and its graph entity may be written differently ("Settlement Engine", "settlement-engine")
         for concept in concept_seeds:
