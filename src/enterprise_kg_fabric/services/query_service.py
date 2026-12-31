@@ -8,6 +8,7 @@ import os
 import random
 import re
 import time
+import uuid
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -127,6 +128,8 @@ class GraphQueryAndRetrievalService:
         self.cluster_cache_ttl_sec = max(
             10.0, float(os.getenv("KG_FABRIC_CLUSTER_CACHE_TTL_SEC", "3600"))
         )
+        self.topics_check_sec = float(os.getenv("KG_FABRIC_TOPICS_CHECK_SEC", "5"))
+        self._topics_version: dict[str, tuple[float, str | None]] = {}
         self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any], set[str]]] = {}
         self._profile_cache: dict[str, tuple[float, dict[str, list[KBProfile]]]] = {}
         self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "16"))
@@ -224,6 +227,23 @@ class GraphQueryAndRetrievalService:
             self._cluster_cache.pop(tenant_id, None)
             self._profile_cache.pop(tenant_id, None)
 
+    async def topics_changed(self, tenant_id: str) -> None:
+        """Forget the topics in memory, here and (through a mark in the database) on every other server."""
+        version = uuid.uuid4().hex
+        await self.vector_store.set_legacy_sync_cursor(f"__topics__::{tenant_id}", version)
+        self._topics_version[tenant_id] = (time.monotonic(), version)
+        self.invalidate_cluster_cache(tenant_id)
+
+    async def _drop_old_topics(self, tenant_id: str) -> None:
+        for tid in dict.fromkeys((tenant_id, SHARED_TENANT_ID)):
+            checked, known = self._topics_version.get(tid, (None, None))
+            if checked is not None and time.monotonic() - checked < self.topics_check_sec:
+                continue
+            version = await self.vector_store.get_legacy_sync_cursor(f"__topics__::{tid}")
+            self._topics_version[tid] = (time.monotonic(), version)
+            if checked is not None and version != known:
+                self.invalidate_cluster_cache(tid)
+
     def evict_tenant_telemetry(self, tenant_id: str) -> None:
         self._last_quality_scores.pop(tenant_id, None)
         self.invalidate_cluster_cache(tenant_id)
@@ -256,7 +276,7 @@ class GraphQueryAndRetrievalService:
                 await self.graph_store.replace_chunk_clusters(tenant_id, kb_id, recs)
                 # Counted under the old permissions. The next cluster update counts again, topics decide until then
                 await self.vector_store.replace_kb_profiles(tenant_id, kb_id, [])
-        self.invalidate_cluster_cache(tenant_id)
+        await self.topics_changed(tenant_id)
 
     # -------------------------------------------------------------------------
     # Adaptive Hybrid GraphRAG, Router Evaluation & Answerability
@@ -590,7 +610,7 @@ class GraphQueryAndRetrievalService:
 
         for kb_id, records in built.items():
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, records)
-        self.invalidate_cluster_cache(safe_tenant)
+        await self.topics_changed(safe_tenant)
         if safe_tenant != SHARED_TENANT_ID and not kb_ids:
             shared_clusters = await self.graph_store.list_chunk_clusters(
                 SHARED_TENANT_ID, include_shared=False
@@ -728,7 +748,7 @@ class GraphQueryAndRetrievalService:
             report.kbs_clustered += 1
             report.chunks_clustered += total
             report.per_kb[kb.kb_id] = {"chunks": total, "added": added, "removed": removed}
-        self.invalidate_cluster_cache(safe_tenant)
+        await self.topics_changed(safe_tenant)
         report.seconds_total = round(time.perf_counter() - t_all, 2)
         return report
 
@@ -766,6 +786,7 @@ class GraphQueryAndRetrievalService:
         return rep.chunks_clustered
 
     async def _load_profiles(self, tenant_id: str) -> dict[str, list[KBProfile]]:
+        await self._drop_old_topics(tenant_id)
         cached = self._profile_cache.get(tenant_id)
         if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
             return cached[1]
@@ -778,6 +799,17 @@ class GraphQueryAndRetrievalService:
     async def _word_counts(self, tenant_id: str, query: str, caller_acl_groups: list[str] | None = None) -> WordCounts | None:
         profiles = await self._load_profiles(tenant_id)
         return count_words(query, (p for ps in profiles.values() for p in ps if _is_acl_allowed(p.acl_groups, caller_acl_groups)))
+
+    @staticmethod
+    def _same_size(q: Any, matrix: Any, model_id: str) -> bool:
+        """A table registered with the wrong model must not stop the search in all others."""
+        if matrix.shape[1] == len(q):
+            return True
+        logger.warning(
+            "Topic groups of model '%s' have vectors of %d numbers, but the model makes %d: they are left out. "
+            "Check the registration of these KBs.", model_id, matrix.shape[1], len(q),
+        )
+        return False
 
     async def _match_kbs(
         self, tenant_id: str, query: str, caller_acl_groups: list[str] | None, among: set[str] | None = None
@@ -792,6 +824,8 @@ class GraphQueryAndRetrievalService:
         labels: dict[str, str] = {}
         for (model_id, dim), (idxs, matrix) in groups.items():
             q = normalize_rows([await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)])[0]
+            if not self._same_size(q, matrix, model_id):
+                continue
             order: list[str] = []
             for j in np.argsort(-(matrix @ q)):
                 c = clusters[idxs[int(j)]]
@@ -816,8 +850,7 @@ class GraphQueryAndRetrievalService:
         limit = self.fanout_max_kbs
         if limit <= 0 or len(kbs) <= limit:
             return kbs
-        await self._load_chunk_clusters(tenant_id)
-        clustered = self._cluster_cache[tenant_id][3]
+        clustered = {c.kb_id for c in (await self._load_chunk_clusters(tenant_id))[0]}
         candidates = {kb.kb_id for kb in kbs if kb.kb_id in clustered}
         rankings, _, _ = await self._match_kbs(tenant_id, query, caller_acl_groups, candidates)
         fused = fuse_ranks((r, 1.0) for r in rankings)
@@ -844,6 +877,7 @@ class GraphQueryAndRetrievalService:
     async def _load_chunk_clusters(
         self, tenant_id: str
     ) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:
+        await self._drop_old_topics(tenant_id)
         cached = self._cluster_cache.get(tenant_id)
         if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
             return cached[1], cached[2]
@@ -1005,6 +1039,8 @@ class GraphQueryAndRetrievalService:
             q = normalize_rows(
                 [await run_blocking(self.model_router.embed_query_for_model, query, model_id, dim)]
             )[0]
+            if not self._same_size(q, matrix, model_id):
+                continue
             sims = (matrix @ q).tolist()
             order = sorted(range(len(idxs)), key=lambda j: -sims[j])
             scored.extend((rank / len(idxs), sims[j], idxs[j]) for rank, j in enumerate(order))

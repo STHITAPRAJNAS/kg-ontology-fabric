@@ -6,6 +6,7 @@ x-app: &app
   mem_limit: 2500m
   volumes:
     - work:/work:ro
+    - ${REHEARSAL_SRC:-code}:/app/src:ro  # REHEARSAL_SRC=../../src runs the code of this folder without a new image
   environment: &env
     PGVECTOR_DSN: postgresql://kg_app:app-secret-value@app-db:5432/kg
     GRAPH_BACKEND: neo4j
@@ -69,7 +70,8 @@ services:
     image: kg-fabric:rehearsal
     user: root
     command: [python, /rehearsal/prepare.py]
-    volumes: ["work:/work"]
+    volumes: ["work:/work", ".:/rehearsal:ro"]
+    healthcheck: {disable: true}
     environment:
       APP_ADMIN_DSN: postgresql://postgres:app-admin-secret@app-db:5432/kg
       TEAMS_ADMIN_DSN: postgresql://postgres:teams-admin-secret@teams-db:5432/postgres
@@ -84,7 +86,7 @@ services:
   saas:  # the simulated Confluence and Databricks
     image: kg-fabric:rehearsal
     command: [python, /rehearsal/fake_servers.py, /work, "9443"]
-    volumes: ["work:/work:ro"]
+    volumes: ["work:/work:ro", ".:/rehearsal:ro", "../../tests:/app/tests:ro"]
     networks: {default: {aliases: [saas.brightcart.test]}}
     ports: ["127.0.0.1:18443:9443"]
     healthcheck: {disable: true}
@@ -117,3 +119,4 @@ volumes:
   teams-data:
   graph-data:
   work:
+  code:

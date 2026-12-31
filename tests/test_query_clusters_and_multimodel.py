@@ -413,6 +413,39 @@ async def test_queries_are_routed_to_the_best_matching_kbs_and_unclustered_kbs_s
     assert len(await svc._route_existing_kbs("t_route", "settlement ledger", kbs)) == 3
 
 
+async def test_other_servers_notice_new_topics_and_new_permissions() -> None:
+    """Topics are built by a worker process. A query server that has them in memory must not use old ones."""
+    pytest.importorskip("numpy")
+    from enterprise_kg_fabric import EnterpriseKGOntologyService, RawDocumentInput
+
+    def docs(kb: str) -> list[RawDocumentInput]:
+        return [RawDocumentInput(doc_id=f"{kb}{i}", kb_id=kb, tenant_id="t", domain_tag="x", title="", content=f"payment router note {i} of {kb}.") for i in range(6)]
+
+    worker = EnterpriseKGOntologyService(min_kb_support_for_approval=1, min_chunk_support_for_approval=1)
+    server = EnterpriseKGOntologyService(vector_store=worker.vector_store, graph_store=worker.graph_store)
+    server.query.topics_check_sec = 0.0
+
+    async def seen(groups: list[str]) -> set[str]:
+        return {c["kb_id"] for c in await server.search_chunk_clusters("t", "payment router", caller_acl_groups=groups)}
+
+    await worker.ingest_raw_documents(docs("a"))
+    await worker.rebuild_chunk_clusters("t", target_cluster_size=5)
+    assert await seen(["public"]) == {"a"} and set(await server.query._load_profiles("t")) == {"a"}
+    kept = server.query._cluster_cache["t"]
+    assert await seen(["public"]) == {"a"} and server.query._cluster_cache["t"] is kept, "without a change nothing is read again"
+
+    await worker.ingest_raw_documents(docs("b"))
+    await worker.rebuild_chunk_clusters("t", target_cluster_size=5)
+    assert await seen(["public"]) == {"a", "b"} and set(await server.query._load_profiles("t")) == {"a", "b"}
+
+    ids = [i for c in await worker.graph_store.list_chunk_clusters("t", kb_ids=["a"]) for i in c.member_chunk_ids]
+    await worker.query.resync_cluster_acls("t", set(ids), {i: ["board"] for i in ids})
+    assert await seen(["public"]) == {"b"}, "a topic that became restricted is hidden on every server"
+
+    await worker.unregister_kb("t", "b")
+    assert await seen(["public", "board"]) == {"a"}
+
+
 def test_hits_from_different_embedding_models_are_ranked_in_one_space() -> None:
     """A model's raw distances must not decide the order across models; the common-space score does."""
     from enterprise_kg_fabric.adapters.pgvector_store import rank_hits_across_models
@@ -428,6 +461,29 @@ def test_hits_from_different_embedding_models_are_ranked_in_one_space() -> None:
     merged = rank_hits_across_models(two, {"a1": 0.81, "a2": 0.35, "b1": 0.40, "b2": 0.77})
     assert [cid for cid, _ in sorted(merged.items(), key=lambda kv: kv[1])] == ["a1", "b2", "b1", "a2", "a3"]
     assert merged["a3"] > 4, "a hit that was not re-scored stays behind every re-scored hit"
+
+
+def test_only_the_best_hits_of_foreign_models_are_embedded_for_a_query() -> None:
+    """The fabric's own model needs no new embedding; a foreign one only for its best hits, and once per text."""
+    from enterprise_kg_fabric.adapters.pgvector_store import PostgresPgVectorStoreAdapter, scores_in_common_space
+
+    by_model = {"own": [(0.1 * n, f"o{n}") for n in range(1, 6)], "other": [(0.01 * n, f"x{n}") for n in range(1, 60)]}
+    known, missing = scores_in_common_space(by_model, {"own"}, 4, 3)
+    assert {k: round(v, 2) for k, v in known.items()} == {"o1": 0.9, "o2": 0.8, "o3": 0.7, "o4": 0.6}
+    assert missing == ["x1", "x2", "x3"]
+    assert scores_in_common_space(by_model, set(), 4, 1) == ({}, ["o1", "x1"])
+
+    class Counting:
+        texts: list[str] = []
+
+        def embed_batch(self, texts: list[str], dim: int) -> list[list[float]]:
+            self.texts += texts
+            return [[float(len(t)), 1.0] for t in texts]
+
+    store = PostgresPgVectorStoreAdapter(dsn="postgresql://unused", embedding_provider=Counting(), canonical_dim=2)  # type: ignore[arg-type]
+    assert [list(v) for v in store._passage_vectors(["a", "bbb", "a"], 2)] == [[1.0, 1.0], [3.0, 1.0], [1.0, 1.0]]
+    assert [list(v) for v in store._passage_vectors(["bbb", "cc"], 2)] == [[3.0, 1.0], [2.0, 1.0]]
+    assert Counting.texts == ["a", "bbb", "cc"]
 
 
 def test_query_embedding_runs_off_the_event_loop() -> None:

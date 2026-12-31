@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi import FastAPI, Request, Response
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), "/app/tests", str(HERE.parents[1] / "tests")] if len(HERE.parents) > 1 else [str(HERE), "/app/tests"]
@@ -47,7 +48,6 @@ def make_certificates(folder: Path) -> None:
 
 def build_app() -> Any:
     from company import DDL, LAKE_CLIENT, LAKE_SECRET, PEOPLE, WIKI, WIKI_TOKEN, WIKI_USER
-    from fastapi import FastAPI, Request, Response
     from test_content_sources import Cloud
 
     from enterprise_kg_fabric.adapters.warehouse_adapters import build_unity_catalog_benchmark_asgi_app, ddl_to_unity_catalog_tables

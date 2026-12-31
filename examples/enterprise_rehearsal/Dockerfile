@@ -8,6 +8,4 @@ RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/wh
  && pip install --no-cache-dir "sentence-transformers>=3.0.0" pytest cryptography \
  && python -c "from sentence_transformers import SentenceTransformer as S; [S(m) for m in ('BAAI/bge-small-en-v1.5', 'sentence-transformers/all-MiniLM-L6-v2')]" \
  && chmod -R a+rX /models
-COPY tests /app/tests
-COPY examples/enterprise_rehearsal /rehearsal
 USER kgfabric

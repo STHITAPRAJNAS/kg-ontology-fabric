@@ -544,7 +544,7 @@ class GraphIngestionAndBuildService:
         if await self.graph_store.list_chunk_clusters(safe_tenant, kb_ids=[kb_id]):
             await self.graph_store.replace_chunk_clusters(safe_tenant, kb_id, [])
         if self._clusters is not None:
-            self._clusters.invalidate_cluster_cache(safe_tenant)
+            await self._clusters.topics_changed(safe_tenant)
         if self._concepts_service is not None:
             await self._concepts_service.delete_bundle_concepts(safe_tenant, lambda c: any(s.kb_id == kb_id for s in c.sources))
             await self._concepts_service.reconcile_concept_sources_and_acls(safe_tenant)

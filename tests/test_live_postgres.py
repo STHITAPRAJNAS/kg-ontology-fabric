@@ -339,6 +339,52 @@ async def test_words_of_the_question_count_in_a_source_table_that_has_vectors_on
         await adm.close()
         store.source_keyword_pool = 0
         assert "p15" not in await pages(["public"])
+        # the only two pages this group may see are far behind the hits whose rights are read first
+        adm = await db.admin()
+        await adm.execute("UPDATE unified_rag_chunks SET acl_groups = '[\"board\"]' WHERE metadata->>'page_id' NOT IN ('p17', 'p19')")
+        await adm.close()
+        assert await pages(["public"], top_k=2) == ["p17", "p19"]
+
+
+@pytest.mark.asyncio
+async def test_a_table_with_vectors_of_another_size_is_refused_and_cannot_stop_the_others() -> None:
+    """One wrong registration used to end every question of the tenant with an error."""
+    from enterprise_kg_fabric.models import ChunkSearchRequest, KBSourceType, VectorKBRegistration
+
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        adm = await db.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        for table, dim in (("good", 64), ("wrong", 32)):
+            await adm.execute(f"CREATE TABLE {table} (chunk_id TEXT PRIMARY KEY, content TEXT, metadata JSONB, embedding vector({dim}), doc_id TEXT)")
+            for i in range(12):
+                text = f"Payment router note {i} of {table}."
+                vec = "[" + ",".join(f"{x:.6f}" for x in emb.embed_text(text, dim)) + "]"
+                await adm.execute(f"INSERT INTO {table} VALUES ($1, $2, '{{\"acl_groups\": [\"public\"]}}', $3::vector)", f"{table}{i}", text, vec)
+        await adm.execute("INSERT INTO good VALUES ('empty', NULL, '{\"acl_groups\": [\"public\"]}', NULL)")
+        await adm.close()
+        store = await db.app_store(allowed_legacy_tables=["public.good", "public.wrong"])
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        for table in ("good", "wrong"):
+            await svc.register_vector_kb(
+                VectorKBRegistration(kb_id=table, tenant_id="t1", domain_tag="x", source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name=table, embedding_dim=64, embedding_model_id="hash")
+            )
+        rep = await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+        assert set(rep.failed_kbs) == {"wrong"} and "32" in rep.failed_kbs["wrong"] and "64" in rep.failed_kbs["wrong"], rep
+        adm = await db.admin()
+        assert await adm.fetchval("SELECT count(*) FROM unified_rag_chunks") == 12, "a row without text is no passage"
+        await adm.close()
+
+        # topic groups of such a table, stored by an older version, are left out
+        await svc.rebuild_chunk_clusters("t1", target_cluster_size=5)
+        clusters, _ = await svc.query._load_chunk_clusters("t1")
+        old = clusters[0].model_copy(update={"kb_id": "wrong", "cluster_id": "old", "centroid": clusters[0].centroid[:32], "embedding_dim": 32})
+        svc.query._prime_cluster_cache("t1", [*clusters, old])
+        svc.fanout_max_kbs = 1
+        svc.query.model_router.embed_query_for_model = lambda text, model_id, dim: emb.embed_text(text)  # type: ignore[method-assign]
+        hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="payment router", caller_acl_groups=["public"], top_k=3))
+        assert {h.kb_id for h in hits} == {"good"}
+        assert {c["kb_id"] for c in await svc.search_chunk_clusters("t1", "payment router")} == {"good"}
 
 
 @pytest.mark.asyncio

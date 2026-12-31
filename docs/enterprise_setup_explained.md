@@ -52,7 +52,7 @@ flowchart LR
 
 ## Connect each kind
 
-Secrets are never sent in these calls. The app stores the *name* of an environment variable that starts with `KG_FABRIC_CONN_`. All calls need a token (left out here).
+Secrets are never sent in these calls. The app stores the *name* of an environment variable that starts with `KG_FABRIC_CONN_`. All calls need a token (left out here): connecting a system needs a platform administrator, syncing it a person with the role `writer`.
 
 ### 1. Existing vector tables
 

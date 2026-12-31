@@ -339,6 +339,8 @@ class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
             self._model = SentenceTransformer(self.model_name)
             if str(getattr(self._model, "device", "")).startswith("cuda"):
                 self._model.half()  # over twice as fast on a graphics card, with practically the same vectors
+            else:
+                self.batch_size = min(self.batch_size, 16)  # no slower on a CPU; 128 long texts need over 1 GB
         return self._model
 
     def embed_text(self, text: str, dim: int | None = None) -> list[float]:

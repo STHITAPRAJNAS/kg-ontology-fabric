@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from array import array
 import fnmatch
 import hashlib
 import json
@@ -3214,6 +3215,19 @@ def rank_hits_across_models(
     return rank
 
 
+def scores_in_common_space(
+    by_model: dict[Any, list[tuple[float, str]]], own_models: set[Any], per_model: int, per_foreign_model: int
+) -> tuple[dict[str, float], list[str]]:
+    """
+    What is needed to rank hits of several embedding models together: the scores already known, and the
+    chunk ids whose text must still be embedded. A model that is the fabric's own has distances in the
+    common space already. Only the best hits of the others are embedded: that is the slow part of a query.
+    """
+    known = {cid: 1.0 - dist for m in own_models & set(by_model) for dist, cid in sorted(by_model[m])[:per_model]}
+    missing = [cid for m, hits in by_model.items() if m not in own_models for _, cid in sorted(hits)[:per_foreign_model]]
+    return known, missing
+
+
 def _is_reference(metadata: dict[str, Any] | None) -> bool:
     return bool(metadata) and metadata.get("storage") == "reference"
 
@@ -3246,6 +3260,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             raise ValueError("existing_kb_storage must be 'reference' or 'copy'.")
         self.dsn = dsn
         self.embedding_provider = embedding_provider
+        # Best hits per foreign embedding model that are embedded again to rank them with the others
+        self.rescore_per_model = max(1, int(os.getenv("KG_FABRIC_RESCORE_PER_MODEL", "20")))
+        self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
         self.canonical_dim = canonical_dim
         self.auto_init_schema = auto_init_schema
         self.model_router = model_router or FederatedEmbeddingModelRouter(embedding_provider)
@@ -4521,6 +4538,15 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         "(node_id, text, metadata_). Register it with column_mapping={'layout': 'llamaindex'} "
                         "instead of switching silently."
                     )
+            sample = await conn.fetchval(
+                f'SELECT "{cm.embedding_column}"::text FROM {schema_q}.{table_q} WHERE "{cm.embedding_column}" IS NOT NULL LIMIT 1'
+            )
+            if sample and (size := str(sample).count(",") + 1) != registration.embedding_dim:
+                raise ValueError(
+                    f"The vectors in '{registration.schema_name}.{registration.table_name}' have {size} numbers, but the KB "
+                    f"is registered with embedding_dim={registration.embedding_dim} (model '{registration.embedding_model_id}'). "
+                    "Register it again with the model that made these vectors."
+                )
             if cm.updated_at_column:
                 has_upd_col = cm.updated_at_column in src_cols
             if has_upd_col:
@@ -4544,6 +4570,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         skipped = 0
         valid_rows: list[tuple[Any, str, dict[str, Any], list[str]]] = []
         for r in rows:
+            if not str(r["txt"] or "").strip():
+                continue
             raw_meta = self._parse_json_safe(r["meta"]) if r["meta"] else None
             meta_dict = raw_meta if isinstance(raw_meta, dict) else None
             row_map = {"did": r["did"], cm.id_column: r["cid"]}
@@ -6533,29 +6561,43 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     )
                     for o in outs
                 ]
-                native_cids = [
-                    f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}"
+                hits_of = [
+                    [f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}" for lr in o[1]]
                     for o in leg_outcomes
                     if not isinstance(o, BaseException)
-                    for lr in o[1]
                 ]
-                async with self._scoped_conn(tenant_id) as pconn:
-                    pointers = {
-                        r["chunk_id"]: r
-                        for r in await pconn.fetch(
+                pointers: dict[str, Any] = {}
+                pointer_acls: dict[str, Any] = {}
+                # The rights of the nearest hits first, and of the others only where too few of these are
+                # visible: reading them for every hit took most of the time of a question on many KBs
+                first_part = 2 * per_kb
+                for part in (0, 1):
+                    wanted = [
+                        cid
+                        for cids in hits_of
+                        for cid in (
+                            cids[:first_part]
+                            if part == 0
+                            else cids[first_part:] if sum(c in pointer_acls for c in cids[:first_part]) < per_kb else []
+                        )
+                    ]
+                    if not wanted:
+                        continue
+                    async with self._scoped_conn(tenant_id) as pconn:
+                        found = await pconn.fetch(
                             "SELECT chunk_id, acl_groups, doc_id, metadata->>'page_id' AS page_id, "
                             "metadata->>'title' AS title, metadata->>'url' AS url FROM unified_rag_chunks "
                             "WHERE tenant_id = ANY($1::text[]) AND chunk_id = ANY($2::text[])",
                             tids,
-                            native_cids,
+                            wanted,
                         )
-                    }
-                pointer_acls = {}
-                for cid, ptr in pointers.items():
-                    groups = self._parse_json_safe(ptr["acl_groups"]) or ["public"]
-                    held = {str(g).lower() for g in groups}
-                    if caller_acls is None or "public" in held or caller_acls & held:
-                        pointer_acls[cid] = groups
+                    for ptr in found:
+                        cid = ptr["chunk_id"]
+                        pointers[cid] = ptr
+                        groups = self._parse_json_safe(ptr["acl_groups"]) or ["public"]
+                        held = {str(g).lower() for g in groups}
+                        if caller_acls is None or "public" in held or caller_acls & held:
+                            pointer_acls[cid] = groups
                 if caller_acls is not None:
                     # So many near hits were hidden that visible ones may have been cut off:
                     # search those KBs again exactly, among permitted rows only
@@ -6627,26 +6669,32 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         if not isinstance(o, BaseException)
                         for lr in o[1]
                     }
+                    own_models = {
+                        m for m, vec in group_vecs.items()
+                        if len(vec) == len(query_embedding) and cosine_similarity(query_embedding, vec) > 0.9999
+                    }
+                    known_scores, missing = scores_in_common_space(
+                        by_model, own_models, top_k, min(top_k, self.rescore_per_model)
+                    )
                     shortlist = [
                         RetrievedChunkContext(
                             chunk_id=cid, kb_id=kb_of[cid].kb_id, domain_tag=kb_of[cid].domain_tag,
                             doc_id="", text="", rrf_score=0.0,
                         )
-                        for hits in by_model.values()
-                        for _, cid in sorted(hits)[:top_k]
+                        for cid in missing
                         if cid in pointer_acls
                     ]
                     await self._resolve_reference_text(shortlist, tenant_id=tenant_id, kbs=kbs)
                     shortlist = [c for c in shortlist if c.text]
                     if shortlist:
                         vecs = await run_blocking(
-                            self.embedding_provider.embed_batch, [c.text for c in shortlist], len(query_embedding)
+                            self._passage_vectors, [c.text for c in shortlist], len(query_embedding)
                         )
                         common_text.update({c.chunk_id: c.text for c in shortlist})
-                        model_rank = rank_hits_across_models(
-                            by_model,
-                            {c.chunk_id: cosine_similarity(query_embedding, v) for c, v in zip(shortlist, vecs)},
+                        known_scores.update(
+                            {c.chunk_id: cosine_similarity(query_embedding, v) for c, v in zip(shortlist, vecs)}
                         )
+                        model_rank = rank_hits_across_models(by_model, known_scores)
                 for outcome in leg_outcomes:
                     if isinstance(outcome, BaseException):
                         continue
@@ -6687,6 +6735,19 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 await self._resolve_reference_text(results, tenant_id=tenant_id, kbs=kbs)
 
         return results if spread else _spread_documents(results, top_k)
+
+    def _passage_vectors(self, texts: list[str], dim: int) -> list[Any]:
+        """Vectors of passages from tables of other embedding models; popular passages are embedded once."""
+        keys = [(dim, hashlib.sha256(t.encode("utf-8", "replace")).digest()) for t in texts]
+        have = {k: self._passage_vector_cache[k] for k in keys if k in self._passage_vector_cache}
+        new = {k: t for k, t in zip(keys, texts) if k not in have}
+        if new:
+            for k, vec in zip(new, self.embedding_provider.embed_batch(list(new.values()), dim)):
+                have[k] = array("f", vec)
+            if len(self._passage_vector_cache) + len(new) > 20_000:
+                self._passage_vector_cache.clear()
+            self._passage_vector_cache.update({k: have[k] for k in new})
+        return [have[k] for k in keys]
 
     async def search_similar_entities(
         self,

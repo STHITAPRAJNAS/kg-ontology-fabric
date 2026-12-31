@@ -268,14 +268,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.role:
             os.environ["KG_FABRIC_SERVICE_ROLE"] = args.role
 
+        import inspect
+
         import uvicorn
 
+        # A process that does not answer its parent is replaced, with every request it holds. The default of
+        # 5 seconds is too short for a machine that is busy or short of memory.
+        hang = {"timeout_worker_healthcheck": int(os.getenv("KG_FABRIC_WORKER_HANG_SEC", "60"))}
         uvicorn.run(
             "enterprise_kg_fabric.api:create_kg_fabric_app_from_env",
             factory=True,
             host=args.host,
             port=args.port,
             workers=args.workers,
+            **(hang if set(hang) <= set(inspect.signature(uvicorn.run).parameters) else {}),
         )
         return 0
 

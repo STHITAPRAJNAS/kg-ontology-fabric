@@ -1096,7 +1096,9 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
             from neo4j import AsyncGraphDatabase
 
             self._driver = AsyncGraphDatabase.driver(
-                self.uri, auth=(self.username, self.password)
+                self.uri, auth=(self.username, self.password),
+                # A new graph has no labels yet. Neo4j says so for every name of every query, a page of log each time
+                notifications_disabled_categories=["UNRECOGNIZED"],
             )
         return self._driver
 

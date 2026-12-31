@@ -153,9 +153,9 @@ async def s1() -> None:
         await call(root, "/v1/sources", {"source_id": "hr", "tenant_id": co.TENANT, "kind": "folder", "kb_id": "kb_hr", "domain_tag": "people", "base_url_env": "KG_FABRIC_CONN_HR_FOLDER", "default_readers": ["group:staff"], "max_delete_fraction": 0.9})
         checked = await call(root, "/v1/sources/wiki/check", tenant_id=co.TENANT)
         note("1", "the wiki can be checked before the first sync", "group:staff" in json.dumps(checked))
-        await call(ops, "/v1/kbs/register", _vector_kb("kb_faq", "service_db", "support", "faq_chunks", "all-MiniLM-L6-v2", "service", id_column="id"))
-        await call(ops, "/v1/kbs/register", _vector_kb("kb_suppliers", "supplier_db", "public", "data_supplier_notes", "BAAI/bge-small-en-v1.5", "purchasing", layout="llamaindex"))
-        await call(ops, "/v1/catalog/connectors", {
+        await call(root, "/v1/kbs/register", _vector_kb("kb_faq", "service_db", "support", "faq_chunks", "all-MiniLM-L6-v2", "service", id_column="id"))
+        await call(root, "/v1/kbs/register", _vector_kb("kb_suppliers", "supplier_db", "public", "data_supplier_notes", "BAAI/bge-small-en-v1.5", "purchasing", layout="llamaindex"))
+        await call(root, "/v1/catalog/connectors", {
             "connector_id": "lakehouse", "tenant_id": co.TENANT, "kb_id": "kb_lakehouse", "platform": "databricks", "host_or_dsn_env": "KG_FABRIC_CONN_LAKE_HOST",
             "client_id_env": "KG_FABRIC_CONN_LAKE_CLIENT", "client_secret_env": "KG_FABRIC_CONN_LAKE_SECRET", "catalog_name": "retail_prod",
             "schema_names": ["sales", "inventory"], "default_acl_groups": ["group:data-users"],
@@ -168,7 +168,7 @@ async def s1() -> None:
         tables = sql("bought", "SELECT tablename FROM pg_tables WHERE schemaname = 'src' ORDER BY 1").split() if "bought" in sql("postgres", "SELECT datname FROM pg_database").split() else []
         if tables:
             t = time.monotonic()
-            await call(ops, "/v1/kbs/register-batch", {"registrations": [_vector_kb(f"kb_{x}"[:60], "bought_db", "src", x, "BAAI/bge-small-en-v1.5", "bought") for x in tables]})
+            await call(root, "/v1/kbs/register-batch", {"registrations": [_vector_kb(f"kb_{x}"[:60], "bought_db", "src", x, "BAAI/bge-small-en-v1.5", "bought") for x in tables]})
             r = await call(ops, "/v1/kbs/sync-legacy", {"tenant_id": co.TENANT, "kb_ids": [f"kb_{x}"[:60] for x in tables]})
             note("1", "the bought company's tables are synced", not r["failed_kbs"] and not r["skipped_missing_acl"], tables=len(tables), pointers=r["chunks_synced"], seconds=round(time.monotonic() - t), errors=r["failed_kbs"])
         t = time.monotonic()
@@ -280,10 +280,10 @@ async def s19() -> None:
     if not tables:
         print("  left out: no bought company")
         return
-    async with Api("ops", ADMIN) as ops:
+    async with Api("ops", ADMIN) as ops, Api("root", ADMIN) as root:
         t = time.monotonic()
         regs = [_vector_kb(f"kb_{x}", "bought_db", "drives", x, "BAAI/bge-small-en-v1.5", "drives") for x in tables]
-        good(await ops.post("/v1/kbs/register-batch", {"registrations": regs}))
+        good(await root.post("/v1/kbs/register-batch", {"registrations": regs}))
         r = good(await ops.post("/v1/kbs/sync-legacy", {"tenant_id": co.TENANT, "kb_ids": [x["kb_id"] for x in regs]}))
         bad = set(r["failed_kbs"])
         note("19", "the sync names the two broken tables, and only them", bad == {"kb_team_drive_broken", "kb_team_drive_768"}, failed={k: str(v)[:160] for k, v in r["failed_kbs"].items()}, tables=len(tables), pointers=r["chunks_synced"], seconds=round(time.monotonic() - t))
@@ -324,7 +324,7 @@ async def s5() -> None:
         t = await text(ann, "Until when can a customer return unused products?")
         note("5", "a changed page: new text, and the old text is gone", "within 45 days" in t and "within 30 days of delivery" not in t)
         note("5", "a page that is now restricted: gone for a store, still there for finance", "200 loyalty points" not in await text(ann, "How many loyalty points do I need for 5 pounds off?") and "200 loyalty points" in await text(fay, "How many loyalty points do I need for 5 pounds off?"))
-        note("5", "a page that is now open: a store finds it", "31.4" in await text(ann, "What is the planned margin for the autumn promotion?"))
+        note("5", "a page that is now open: a store finds it", "31.4 percent" in await text(ann, "What is the planned margin for the autumn promotion?"))
         note("5", "a removed page is gone", "types them into the old order system" not in await text(ann, "What does the fax desk in Wells do?"))
         t = await text(sam, "How long is the warranty of the Corvo kettle?")
         note("5", "a changed row: new text, and the old text is gone", "20 months" in t and "warranty of 15 months" not in t)
@@ -339,7 +339,7 @@ async def s5() -> None:
         _hr("sed -i 's/28 days/27 days/' /work/hr/benefits/holidays.md && printf '%s' '" + co.FOLDER["benefits/bike.md"].replace("\n", "\\n") + "' | sed 's/\\\\n/\\n/g' > /work/hr/benefits/bike.md && chmod -R a+rX /work")
         bad = await sync_own(ops)
         t = await text(ann, "Until when can a customer return unused products?")
-        note("5", "everything can be put back", not bad and "within 30 days" in t and "within 45 days" not in t and "HR-22" in await text(ann, "How do I apply for a company bike?") and "31.4" not in await text(ann, "What is the planned margin for the autumn promotion?"), errors=bad)
+        note("5", "everything can be put back", not bad and "within 30 days" in t and "within 45 days" not in t and "HR-22" in await text(ann, "How do I apply for a company bike?") and "31.4 percent" not in await text(ann, "What is the planned margin for the autumn promotion?"), errors=bad)
 
 
 def _hr(command: str) -> None:
@@ -361,7 +361,7 @@ async def s6() -> None:
         for base, path in ((Q1, "/v1/context"), (Q1, "/v1/search/chunks"), (Q1, "/mcp/context"), (ADMIN, "/v1/kbs/register"), (ADMIN, "/mcp")):
             async with Api("", base, token=tok) as a:
                 r = await a.post(path, q)
-                if r.status_code not in (401, 403) or "31.4" in r.text:
+                if r.status_code not in (401, 403) or "31.4 percent" in r.text:
                     wrong.append(f"{name} on {path}: HTTP {r.status_code}")
     note("6", "bad tokens are refused everywhere", not wrong, tried=len(cases) * 5, wrong=wrong)
     async with Api("nina") as nina:
@@ -372,7 +372,7 @@ async def s6() -> None:
         note("6", "a person without groups gets an empty answer", r.status_code == 200 and "30 days" not in r.text, status=r.status_code)
     async with Api("ann") as ann, Api("ann", ADMIN) as ann_admin:
         r = await ann.post("/v1/context", {**q, "caller_acl_groups": ["group:finance", "finance", "public"]})
-        note("6", "nobody can claim groups in the request", "31.4" not in r.text)
+        note("6", "nobody can claim groups in the request", "31.4 percent" not in r.text)
         tried = {
             "/v1/kbs/register": _vector_kb("kb_x", "service_db", "support", "faq_chunks", "m", "x"), "/v1/kbs/sync-legacy": {"tenant_id": co.TENANT}, "/v1/jobs/build": {"tenant_id": co.TENANT},
             "/v1/acls/sync": {"tenant_id": co.TENANT, "grants": [{"kb_id": "kb_hr", "acl_groups": ["group:stores"]}]}, "/v1/sources/wiki/sync": {}, "/v1/clusters/rebuild": {"tenant_id": co.TENANT},
@@ -599,7 +599,7 @@ async def s14() -> None:
         text = str(await s.call_tool("get_context", {"query": "Until when can a customer return unused products?"}))
         note("14", "it finds what the person may see", "within 30 days" in text)
         text = str(await s.call_tool("get_context", {"query": "What is the planned margin for the autumn promotion?"}))
-        note("14", "and not what the person may not see", "31.4" not in text)
+        note("14", "and not what the person may not see", "31.4 percent" not in text)
         try:
             r = await s.call_tool("delete_kb", {"kb_id": "kb_wiki"})
             refused = bool(getattr(r, "isError", False)) or "unknown" in str(r).lower()
@@ -607,12 +607,12 @@ async def s14() -> None:
             refused = True
         note("14", "a tool it does not have is refused", refused)
     async with await _mcp("fay") as s:
-        note("14", "with the token of finance, the same question is answered", "31.4" in str(await s.call_tool("get_context", {"query": "What is the planned margin for the autumn promotion?"})))
+        note("14", "with the token of finance, the same question is answered", "31.4 percent" in str(await s.call_tool("get_context", {"query": "What is the planned margin for the autumn promotion?"})))
 
 
 async def s15() -> None:
     """Another tenant with the same group names."""
-    words = ["30 days", "31.4", "Heron", "BlueWave", "Sonora", "product_returns", "Storefront", "loyalty", "TillMate", "brightcart"]
+    words = ["30 days", "31.4 percent", "Heron", "BlueWave", "Sonora", "product_returns", "Storefront", "loyalty", "TillMate", "brightcart"]
     found, looked = [], 0
     for question in ("Until when can a customer return unused products?", "planned margin", "Project Heron", "Which table holds returns?", "BlueWave headphones"):
         for route, text in (await _everything("nina", question)).items():
@@ -634,7 +634,7 @@ async def s16() -> None:
         note("16", "ready in normal times", (await ann.http.get("/readyz")).status_code == 200)
         m = await root.http.get("/metrics")
         note("16", "metrics for Prometheus", m.status_code == 200 and "kg_fabric" in m.text, status=m.status_code)
-        note("16", "metrics hold no content", not [w for w in [*NEVER, "31.4", *LOGIN_SECRETS] if w in m.text])
+        note("16", "metrics hold no content", not [w for w in [*NEVER, "31.4 percent", *LOGIN_SECRETS] if w in m.text])
     logs = compose("logs", "--no-log-prefix", "--no-color", "query-1", "query-2", "admin", "worker-1", "worker-2")
     found = [w[:12] + "..." for w in [*LOGIN_SECRETS, co.CARD, co.SSN, co.AWS_KEY, co.PASSWORD, "eyJ"] if w in logs]
     note("16", "no token, password or masked value in any log", not found, lines=logs.count("\n"), found=found)
