@@ -3,6 +3,13 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Added for agents that write SQL (2026-12-31)
+- `get_context` gives, for each table that fits, the type, meaning, key and example values of the columns that fit the question best (`column_details`, at most 30 for each table), and names the rest. Before, it gave column names only. If there is little room, it falls back to names.
+- Connectors for Postgres and SQLite can read example values (`read_example_values`, off by default). With it, joins that nobody declared are found by the name of a column and kept only if the values match. Postgres comments on tables and columns are read as well.
+- With `kb_filter`, tables are offered even if the question does not use a word of their names. If tables are all there is, they get most of the room.
+- Fixed: a SQLite reference without a column was taken as `id` of the other table. It means the primary key.
+- [Test against ontology products](examples/ontology_products/README.md): the programs for test A.
+
 ### Fixed and added after the first rehearsal of an enterprise deployment (2026-12-30)
 [A pretend company in Docker](examples/enterprise_rehearsal/README.md) showed what the unit tests did not.
 

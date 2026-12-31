@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..adapters.graph_stores import graph_missing
 from .. import concept_flow
+from ..catalog_ingestor import values_text
 from ..auth import get_current_principal
 from ..graph_analytics import _is_acl_allowed as is_acl_allowed
 from ..concept_retrieval import normalize_concept_surface, query_content_tokens
@@ -38,6 +39,8 @@ CATALOG_DOMAIN = "data_catalog"
 MAX_MATCHING_TABLES = 5
 TABLE_SHARE = 0.3  # of the pack, so that tables do not push out the text
 MAX_FACTS = 8  # The best ones. More of them take the room of the passages that hold the answer
+ONLY_TABLES_SHARE = 0.9  # if there is no other text
+MAX_COLUMN_DETAILS = 30
 ONLY_TABLES = "only_tables"  # no text is about it, but a table fits
 _TABLE_PAGE = re.compile(r"\bTable (\S+)$")
 
@@ -90,11 +93,23 @@ class ContextItem(BaseModel):
     sources: list[EvidenceCitation] = Field(default_factory=list)
 
 
+class ColumnPointer(BaseModel):
+    name: str
+    data_type: str = ""
+    key: bool = False
+    description: str = ""
+    values: list[str] = Field(default_factory=list, description="A few values, to see how they are written.")
+    all_values: bool = Field(default=False, description="True if `values` holds every value of the column.")
+
+
 class TablePointer(BaseModel):
     name: str
     resource: str = Field(default="", description="Where the table lives, such as databricks://catalog.schema.table.")
     description: str = ""
     columns: list[str] = Field(default_factory=list)
+    column_details: list[ColumnPointer] = Field(
+        default_factory=list, description="Type, meaning and example values of the columns that fit the question best."
+    )
     joins: list[str] = Field(default_factory=list, description="How to join it, such as orders.customer_id = customers.id.")
     why: str = ""
 
@@ -200,9 +215,12 @@ class ContextService:
         if answerable:
             shown = {e.concept_id for e in evidence if e.concept_id}
             pack.tables = await self._tables(tenant, acls, req, [c for c in resp.concepts if c.concept_id in shown], evidence)
-        room = req.max_tokens * CHARS_PER_TOKEN * TABLE_SHARE
+        text_too = any(not _TABLE_PAGE.search(s.title or "") for e in evidence for s in e.citations)
+        room = req.max_tokens * CHARS_PER_TOKEN * (TABLE_SHARE if text_too else ONLY_TABLES_SHARE)
         known = {t.name for t in pack.tables}
         for t in [t for t in matching if t.name not in known]:
+            if len(render_table(t)) > room:
+                t.column_details = []  # names only
             room -= len(render_table(t))
             if room < 0 and pack.tables:
                 break
@@ -346,7 +364,8 @@ class ContextService:
         # A catalog page holds hardly any words of a question, even when the table is right. What counts is
         # whether the question names a table or schema.
         asked = {w[:5] for t in query_content_tokens(req.query) for w in _words(t)}
-        if not any(asked & {w[:5] for w in _words(n)} for n in names[:MAX_MATCHING_TABLES]):
+        # A caller that names the knowledge bases has chosen them already.
+        if not req.kb_filter and not any(asked & {w[:5] for w in _words(n)} for n in names[:MAX_MATCHING_TABLES]):
             return []
         out: list[TablePointer] = []
         for name in names:
@@ -357,32 +376,49 @@ class ContextService:
             )
             table = next((e for e in found if e.ontology_class == "DataTable" and e.canonical_name == name and is_acl_allowed(e.acl_groups, acls)), None)
             if table is not None:
-                out.append(await self._pointer(tenant, acls, table, "Its catalog page fits the question"))
+                out.append(await self._pointer(tenant, acls, table, "Its catalog page fits the question", asked))
         return out
 
-    async def _pointer(self, tenant: str, acls: list[str] | None, table: Any, why: str) -> TablePointer:
+    async def _pointer(self, tenant: str, acls: list[str] | None, table: Any, why: str, asked: set[str] | None = None) -> TablePointer:
         facts, _ = await self.svc.rag_engine.graph_store.expand_k_hop_subgraph(
             tenant_id=tenant, seed_entity_ids=[table.entity_id], max_hops=1, caller_acl_groups=acls
         )
         prefix = table.canonical_name.lower() + "."
-        columns = sorted(
-            {
-                f.target_name[len(prefix):] if f.target_name.lower().startswith(prefix) else f.target_name
-                for f in facts
-                if f.source_name == table.canonical_name and f.predicate == "HAS_COLUMN"
-            }
-        )
+        found: dict[str, tuple[int, ColumnPointer]] = {}
+        for f in facts:
+            if f.source_name != table.canonical_name or f.predicate != "HAS_COLUMN":
+                continue
+            q = f.qualifiers
+            name = f.target_name[len(prefix):] if f.target_name.lower().startswith(prefix) else f.target_name
+            found[name] = (
+                int(q.get("position") or 0),
+                ColumnPointer(
+                    name=name, data_type=str(q.get("data_type") or ""), key=bool(q.get("is_primary_key")), description=" ".join(str(q.get("comment") or "").split())[:600],
+                    values=[str(v) for v in q.get("sample_values") or []], all_values=bool(q.get("all_values")),
+                ),
+            )
+        ordered = [c for _, c in sorted(found.values(), key=lambda x: (x[0], x[1].name))]
+        columns = [c.name for c in ordered]
+        details = [c for c in ordered if c.description or c.values]
+        if len(ordered) > MAX_COLUMN_DETAILS:
+
+            def fits(c: ColumnPointer) -> int:
+                return len((asked or set()) & {w[:5] for w in _words(" ".join([c.name, c.description, *c.values]))}) + c.key
+
+            details = sorted(details, key=lambda c: -fits(c))[:MAX_COLUMN_DETAILS]
+            details = [c for c in ordered if any(c is d for d in details)]
         joins = sorted(
             {
                 f"{f.source_name}.{f.qualifiers['from_column']} = {f.target_name}.{f.qualifiers['to_column']}"
+                + (f" (not declared, {float(f.qualifiers['matching_values']):.0%} of the checked values match)" if f.qualifiers.get("matching_values") else "")
                 for f in facts
-                if f.predicate == "JOINS_WITH" and f.qualifiers.get("from_column") and f.qualifiers.get("to_column") and not f.qualifiers.get("inferred")
+                if f.predicate == "JOINS_WITH" and f.qualifiers.get("from_column") and f.qualifiers.get("to_column") and (f.qualifiers.get("matching_values") or not f.qualifiers.get("inferred"))
             }
         )
         return TablePointer(
             name=table.canonical_name, resource=str(table.properties.get("resource") or ""),
-            description=" ".join(str(table.properties.get("description") or table.summary or "").split())[:300],
-            columns=columns[:60], joins=joins[:12], why=why,
+            description="" if (about := " ".join(str(table.properties.get("description") or table.summary or "").split())).endswith(f" table {table.canonical_name}.") else about[:300],
+            columns=columns[:200], column_details=details, joins=joins[:12], why=why,
         )
 
     async def _terms(self, tenant: str, acls: list[str] | None, query: str) -> list[OntologyTerm]:
@@ -456,8 +492,13 @@ _HEADS = (("definition", "Definitions and rules"), ("fact", "Facts"), ("theme", 
 
 def render_table(tb: TablePointer) -> str:
     lines = [f"- `{tb.name}` {tb.resource}".rstrip() + (f": {tb.description}" if tb.description else "")]
-    if tb.columns:
-        lines.append(f"  - Columns: {', '.join(tb.columns)}")
+    for c in tb.column_details:
+        kind = " ".join(x for x in (c.data_type, "key" if c.key else "") if x)
+        about = " ".join(x for x in (" ".join(c.description.split()), values_text(c.values, c.all_values) if c.values else "") if x)
+        lines.append(f"  - `{c.name}`" + (f" ({kind})" if kind else "") + (f": {about}" if about else ""))
+    told = {c.name for c in tb.column_details}
+    if rest := [c for c in tb.columns if c not in told]:
+        lines.append(f"  - {'More columns' if told else 'Columns'}: {', '.join(rest)}")
     return "\n".join([*lines, *(f"  - Join: {j}" for j in tb.joins)])
 
 

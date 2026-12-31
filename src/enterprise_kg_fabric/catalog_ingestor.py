@@ -39,6 +39,10 @@ def in_plain_words(names: Iterable[str]) -> str:
     return ", ".join(dict.fromkeys(w for w in out if w))
 
 
+def values_text(values: Sequence[str], complete: bool) -> str:
+    return ("Values: " if complete else "Such as: ") + ", ".join(f"'{v}'" for v in values) + "."
+
+
 class CatalogColumnSpec(BaseModel):
     name: str
     data_type: str = "STRING"
@@ -46,7 +50,8 @@ class CatalogColumnSpec(BaseModel):
     is_primary_key: bool = False
     comment: str = ""
     tags: dict[str, str] = Field(default_factory=dict)
-    sample_values: list[str] = Field(default_factory=list)
+    sample_values: list[str] = Field(default_factory=list, description="Values that stand in the column, the most frequent first.")
+    all_values: bool = Field(default=False, description="True if `sample_values` holds every value of the column.")
 
 
 class CatalogForeignKeySpec(BaseModel):
@@ -54,6 +59,10 @@ class CatalogForeignKeySpec(BaseModel):
     to_table: str = Field(..., description="Fully-qualified target table e.g. prod.payments.customers")
     to_column: str = "id"
     constraint_name: str = ""
+    matching_values: float | None = Field(
+        default=None, ge=0, le=1,
+        description="Only for a join that is not declared: the share of values in `from_column` that stand in the other table too.",
+    )
 
 
 class CatalogTableSpec(BaseModel):
@@ -187,6 +196,11 @@ class WarehouseConnectorConfig(BaseModel):
     )
     induce_domain_ontology: bool = True
     include_staging_tables: bool = False
+    read_example_values: bool = Field(
+        default=False,
+        description="Postgres and SQLite: also read a few values of each column, so that an agent knows how a value is "
+        "written. Columns with a tag that contains 'pii' are skipped. Off by default, because it reads data and not only names.",
+    )
     column_graph_mode: Literal["all", "key_and_tagged", "none"] = "key_and_tagged"
     default_acl_groups: list[str] = Field(default_factory=lambda: ["public"])
     enabled: bool = True
@@ -228,6 +242,68 @@ class ConnectorSyncReport(BaseModel):
     domain_classes_induced: int = 0
     domain_relations_induced: int = 0
     implicit_fks_inferred: int = 0
+
+
+MAX_EXAMPLES = 5
+MAX_ALL_VALUES = 12  # a column with so few values is listed whole
+MAX_VALUE_CHARS = 60
+_ROWS_FOR_EXAMPLES = 100_000
+
+
+MIN_MATCHING_VALUES = 0.95
+_VALUES_TO_CHECK = 1000
+_GENERAL_KEYS = {"id", "key", "code", "uuid", "no", "nr", "number", "name"}
+
+
+def likely_joins(tables: Sequence[CatalogTableSpec]) -> list[tuple[CatalogTableSpec, CatalogColumnSpec, CatalogTableSpec, CatalogColumnSpec]]:
+    """Columns that are named like the primary key of another table and have no declared reference. To be checked with values."""
+
+    def plain(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", name.lower())
+
+    def kind(c: CatalogColumnSpec) -> str:
+        t = c.data_type.upper()
+        return "number" if any(w in t for w in ("INT", "NUM", "DEC", "REAL", "FLOAT", "DOUBLE")) else "text"
+
+    keys = [(t, pk[0]) for t in tables if len(pk := [c for c in t.columns if c.is_primary_key]) == 1]
+    out = []
+    for t in tables:
+        declared = {fk.from_column.lower() for fk in t.foreign_keys}
+        for c in t.columns:
+            if c.name.lower() in declared:
+                continue
+            for other, key in keys:
+                if other is t or kind(c) != kind(key):
+                    continue
+                k, name = plain(key.name), plain(other.table_name)
+                names = {k} - _GENERAL_KEYS or {n + k for n in (name, name.removesuffix("s"), re.sub("ies$", "y", name))}
+                if plain(c.name) in names:
+                    out.append((t, c, other, key))
+    return out
+
+
+def add_checked_joins(found: Iterable[tuple[CatalogTableSpec, CatalogColumnSpec, CatalogTableSpec, CatalogColumnSpec, int, int]]) -> None:
+    """Keep the likely joins whose values were found in the other table. Of a join and its reverse, the better one."""
+    known = {frozenset((f"{t.fqn}.{fk.from_column}".lower(), f"{fk.to_table}.{fk.to_column}".lower())) for t, *_ in found for fk in t.foreign_keys}
+    for t, c, other, key, asked, there in sorted(found, key=lambda x: -(x[5] / x[4] if x[4] else 0)):
+        pair = frozenset((f"{t.fqn}.{c.name}".lower(), f"{other.fqn}.{key.name}".lower()))
+        if asked and there / asked >= MIN_MATCHING_VALUES and pair not in known:
+            known.add(pair)
+            t.foreign_keys.append(
+                CatalogForeignKeySpec(from_column=c.name, to_table=other.fqn, to_column=key.name, constraint_name=f"checked_{t.table_name}_{c.name}", matching_values=round(there / asked, 3))
+            )
+
+
+def pick_examples(col: CatalogColumnSpec, values: Sequence[Any], complete: bool) -> None:
+    """Keep a few of `values` (the most frequent first) as examples of the column."""
+    if any("pii" in f"{k} {v}".lower() for k, v in col.tags.items()):
+        return
+    if col.is_primary_key and "INT" in col.data_type.upper() and not complete:
+        return  # running numbers tell nothing
+    texts = list(dict.fromkeys(" ".join(str(v).split()) for v in values if v is not None and not isinstance(v, (bytes, memoryview))))
+    short = [t for t in texts if t and len(t) <= MAX_VALUE_CHARS]
+    col.all_values = bool(short) and complete and len(short) == len(texts) <= MAX_ALL_VALUES
+    col.sample_values = short if col.all_values else short[:MAX_EXAMPLES]
 
 
 _SAFE_SQL_IDENT = re.compile(r"^[A-Za-z0-9_.\-$]{1,128}$")
@@ -502,8 +578,9 @@ class DataPlatformCatalogIngestor:
                 col_fqn = f"{fqn}.{col.name}"
                 pk_flag = " [PK]" if col.is_primary_key else ""
                 tag_str = f" tags={col.tags}" if col.tags else ""
+                values = f" {values_text(col.sample_values, col.all_values)}" if col.sample_values else ""
                 col_lines.append(
-                    f"- `{col.name}` (`{col.data_type}`{pk_flag}): {col.comment or 'No description'}{tag_str}"
+                    f"- `{col.name}` (`{col.data_type}`{pk_flag}): {col.comment or 'No description'}{tag_str}{values}"
                 )
                 emit_col_node = (
                     request.column_graph_mode == "all"
@@ -526,6 +603,9 @@ class DataPlatformCatalogIngestor:
                                 "data_type": col.data_type,
                                 "nullable": col.nullable,
                                 "is_primary_key": col.is_primary_key,
+                                "position": counts["columns"],
+                                **({"comment": col.comment} if col.comment else {}),
+                                **({"sample_values": col.sample_values, "all_values": col.all_values} if col.sample_values else {}),
                                 **col.tags,
                             },
                         }
@@ -536,7 +616,8 @@ class DataPlatformCatalogIngestor:
             fk_lines: list[str] = []
             for fk in tbl.foreign_keys:
                 counts["foreign_keys"] += 1
-                fk_lines.append(f"- `{fqn}.{fk.from_column}` -> `{fk.to_table}.{fk.to_column}`")
+                note = "" if fk.matching_values is None else f" (not declared, {fk.matching_values:.0%} of the checked values match)"
+                fk_lines.append(f"- `{fqn}.{fk.from_column}` -> `{fk.to_table}.{fk.to_column}`{note}")
                 triples.append(
                     {
                         "subject": fqn,
@@ -549,6 +630,7 @@ class DataPlatformCatalogIngestor:
                             "from_column": fk.from_column,
                             "to_column": fk.to_column,
                             "constraint_name": fk.constraint_name,
+                            **({} if fk.matching_values is None else {"inferred": True, "matching_values": fk.matching_values}),
                         },
                     }
                 )
@@ -1555,10 +1637,13 @@ class DataPlatformCatalogIngestor:
         catalog_name: str = "postgres",
         schema_names: Sequence[str] | None = None,
         default_acl_groups: list[str] | None = None,
+        example_values: bool = False,
     ) -> list[CatalogTableSpec]:
         """
-        Read-only PostgreSQL `information_schema` auto-hydrator: crawls tables, typed columns,
+        Read-only PostgreSQL `information_schema` auto-hydrator: crawls tables, typed columns, comments,
         primary keys, and foreign keys while automatically excluding internal KG Fabric tables.
+        `example_values` takes values from the statistics that ANALYZE keeps, and checks likely joins that are not
+        declared with up to 1,000 values of the column.
         """
         import asyncpg  # type: ignore[import-not-found]
 
@@ -1572,7 +1657,8 @@ class DataPlatformCatalogIngestor:
         try:
             t_rows = await conn.fetch(
                 """
-                SELECT table_schema, table_name, table_type
+                SELECT table_schema, table_name, table_type,
+                       obj_description(format('%I.%I', table_schema, table_name)::regclass, 'pg_class') AS comment
                 FROM information_schema.tables
                 WHERE table_schema = ANY($1::text[])
                   AND table_type IN ('BASE TABLE', 'VIEW')
@@ -1582,7 +1668,8 @@ class DataPlatformCatalogIngestor:
             )
             c_rows = await conn.fetch(
                 """
-                SELECT table_schema, table_name, column_name, data_type, is_nullable
+                SELECT table_schema, table_name, column_name, data_type, is_nullable,
+                       col_description(format('%I.%I', table_schema, table_name)::regclass, ordinal_position::int) AS comment
                 FROM information_schema.columns
                 WHERE table_schema = ANY($1::text[])
                 ORDER BY table_schema, table_name, ordinal_position
@@ -1621,9 +1708,34 @@ class DataPlatformCatalogIngestor:
                 """,
                 schemas,
             )
+            stats = await conn.fetch(
+                """
+                SELECT schemaname, tablename, attname, n_distinct,
+                       most_common_vals::text::text[] AS common, histogram_bounds::text::text[] AS others
+                FROM pg_stats WHERE schemaname = ANY($1::text[])
+                """,
+                schemas,
+            ) if example_values else []
+            specs = cls._postgres_specs(catalog_name, t_rows, c_rows, pk_rows, fk_rows, stats, default_acl_groups, internal_skip)
+            checked = []
+            for t, c, other, key in likely_joins(specs) if example_values else []:
+                a, b, x, y = (n.replace('"', '""') for n in (c.name, t.table_name, key.name, other.table_name))
+                row = await conn.fetchrow(
+                    f'SELECT count(*) AS asked, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM "{other.schema_name}"."{y}" o WHERE o."{x}" = s.v)) AS there '
+                    f'FROM (SELECT DISTINCT "{a}" AS v FROM "{t.schema_name}"."{b}" WHERE "{a}" IS NOT NULL LIMIT {_VALUES_TO_CHECK}) s'
+                )
+                checked.append((t, c, other, key, row["asked"], row["there"]))
+            add_checked_joins(checked)
+            return specs
         finally:
             await conn.close()
 
+    @staticmethod
+    def _postgres_specs(
+        catalog_name: str, t_rows: Sequence[Any], c_rows: Sequence[Any], pk_rows: Sequence[Any], fk_rows: Sequence[Any], stats: Sequence[Any],
+        default_acl_groups: list[str] | None, internal_skip: Iterable[str],
+    ) -> list[CatalogTableSpec]:
+        values_of = {(s["schemaname"], s["tablename"], s["attname"]): s for s in stats}
         pk_set = {(str(r["table_schema"]), str(r["table_name"]), str(r["column_name"])) for r in pk_rows}
         cols_map: dict[tuple[str, str], list[CatalogColumnSpec]] = {}
         for r in c_rows:
@@ -1635,8 +1747,12 @@ class DataPlatformCatalogIngestor:
                     data_type=str(r["data_type"]).upper(),
                     nullable=str(r["is_nullable"]).upper() == "YES",
                     is_primary_key=(key[0], key[1], cname) in pk_set,
+                    comment=str(r["comment"] or ""),
                 )
             )
+            if s := values_of.get((*key, cname)):
+                common, others = s["common"] or [], s["others"] or []
+                pick_examples(cols_map[key][-1], [*common, *others], complete=not others and s["n_distinct"] == len(common))
         fks_map: dict[tuple[str, str], list[CatalogForeignKeySpec]] = {}
         for r in fk_rows:
             key = (str(r["from_schema"]), str(r["from_table"]))
@@ -1661,6 +1777,7 @@ class DataPlatformCatalogIngestor:
                     schema_name=sch,
                     table_name=tname,
                     table_type=str(r["table_type"]),
+                    comment=str(r["comment"] or ""),
                     acl_groups=list(default_acl_groups or ["public"]),
                     columns=cols_map.get((sch, tname), []),
                     foreign_keys=fks_map.get((sch, tname), []),
@@ -1675,10 +1792,12 @@ class DataPlatformCatalogIngestor:
         catalog_name: str = "sqlite_db",
         schema_name: str = "main",
         default_acl_groups: list[str] | None = None,
+        example_values: bool = False,
     ) -> list[CatalogTableSpec]:
         """
         Read-only SQLite `PRAGMA` auto-hydrator: inspects live tables, column types,
         `pk` flags, and `PRAGMA foreign_key_list` relationships with zero external dependencies.
+        `example_values` also reads the values of the first 100,000 rows, and checks likely joins that are not declared.
         """
         raw_str = str(sqlite_path).strip()
         if not raw_str or ".." in Path(raw_str).parts:
@@ -1689,6 +1808,13 @@ class DataPlatformCatalogIngestor:
 
         def _sync_introspect() -> list[CatalogTableSpec]:
             conn = sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True)
+
+            def keys_of(table: str, nth: int) -> str:
+                """A reference without a column means the primary key of the other table."""
+                quoted = table.replace('"', '""')
+                keys = sorted((r[5], r[1]) for r in conn.execute(f'PRAGMA table_info("{quoted}")') if r[5])
+                return str(keys[nth][1]) if nth < len(keys) else "id"
+
             try:
                 cur = conn.cursor()
                 try:
@@ -1714,6 +1840,14 @@ class DataPlatformCatalogIngestor:
                                 is_primary_key=int(pk_idx or 0) > 0,
                             )
                         )
+                        if example_values:
+                            c, t = (str(n).replace('"', '""') for n in (cname, tname))
+                            found = cur.connection.execute(
+                                f'SELECT v FROM (SELECT "{c}" AS v FROM "{t}" LIMIT {_ROWS_FOR_EXAMPLES}) '
+                                f"WHERE v IS NOT NULL GROUP BY v ORDER BY COUNT(*) DESC, v LIMIT {MAX_ALL_VALUES + 1}"
+                            ).fetchall()
+                            more = cur.connection.execute(f'SELECT 1 FROM "{t}" LIMIT 1 OFFSET {_ROWS_FOR_EXAMPLES}').fetchone()
+                            pick_examples(cols[-1], [v[0] for v in found], complete=len(found) <= MAX_ALL_VALUES and not more)
                     fks: list[CatalogForeignKeySpec] = []
                     if str(ttype).lower() == "table":
                         cur.execute(f'PRAGMA foreign_key_list("{tname}")')
@@ -1721,7 +1855,7 @@ class DataPlatformCatalogIngestor:
                             # (id, seq, table, from, to, on_update, on_delete, match)
                             ref_tbl = str(fk_row[2])
                             from_col = str(fk_row[3])
-                            to_col = str(fk_row[4] or "id")
+                            to_col = str(fk_row[4] or keys_of(ref_tbl, int(fk_row[1])))
                             fks.append(
                                 CatalogForeignKeySpec(
                                     from_column=from_col,
@@ -1741,6 +1875,15 @@ class DataPlatformCatalogIngestor:
                             foreign_keys=fks,
                         )
                     )
+                checked = []
+                for t, c, other, key in likely_joins(out) if example_values else []:
+                    a, b, x, y = (n.replace('"', '""') for n in (c.name, t.table_name, key.name, other.table_name))
+                    asked, there = conn.execute(
+                        f'SELECT COUNT(*), COALESCE(SUM(EXISTS (SELECT 1 FROM "{y}" o WHERE o."{x}" = s.v)), 0) '
+                        f'FROM (SELECT DISTINCT "{a}" AS v FROM "{b}" WHERE "{a}" IS NOT NULL LIMIT {_VALUES_TO_CHECK}) s'
+                    ).fetchone()
+                    checked.append((t, c, other, key, asked, there))
+                add_checked_joins(checked)
                 return out
             finally:
                 conn.close()
@@ -1786,6 +1929,7 @@ class DataPlatformCatalogIngestor:
                 catalog_name=connector.catalog_name,
                 schema_names=connector.schema_names or ["public"],
                 default_acl_groups=connector.default_acl_groups,
+                example_values=connector.read_example_values,
             )
         if connector.platform == "sqlite":
             return await cls.fetch_sqlite_catalog(
@@ -1793,5 +1937,6 @@ class DataPlatformCatalogIngestor:
                 catalog_name=connector.catalog_name,
                 schema_name=connector.schema_names[0] if connector.schema_names else "main",
                 default_acl_groups=connector.default_acl_groups,
+                example_values=connector.read_example_values,
             )
         raise ValueError(f"Unsupported connector platform: {connector.platform}")

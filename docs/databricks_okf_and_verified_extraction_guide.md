@@ -16,8 +16,14 @@ All data warehouse crawlers implement [`WarehouseCatalogAdapterPort`](../src/ent
 | :--- | :--- | :--- |
 | **`databricks`** | `DatabricksUnityCatalogAdapter` | OAuth 2.0 M2M (`POST {host}/oidc/v1/token`, `client_credentials`) or PAT; paginated `/api/2.1/unity-catalog/schemas` & `/tables` (`DELTA` columns, PK/FK `table_constraints`, Unity Catalog `properties`, `updated_at` watermarks, and `upstream_tables` lineage). |
 | **`snowflake`** | `SnowflakeCatalogAdapter` | RSA Key-Pair (`PKCS#8` PEM), SSO `authenticator`, or password; `INFORMATION_SCHEMA.{TABLES,COLUMNS}` + `SHOW PRIMARY KEYS` / `SHOW IMPORTED KEYS` + `LAST_ALTERED` incremental watermarks. |
-| **`postgres`** | `PostgresCatalogAdapter` | Read-only `information_schema` tables, columns, primary keys, and foreign keys (automatically skipping internal `kg_*` fabric tables). |
+| **`postgres`** | `PostgresCatalogAdapter` | Read-only `information_schema` tables, columns, comments, primary keys, and foreign keys (automatically skipping internal `kg_*` fabric tables). |
 | **`sqlite`** | `SqliteCatalogAdapter` | Read-only `?mode=ro` `sqlite_master`, `PRAGMA table_info`, and `PRAGMA foreign_key_list` introspection. |
+
+**Example values and joins that nobody declared.** An agent that writes SQL must know how a value is written (`'SME'` or `'small'`, `'201203'` or `'2012-03'`). Set `read_example_values: true` on a `postgres` or `sqlite` connector. Then `get_context` gives, for each table that fits, the type, the comment and a few values of its columns, and all values if there are at most 12.
+
+- It is off by default, because it reads data and not only names. Columns with a tag that contains `pii` are skipped. Card numbers, social security numbers and the like are masked in every answer, as always.
+- Postgres: the values come from the statistics that `ANALYZE` keeps. SQLite: from the first 100,000 rows.
+- A column that is named like the primary key of another table becomes a join only if at least 95% of up to 1,000 checked values stand in that table. The answer says "not declared" and the share.
 | **`dbt` & SQL Logs** | `DataPlatformCatalogIngestor` | `POST /v1/catalog/dbt-manifest` (`manifest.json` models, sources, tests, MetricFlow `semantic_models`) and `POST /v1/catalog/mine-sql-history` (`sqlglot` AST join & `CREATE TABLE AS SELECT` lineage discovery). |
 
 All connector credentials are referenced strictly by `KG_FABRIC_CONN_*` environment variable names (`validate_connector_secret_refs`), never persisted in plaintext inside PostgreSQL, and non-loopback warehouse hosts enforce `https://`.

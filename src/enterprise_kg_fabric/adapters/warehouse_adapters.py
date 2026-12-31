@@ -147,6 +147,7 @@ class PostgresCatalogAdapter:
             catalog_name=connector.catalog_name,
             schema_names=connector.schema_names or ["public"],
             default_acl_groups=connector.default_acl_groups,
+            example_values=connector.read_example_values,
         )
 
 
@@ -164,6 +165,7 @@ class SqliteCatalogAdapter:
             catalog_name=connector.catalog_name,
             schema_name=connector.schema_names[0] if connector.schema_names else "main",
             default_acl_groups=connector.default_acl_groups,
+            example_values=connector.read_example_values,
         )
 
 

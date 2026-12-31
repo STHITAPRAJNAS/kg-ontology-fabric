@@ -54,6 +54,24 @@ Time and model calls for building. Time, model calls and tokens for each questio
 - Auto Ontology recommends a reranking model of its own. Here it gets an open one.
 - The agent was written by the author of this project. That is why run 4 exists.
 
+## Made clearer before the first run
+
+- **Run 1 is the same agent** with the SQL tool, and all table definitions and column descriptions in its prompt. That is a hard mark to beat: with 3 to 13 tables, everything fits into the prompt. With thousands of tables it would not.
+- **Tools of this project:** those of `/mcp/context`. **Tools of Auto Ontology:** the ones of its MCP server, with their names and descriptions, called at the address where that server calls them. Its `ask_question` is not given to our agent, because it hands the question to NVIDIA's own agent, and that is run 4.
+- **Auto Ontology is version `47595cc8`,** the one that NVIDIA's evaluation (`837b6a9`) uses. Settings are the defaults, except for the models.
+- **Reranking model:** `BAAI/bge-reranker-base`. **Embedding model:** `BAAI/bge-small-en-v1.5`, 384 numbers.
+- **While this test was set up, this project got better for this work:** `get_context` now also gives the type, the meaning and example values of columns, and joins that nobody declared. That was seen as missing on a question of Mini-Dev. Auto Ontology does all of this too. No question of the test was looked at.
+
+## Do it yourself
+
+| Step | Program |
+|---|---|
+| Draw the questions | [pick.py](pick.py) |
+| Load the databases into this project | [load_ours.py](load_ours.py) |
+| Runs 1 to 3 | [ask.py](ask.py) |
+| Run 4 | [ask_auto_ontology.py](ask_auto_ontology.py) |
+| Count right answers | [score.py](score.py) |
+
 ## Changes to the plan
 
 None yet.
