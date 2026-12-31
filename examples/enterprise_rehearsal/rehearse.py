@@ -664,12 +664,14 @@ async def s17() -> None:
 
 
 async def _after_the_build() -> None:
-    async with Api("root", ADMIN) as root:
-        # Whether the build found the case that matters: one fact, stated by pages with different readers
-        g = good(await root.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
-        shared = [e for e in g["edges"] if len(e["source_chunk_ids"]) > 1]
-        name = {x["id"]: x["label"] for x in g["nodes"]}
-        note("17", "facts that several pages state (for reading, no limit)", True, facts=len(g["edges"]), of_several_pages=len(shared), which=[f"{name[e['source']]} {e['predicate']} {name[e['target']]}: {len(e['source_chunk_ids'])} pages" for e in shared][:8])
+    # Whether the build found the case that matters: one fact, stated by pages with different readers. Asked in Neo4j
+    # itself, because the app shows it to nobody: each person sees only the own pages behind a fact
+    rows = compose(
+        "exec", "-T", "graph", "cypher-shell", "-u", "neo4j", "-p", "graph-secret-value", "--format", "plain",
+        "MATCH (s:Entity {tenant_id: '" + co.TENANT + "'})-[r:KG_RELATION]->(t:Entity) WHERE size(r.source_chunk_ids) > 1 AND size(r.acl_groups) > 1 "
+        "RETURN s.canonical_name + ' ' + r.predicate + ' ' + t.canonical_name + ', readers: ' + reduce(x = '', g IN r.acl_groups | x + g + ' ') AS fact",
+    ).strip().splitlines()[1:]
+    note("17", "facts from pages with different readers (for reading, no limit)", True, facts=len(rows), which=[x.strip('"') for x in rows][:8])
     async with Api("ops", ADMIN) as ops:
         n = good(await ops.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
         note("17", "the graph for somebody without groups (for reading, no limit)", True, size=len(json.dumps(n)))

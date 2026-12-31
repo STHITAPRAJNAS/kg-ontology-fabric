@@ -23,6 +23,21 @@ What could be unfair:
 - Onyx returns up to 10 sections, and several can come from one document. This project's answer is cut to 10 documents, which can only matter for the first 10, not for the first 5.
 - Permissions are not part of this test: everything is public.
 
+### Result of 2026-12-31: level, and Onyx is better at the first place
+
+| Right documents | This project | Onyx 6.0.4 | Difference, 95% interval |
+|---|---|---|---|
+| **In the first 5** | 86.9% | 88.5% | -1.5 points, -4.2 to +1.0: **level** |
+| At the first place | 63.5% | **68.9%** | -5.4 points, -8.9 to -2.0: **Onyx is better** |
+| In the first 10 | 92.7% | 92.9% | -0.2 points, -2.0 to +1.6: level |
+| Time of one question, half are faster than | 114 ms | 105 ms | |
+
+- **No win by the rule.** Both find nearly the same documents. Onyx more often puts the right one first.
+- **Onyx was asked without its language model.** In its chat, a model also rewrites the question and picks among the results, which should make it better. This project used no model for the questions either. The mode with a model is in the script (`--with-model`) and was not run.
+- Onyx used the model `ibm-granite/granite-embedding-97m-multilingual-r2` that it installs. Loading the documents took it 41 minutes on this PC.
+- Not compared: permissions, citations, definitions, tables, the graph.
+- Files: [`onyx.jsonl`](results/2026-12-31/onyx.jsonl), [`this_project.jsonl`](results/2026-12-31/this_project.jsonl).
+
 ## Test 2: answers
 
 Not planned in detail yet. The published numbers of EnterpriseRAG-Bench cannot be compared with ours: they come from a large hosted model for the answers and for the judging. A fair test needs the same local model for both.
@@ -60,6 +75,7 @@ Corrected after the first run, for speed only: the vectors of the questions were
 - About two thirds of this project's time is the price of permissions: with an administrator's login, which skips row-level security, a question took 56 ms in the first run.
 - Redis returned 19 different documents to a question and this project 37, out of 40 places each. RedisVL fetches its default number of neighbors; asking for more was not one of the 11 settings.
 - Not compared: permissions, citations, definitions, tables, and the other parts of Redis Iris.
+- **Faster since then.** This test showed that PostgreSQL did not use the vector index under row-level security. After the fix, on the same day: 61 ms for one question instead of 170, 21.8 questions a second instead of 16, and 70.9 with ready vectors instead of 22. The quality is the same. Redis is still faster: 42 ms, 34.9 and 605.6 ([file](results/2026-12-31/redis_after_the_index_fix.json)).
 - Redis 8.12.2, RedisVL 0.35.0, six cores, no graphics card. Files: [`results/2026-12-31`](results/2026-12-31).
 
 ## Run it
