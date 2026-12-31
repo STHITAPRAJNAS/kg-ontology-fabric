@@ -2,7 +2,7 @@
 
 How does this project do next to a product that companies install for the same need? The first one is [Onyx](https://github.com/onyx-dot-app/onyx), an open-source enterprise search with a chat. Its makers also wrote EnterpriseRAG-Bench, the data used here, and lead its published table among the products that they tested.
 
-**This page was written and committed before the first run.** Results are added below, whoever wins.
+**The plan and the rule of each test were written and committed before its first run.** Results are added below, whoever wins.
 
 ## Test 1: finding documents
 
@@ -27,6 +27,21 @@ What could be unfair:
 
 Not planned in detail yet. The published numbers of EnterpriseRAG-Bench cannot be compared with ours: they come from a large hosted model for the answers and for the judging. A fair test needs the same local model for both.
 
+## Test 3: Redis
+
+Redis offers a "context engine" for agents, Redis Iris. This test covers one part of it, search, because that part is open source and runs anywhere. The others (Context Retriever, Agent Memory) are not measured here.
+
+| | |
+|---|---|
+| Documents, questions | As in test 1: 5,722 and 470 |
+| Passages and vectors | **The same 24,036 passages with the same vectors in both** (`BAAI/bge-small-en-v1.5`), so only the search differs |
+| Redis | `redis:8` from Docker Hub, used through RedisVL and its `HybridQuery`: words and vectors, merged by Redis. Once with the defaults of the library, once with the best of 11 settings, chosen on every second question |
+| This project | Production settings, on PostgreSQL. Its own settings were chosen earlier, with half of these questions |
+| Quality | Share of the right documents among the first 5 passages, and among the first 10 documents |
+| Speed | Time of one question at a time, and questions a second with 20 people who ask without a pause. Making the vector of the question is included for both |
+
+**Rule for a win in quality:** ahead of the tuned Redis in the first 5, and the 95% interval of the difference does not include 0. **Rule for a win in speed:** more questions a second. Redis is expected to win this one: it keeps everything in memory, and nothing there checks permissions, which this project does for every passage.
+
 ## Run it
 
-`find_documents.py` holds the commands.
+`find_documents.py` and `redis_search.py` hold the commands.
