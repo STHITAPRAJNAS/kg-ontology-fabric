@@ -1446,6 +1446,13 @@ class PgVectorStorePort(ABC):
     ) -> dict[str, list[str]]:
         return {}
 
+    async def fetch_row_readers(self, tenant_id: str, kb_id: str) -> dict[str, tuple[list[str], list[str] | None]]:
+        """Of every stored row of a source table: its readers, and the readers its source named at the last sync."""
+        return {}
+
+    async def note_source_readers(self, tenant_id: str, kb_id: str, readers: dict[tuple[str, ...], list[str]]) -> None:
+        """Remember what the source said, by readers: the ids of the rows."""
+
     async def update_chunks_acls(
         self,
         tenant_id: str,
@@ -1808,6 +1815,7 @@ class InMemoryPgVectorStoreEmulator(PgVectorStorePort):
         self._legacy_source_tables: dict[str, list[dict[str, Any]]] = {}
         self._legacy_source_errors: dict[str, Exception] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
+        self.last_refused_rows: dict[str, list[str]] = {}
 
     async def upsert_page_metadata(
         self, records: Sequence[ImportedPageMetadataRecord]
@@ -3292,6 +3300,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._lex_tasks: set[asyncio.Task[Any]] = set()
         self._source_id_types: dict[str, str] = {}
         self.last_skipped_missing_acl: dict[str, int] = {}
+        self.last_refused_rows: dict[str, list[str]] = {}
         self.source_search_failures_total = 0
         # async (tenant_id, query_text, existing_kbs, caller_acl_groups) -> the existing KBs worth searching; set by the service
         self.kb_router: Any = None
@@ -3916,6 +3925,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     parsed = ["public"]
                 acl_map[str(r["chunk_id"])] = [str(g) for g in parsed] if parsed else ["public"]
             return acl_map
+
+    async def fetch_row_readers(self, tenant_id: str, kb_id: str) -> dict[str, tuple[list[str], list[str] | None]]:
+        async with self._scoped_conn(tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT chunk_id, acl_groups, metadata->'source_acl' AS known FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2",
+                tenant_id, kb_id,
+            )
+        return {
+            str(r["chunk_id"]): (self._parse_json_safe(r["acl_groups"]) or ["public"], None if r["known"] is None else self._parse_json_safe(r["known"]))
+            for r in rows
+        }
+
+    async def note_source_readers(self, tenant_id: str, kb_id: str, readers: dict[tuple[str, ...], list[str]]) -> None:
+        async with self._scoped_conn(tenant_id) as conn:
+            for groups, ids in readers.items():
+                await conn.execute(
+                    "UPDATE unified_rag_chunks SET metadata = jsonb_set(metadata, '{source_acl}', $3::jsonb, true) "
+                    "WHERE tenant_id = $1 AND kb_id = $2 AND chunk_id = ANY($4::text[])",
+                    tenant_id, kb_id, json.dumps(list(groups)), ids,
+                )
 
     async def update_chunks_acls(
         self,
@@ -4568,6 +4597,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         )
         hydrated: list[VectorChunkRecord] = []
         skipped = 0
+        refused: list[str] = []
         valid_rows: list[tuple[Any, str, dict[str, Any], list[str]]] = []
         for r in rows:
             if not str(r["txt"] or "").strip():
@@ -4589,6 +4619,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
             if resolved_acls is None:
                 skipped += 1
+                refused.append(f"{registration.tenant_id}::{registration.kb_id}::{r['cid']}")
                 continue
             merged_meta = _overlay_imported_page_metadata(meta_dict, imp_meta)
             if has_upd_col and r["upd_ts"]:
@@ -4628,6 +4659,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     ),
                 )
             )
+        self.last_refused_rows[registration.kb_id] = refused
         self.last_skipped_missing_acl[registration.kb_id] = skipped
         return hydrated
 

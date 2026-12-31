@@ -116,3 +116,21 @@ def combine_acls(acl_lists: Iterable[Sequence[str]]) -> list[str] | None:
     if not common:
         return None
     return sorted(common)
+
+
+NO_READERS = "__no_readers__"  # a row whose source names no readers any more: kept, but shown to nobody
+
+
+def readers_after_sync(current: list[str], known: list[str] | None, at_source: list[str]) -> list[str]:
+    """
+    Readers of a stored row after its source was read again. `known` is what the source said last time. Readers set
+    through the API stay until the source changes its own. Without `known` (stored by an older version) the
+    result is never wider than either side.
+    """
+    if known is not None:
+        return current if sorted(known) == sorted(at_source) else at_source
+    if "public" in at_source:
+        return current
+    if "public" in current:
+        return at_source
+    return sorted(set(current) & set(at_source)) or [NO_READERS]

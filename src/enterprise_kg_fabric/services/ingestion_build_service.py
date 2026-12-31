@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core_relations import add_core_relations
+from ..acl import NO_READERS, readers_after_sync
 from ..adapters.graph_stores import InMemoryOpenCypherGraphEmulator, PropertyGraphStorePort
 from ..adapters.pgvector_store import (
     InMemoryPgVectorStoreEmulator,
@@ -756,6 +757,8 @@ class GraphIngestionAndBuildService:
                         )
 
             changed = (await self.retract_rows_deleted_at_source(tenant_id, kb))["retracted"]
+            if is_pg:
+                await self._apply_source_readers(tenant_id, kb.kb_id, legacy_chunks)
             if not legacy_chunks:
                 if changed and self._clusters is not None:
                     await self._clusters.update_clusters_if_built(tenant_id, kb.kb_id)
@@ -796,6 +799,32 @@ class GraphIngestionAndBuildService:
             failed_kbs=failed_kbs,
             skipped_missing_acl=skipped_missing_acl,
         )
+
+    async def _apply_source_readers(self, tenant_id: str, kb_id: str, rows: Sequence[VectorChunkRecord]) -> None:
+        """New readers of rows that are stored already. A row can get other readers without a change of its text."""
+        stored = await self.vector_store.fetch_row_readers(tenant_id, kb_id)
+        refused = getattr(self.vector_store, "last_refused_rows", {}).get(kb_id, [])
+        at_source = {c.chunk_id: sorted(c.acl_groups) for c in rows} | {cid: [] for cid in refused if cid in stored}
+        grants: dict[tuple[str, ...], list[str]] = {}
+        noted: dict[tuple[str, ...], list[str]] = {}
+        readers: dict[str, list[str]] = {}
+        for cid, source in at_source.items():
+            if cid not in stored:
+                continue
+            current, known = stored[cid]
+            readers[cid] = readers_after_sync(sorted(current), known, source) if source else [NO_READERS]
+            if readers[cid] != sorted(current):
+                grants.setdefault(tuple(readers[cid]), []).append(cid)
+            if known != source:
+                noted.setdefault(tuple(source), []).append(cid)
+        for c in rows:
+            c.metadata["source_acl"] = at_source[c.chunk_id]
+            c.acl_groups = readers.get(c.chunk_id, c.acl_groups)
+        if grants:
+            logger.info("KB %s: %d rows have other readers now", kb_id, sum(map(len, grants.values())))
+            await self._apply_acl_grants(tenant_id, [{"kb_id": kb_id, "acl_groups": list(g), "chunk_ids": ids} for g, ids in grants.items()])
+        if noted:
+            await self.vector_store.note_source_readers(tenant_id, kb_id, noted)
 
     async def repair_legacy_acls(
         self,

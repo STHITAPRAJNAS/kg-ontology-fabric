@@ -388,6 +388,64 @@ async def test_a_table_with_vectors_of_another_size_is_refused_and_cannot_stop_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_time", [True, False])
+async def test_new_readers_of_a_row_count_at_the_next_sync(with_time: bool) -> None:
+    """A team that restricts a row changes no text. The sync used to skip such a row, and everybody kept seeing it."""
+    from enterprise_kg_fabric.models import ChunkSearchRequest, KBSourceType, VectorKBColumnMapping, VectorKBRegistration
+
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        adm = await db.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await adm.execute("CREATE TABLE notes (chunk_id TEXT PRIMARY KEY, content TEXT, metadata JSONB, embedding vector(64), doc_id TEXT, updated_at TIMESTAMPTZ DEFAULT clock_timestamp())")
+        for i in range(8):
+            text = f"Payment router note number {i}."
+            vec = "[" + ",".join(f"{x:.6f}" for x in emb.embed_text(text)) + "]"
+            await adm.execute("INSERT INTO notes VALUES ($1, $2, '{\"acl_groups\": [\"staff\"]}', $3::vector, $1)", f"n{i}", text, vec)
+        store = await db.app_store(allowed_legacy_tables=["public.notes"])
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        mapping = VectorKBColumnMapping(updated_at_column="updated_at" if with_time else "")
+        await svc.register_vector_kb(
+            VectorKBRegistration(kb_id="notes", tenant_id="t1", domain_tag="x", source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name="notes", embedding_dim=64, embedding_model_id="hash", column_mapping=mapping)
+        )
+
+        async def sync(*changes: tuple[str, str]) -> dict[str, list[str]]:
+            for row, meta in changes:
+                await adm.execute("UPDATE notes SET metadata = $2::jsonb, updated_at = clock_timestamp() WHERE chunk_id = $1", row, meta)
+            await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+            seen = {}
+            for group in ("staff", "finance"):
+                hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="payment router note", caller_acl_groups=[group], top_k=20))
+                seen[group] = sorted(h.chunk_id.rsplit("::", 1)[1] for h in hits)
+            return seen
+
+        every = [f"n{i}" for i in range(8)]
+        assert await sync() == {"staff": every, "finance": []}
+        await svc.rebuild_chunk_clusters("t1", target_cluster_size=5)
+
+        assert await sync(("n3", '{"acl_groups": ["finance"]}')) == {"staff": [n for n in every if n != "n3"], "finance": ["n3"]}
+        assert all("n3" not in str(c) or c["acl_groups"] != ["staff"] for c in await svc.search_chunk_clusters("t1", "payment router note", caller_acl_groups=["staff"]))
+
+        got = await sync(("n4", '{"title": "readers were removed"}'))
+        assert "n4" not in got["staff"] + got["finance"], "a row that lost its readers is shown to nobody"
+        assert "n4" in (await sync(("n4", '{"acl_groups": ["staff"]}')))["staff"]
+
+        # a permission set through the API stays, also when the text changes, until the source changes its readers
+        await svc.sync_acl_grants("t1", [{"kb_id": "notes", "chunk_ids": ["t1::notes::n5"], "acl_groups": ["finance"]}])
+        assert "n5" not in (await sync())["staff"]
+        await adm.execute("UPDATE notes SET content = 'Payment router note number 5, new edition.', updated_at = clock_timestamp() WHERE chunk_id = 'n5'")
+        assert "n5" not in (await sync())["staff"]
+        assert "n5" in (await sync(("n5", '{"acl_groups": ["staff", "finance"]}')))["staff"]
+
+        # rows stored by an older version do not know the readers at the source: nothing is opened by surprise
+        await svc.sync_acl_grants("t1", [{"kb_id": "notes", "chunk_ids": ["t1::notes::n6"], "acl_groups": ["finance"]}])
+        await adm.execute("UPDATE unified_rag_chunks SET metadata = metadata - 'source_acl'")
+        got = await sync(*[(n, '{"acl_groups": ["staff"]}') for n in ("n6", "n7")])
+        assert "n6" not in got["staff"] and "n7" in got["staff"]
+        await adm.close()
+
+
+@pytest.mark.asyncio
 async def test_concept_reviews_are_kept_per_tenant() -> None:
     from enterprise_kg_fabric.models import OntologyAuditEntry
 
