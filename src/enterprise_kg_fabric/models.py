@@ -718,6 +718,7 @@ class HydrationReport(BaseModel):
     hydrated: int = 0
     failed_kbs: dict[str, str] = Field(default_factory=dict)
     skipped_missing_acl: dict[str, int] = Field(default_factory=dict)
+    slow_sources: dict[str, str] = Field(default_factory=dict, description="Source tables that lack an index, and which")
 
     def __int__(self) -> int:
         return int(self.hydrated)

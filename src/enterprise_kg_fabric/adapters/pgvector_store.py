@@ -3284,6 +3284,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self.rescore_per_model = max(1, int(os.getenv("KG_FABRIC_RESCORE_PER_MODEL", "20")))
         self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
         self._source_again_at: dict[str, float] = {}
+        self.slow_sources: dict[str, str] = {}  # KB -> the index that its source table lacks, from its last sync
         self._kb_again_at: dict[str, float] = {}  # source tables that cannot be searched as they are
         self.opensearch = OpenSearchSource()
         self._few_vectors: dict[tuple[str, ...], tuple[float, bool]] = {}
@@ -4624,7 +4625,40 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     rows = await conn.fetch(sql_with_ts)
             else:
                 rows = await conn.fetch(f"{core_sql} FROM {schema_q}.{table_q}")
+            advice = await self._missing_indexes(conn, f"{schema_q}.{table_q}", cm)
+            self.slow_sources.pop(registration.kb_id, None)
+            if advice:
+                self.slow_sources[registration.kb_id] = advice
+                logger.warning("Source table of KB '%s': %s", registration.kb_id, advice)
         return rows, has_upd_col
+
+    @staticmethod
+    async def _missing_indexes(conn: Any, table: str, cm: Any) -> str:
+        """What the owner of a source table should add, or nothing. Views are left out: their indexes belong to other tables."""
+        t = await conn.fetchrow("SELECT relkind::text AS kind, reltuples::bigint AS n FROM pg_class WHERE oid = $1::text::regclass", table)
+        if t is None or t["kind"] not in {"r", "p", "m"}:
+            return ""
+        n = t["n"] if t["n"] >= 0 else await conn.fetchval(f"SELECT count(*) FROM {table}")
+        if n < 1000:
+            return ""
+        have = {
+            (r["col"], r["am"] in {"hnsw", "ivfflat"})
+            for r in await conn.fetch(
+                "SELECT a.attname::text AS col, am.amname::text AS am FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_am am ON am.oid = c.relam JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
+                "WHERE i.indrelid = $1::text::regclass AND i.indisvalid",
+                table,
+            )
+        }
+        lacks = [
+            text
+            for ok, text in (
+                ((cm.embedding_column, True) in have, f"a vector index (HNSW, vector_cosine_ops) on '{cm.embedding_column}'"),
+                ((cm.id_column, False) in have, f"an index on '{cm.id_column}'"),
+            )
+            if not ok
+        ]
+        return f"{' and '.join(lacks)} is missing. Every question that goes there reads all {n} rows." if lacks else ""
 
     async def reverse_hydrate_from_legacy_pgvector_table(
         self,
@@ -6794,12 +6828,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             tids,
                             wanted,
                         )
+                    parsed: dict[str, tuple[list[str], bool]] = {}  # thousands of rows share a few lists of readers
                     for ptr in found:
-                        cid = ptr["chunk_id"]
+                        cid, raw = ptr["chunk_id"], ptr["acl_groups"]
                         pointers[cid] = ptr
-                        groups = self._parse_json_safe(ptr["acl_groups"]) or ["public"]
-                        held = {str(g).lower() for g in groups}
-                        if caller_acls is None or "public" in held or caller_acls & held:
+                        if (known := parsed.get(raw)) is None:
+                            groups = self._parse_json_safe(raw) or ["public"]
+                            held = {str(g).lower() for g in groups}
+                            known = parsed[raw] = (groups, caller_acls is None or "public" in held or bool(caller_acls & held))
+                        groups, may_read = known
+                        if may_read:
                             pointer_acls[cid] = groups
 
                 leg_outcomes = await _search_tables(legacy_kbs, first_k)
@@ -6868,7 +6906,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 word_rank: dict[str, int] = {}
                 if self.source_keyword_pool:
                     pool = [
-                        RetrievedChunkContext(chunk_id=f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}", kb_id=o[0].kb_id, domain_tag="", doc_id="", text="", rrf_score=0.0)
+                        RetrievedChunkContext.model_construct(chunk_id=f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}", kb_id=o[0].kb_id, domain_tag="", doc_id="", text="", rrf_score=0.0)
                         for o in leg_outcomes
                         if not isinstance(o, BaseException)
                         for lr in o[1]
@@ -6937,7 +6975,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             if chan_name not in fused_map[cid].retrieval_channels:
                                 fused_map[cid].retrieval_channels.append(chan_name)
                         else:
-                            fused_map[cid] = RetrievedChunkContext(
+                            fused_map[cid] = RetrievedChunkContext.model_construct(  # our own values, a thousand for each question
                                 chunk_id=cid,
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,

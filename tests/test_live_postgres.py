@@ -252,6 +252,37 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
 
 
 @pytest.mark.asyncio
+async def test_a_sync_names_big_source_tables_without_an_index() -> None:
+    """Such a table is read in full for every question that goes there. Nobody noticed until many people asked."""
+    from enterprise_kg_fabric.models import KBSourceType, VectorKBColumnMapping, VectorKBRegistration
+
+    async with _Db() as db:
+        adm = await db.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        for name, rows in (("big", 1200), ("small", 20), ("good", 1200)):
+            await adm.execute(f"CREATE TABLE {name} (cid TEXT, content TEXT, embedding vector(64), metadata JSONB, doc_id TEXT)")
+            await adm.execute(
+                f"INSERT INTO {name} SELECT '{name}' || i, 'Note ' || i, array_fill((i % 7 + 1)::real, ARRAY[64])::vector, '{{\"acl_groups\": [\"public\"]}}', 'd' || i FROM generate_series(1, {rows}) i"
+            )
+        await adm.execute("CREATE INDEX ON good USING hnsw (embedding vector_cosine_ops)")
+        await adm.execute("CREATE INDEX ON good (cid)")
+        await adm.close()
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        store = await db.app_store(allowed_legacy_tables=["public.*"])
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        for name in ("big", "small", "good"):
+            await svc.register_vector_kb(
+                VectorKBRegistration(
+                    kb_id=name, tenant_id="t1", domain_tag="x", source_type=KBSourceType.EXISTING_PGVECTOR_KB, table_name=name, embedding_dim=64, embedding_model_id="hash",
+                    column_mapping=VectorKBColumnMapping(id_column="cid"),
+                )
+            )
+        report = await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+        assert set(report.slow_sources) == {"big"} and not report.failed_kbs
+        assert "embedding" in report.slow_sources["big"] and "cid" in report.slow_sources["big"] and "1200" in report.slow_sources["big"]
+
+
+@pytest.mark.asyncio
 async def test_a_vector_table_in_another_database_needs_a_login_that_can_only_read() -> None:
     """What docs/enterprise_setup_explained.md promises to the team that owns the table."""
     import json

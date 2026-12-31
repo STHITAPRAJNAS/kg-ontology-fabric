@@ -104,6 +104,7 @@ def register_ingestion_and_build_routes(
             "chunks_synced": hydrated_cnt,
             "failed_kbs": dict(getattr(rep, "failed_kbs", {}) or {}),
             "skipped_missing_acl": dict(getattr(rep, "skipped_missing_acl", {}) or {}),
+            "slow_sources": dict(getattr(rep, "slow_sources", {}) or {}),
         }
 
     @app.post("/v1/kbs/{kb_id}/hydrate")

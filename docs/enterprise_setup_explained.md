@@ -80,6 +80,7 @@ curl -X POST $URL/v1/kbs/sync-legacy -H 'Content-Type: application/json' -d '{"t
 - Tables made by LlamaIndex need only `"column_mapping": {"layout": "llamaindex"}`.
 - Many tables at once: `POST /v1/kbs/register-batch`.
 - Connections: each process of the app keeps at most 4 to one of these databases (`KG_FABRIC_SOURCE_POOL_MAX`). With 3 servers of 2 processes and 2 workers, that is up to 32.
+- Indexes: the table should have a vector index (HNSW, `vector_cosine_ops`) and an index on its id. Without them it works, but every question that goes there reads the whole table. The answer of the sync names such tables under `slow_sources`.
 - Write the alias exactly as in `KG_FABRIC_PG_DSN_ALIASES`. An alias that is not listed there means the app's own database.
 
 ### 1b. Existing OpenSearch indexes

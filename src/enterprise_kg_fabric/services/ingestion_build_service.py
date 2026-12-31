@@ -803,6 +803,7 @@ class GraphIngestionAndBuildService:
             hydrated=hydrated_total,
             failed_kbs=failed_kbs,
             skipped_missing_acl=skipped_missing_acl,
+            slow_sources={k: v for k, v in getattr(self.vector_store, "slow_sources", {}).items() if k in {kb.kb_id for kb in registered_kbs} and (target_ids is None or k in target_ids)},
         )
 
     async def _apply_source_readers(self, tenant_id: str, kb_id: str, rows: Sequence[VectorChunkRecord]) -> int:

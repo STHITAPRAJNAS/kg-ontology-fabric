@@ -660,11 +660,16 @@ async def s17() -> None:
             used.append(j["llm_calls_used"])
             note("17", f"the {name} build ends without an error", j["status"] == "COMPLETED" and not j["dlq_count"], minutes=round((time.monotonic() - t) / 60, 1), llm_calls=j["llm_calls_used"], not_read=j["dlq_count"], error=j["error"])
         note("17", "the second build needs at most 5% of the calls", used[0] > 0 and used[1] <= 0.05 * used[0], first=used[0], second=used[1])
+    await _after_the_build()
+
+
+async def _after_the_build() -> None:
+    async with Api("ops", ADMIN) as ops:
         n = good(await ops.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
         note("17", "the graph for somebody without groups (for reading, no limit)", True, size=len(json.dumps(n)))
     async with Api("dev") as dev, Api("dev", ADMIN) as admin:
         cs = good(await admin.http.get("/v1/concepts", params={"tenant_id": co.TENANT}))
-        note("17", "there are definitions", len(cs) > 0, number=len(cs), titles=[c.get("title") for c in cs][:15])
+        note("17", "there are definitions", len(cs) > 0, definitions=len(cs), titles=[c.get("title") for c in cs][:15])
         p = await dev.ask("If stock-service fails, which other services are affected?", depth="wide")
         note("17", "facts of the graph reach a question", any(i["kind"] == "fact" for i in p["items"]), facts=[i["text"] for i in p["items"] if i["kind"] == "fact"][:6])
     await s2("17", " (with the graph)")
