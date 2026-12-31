@@ -141,7 +141,7 @@ class GraphQueryAndRetrievalService:
         self._databases_seen: tuple[float, dict[str, bool]] | None = None
         self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any], set[str]]] = {}
         self._profile_cache: dict[str, tuple[float, dict[str, list[KBProfile]]]] = {}
-        self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "16"))
+        self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "24"))
         self.cluster_retrain_drift = float(os.getenv("KG_FABRIC_CLUSTER_RETRAIN_DRIFT", "0.3"))
 
         self.route_latency_budgets_ms: dict[str, float] = dict(DEFAULT_ROUTE_LATENCY_BUDGETS_MS)

@@ -75,7 +75,7 @@ In an enterprise with 100+ existing `pgvector` stores, teams inevitably run **in
 
 `enterprise-kg-ontology-fabric` solves this without copying or re-embedding legacy tables:
 1. **Zero-Copy Reference Pointers (`KG_FABRIC_EXISTING_KB_STORAGE=reference`)**: Registered `pgvector` tables stay in place; the fabric stores lightweight pointer rows (`chunk_id`, SHA-256 hash, `acl_groups` — `92.8%` smaller than physical source tables at `2.12M` rows) and reads passage text by primary key only for shortlisted hits.
-2. **Centroid-Routed Multi-Model Query Fan-Out (`FederatedEmbeddingModelRouter`)**: Queries are embedded once per distinct `(embedding_model_id, embedding_dim)` family, sent to the KBs that fit best by topic group, words and word pairs (`KG_FABRIC_FANOUT_MAX_KBS=16`), searched in each KB's native HNSW index, and re-scored in the fabric's canonical space so no model dominates result lists.
+2. **Centroid-Routed Multi-Model Query Fan-Out (`FederatedEmbeddingModelRouter`)**: Queries are embedded once per distinct `(embedding_model_id, embedding_dim)` family, sent to the KBs that fit best by topic group, words and word pairs (`KG_FABRIC_FANOUT_MAX_KBS=24`), searched in each KB's native HNSW index, and re-scored in the fabric's canonical space so no model dominates result lists.
 3. **Compact Canonical Entity Index (`canonical_entity_embeddings`)**: Only extracted canonical entities (~1–3% of total chunk volume) are embedded into one shared HNSW entity index for cross-KB entity resolution and HippoRAG-2 seed matching.
 
 ---
@@ -145,7 +145,7 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_EMBEDDING_PROVIDER` | `hash` · `ollama` · `sentence_transformers` · `gemini` · `openai` · `bedrock` | Primary chunk & canonical entity embedding provider (`KG_FABRIC_EMBEDDING_MODEL` sets model ID) |
 | `KG_FABRIC_EXTRA_EMBEDDING_MODELS` | JSON map or `alias=provider:model[:dim],...` | Secondary native query encoders for zero-copy federated `pgvector` KBs (`KG_FABRIC_AUTO_RESOLVE_MODELS=true` auto-resolves known models) |
 | `KG_FABRIC_EXISTING_KB_STORAGE` | `reference` (default) · `copy` | `reference` keeps lightweight pointer rows (`92.8%` storage reduction) and queries legacy tables in place |
-| `KG_FABRIC_FANOUT_MAX_KBS` | Integer (`16` default, `0` = all) | How many source tables one question searches at most. They are chosen by topic group, words and word pairs. Run `POST /v1/clusters/rebuild` once after loading, and once after updating from a version before 2026-12-29 |
+| `KG_FABRIC_FANOUT_MAX_KBS` | Integer (`24` default, `0` = all) | How many source tables one question searches at most. They are chosen by topic group, words and word pairs. Run `POST /v1/clusters/rebuild` once after loading, and once after updating from a version before 2026-12-29 |
 | `KG_FABRIC_SOURCE_KEYWORD_POOL` | Integer (`40` default, `0` = off) | How many of the nearest passages of each searched source table are read and ranked by the words of the question. Nothing of them is stored |
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS` | Integer (no limit if unset) | Most LLM calls one build may make. Unfinished pages continue in the next build |
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS_PER_DOMAIN` / `KG_FABRIC_LLM_STAGE_SHARES` | Integer / JSON map | Limits per domain, and how the budget is divided between steps |

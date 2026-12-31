@@ -151,7 +151,17 @@ The test waited up to 900 seconds for an answer (`KG_FABRIC_LOCAL_LLM_TIMEOUT_SE
 
 ### Choosing the KBs
 
-Above `KG_FABRIC_FANOUT_MAX_KBS` (16) source tables, only the best fitting ones are searched.
+Above `KG_FABRIC_FANOUT_MAX_KBS` source tables, only the best fitting ones are searched. The default was 16 for the
+measurements below. Since 2026-12-30 it is 24. With 209 source tables, 130 of them messy copies
+([rehearsal](../examples/enterprise_rehearsal/README.md)), 80 development questions gave:
+
+| Tables searched | Right documents in the first five | In the package | Median time |
+|---|---:|---:|---:|
+| 16 | 71.8% | 77.4% | 0.45 s |
+| **24** | **77.3%** | **80.9%** | **0.54 s** |
+| 32 | 78.0% | 81.4% | 0.65 s |
+| all 209 | 75.5% | 82.6% | 3.2 s |
+
 
 | 16 of 70 KBs picked | Before: topic groups | Now: topic groups, words and word pairs |
 |---|---|---|

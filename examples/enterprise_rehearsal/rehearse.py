@@ -471,6 +471,7 @@ async def s10() -> None:
             ok = (await ann.http.get("/readyz")).json()["status"] == "ready"
         note("10", "Neo4j comes back without a restart of the app", ok, seconds=round(time.monotonic() - t0))
         compose("stop", "app-db")
+        await asyncio.sleep(3)  # the answer of /readyz is kept for two seconds
         ready = await ann.http.get("/readyz")
         note("16", "readiness tells that PostgreSQL is gone", ready.status_code == 503, status=ready.status_code)
         r = await ann.post("/v1/context", question)

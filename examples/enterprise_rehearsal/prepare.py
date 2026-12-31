@@ -12,6 +12,7 @@ import json
 import os
 import random
 import subprocess
+import time
 import sys
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,9 @@ async def messy_drives(c: asyncpg.Connection, kbs: list[str]) -> None:
 
 
 async def main() -> None:
+    if (WORK / "prepared").exists():  # `docker compose start` runs this again, in the middle of the working day
+        print("ready since", (WORK / "prepared").read_text(), flush=True)
+        return
     make_certificates(WORK)
     for name, text in FOLDER.items():
         (WORK / "hr" / name).parent.mkdir(parents=True, exist_ok=True)
@@ -180,6 +184,7 @@ async def main() -> None:
         ["kg-fabric", "migrate-db", "--app-role", "kg_app"], check=True,
         env={**os.environ, "PGVECTOR_DSN": APP, "KG_FABRIC_APP_ROLE_PASSWORD": APP_PASSWORD, "KG_FABRIC_CANONICAL_DIM": "384"},
     )  # fmt: skip
+    (WORK / "prepared").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
     print("ready", flush=True)
 
 
