@@ -80,6 +80,24 @@ One PC (6 cores, 40 GB) ran everything: all servers, all databases and the peopl
 
 Also worth knowing: scenario 4 was asked again after the build. The right documents among the first five had fallen from 76.7% to 72.7%, and those in the whole package had risen from 80.2% to 83.0%. The messy tables were there by then too (77.3% and 82.7% with them, before the build). With the graph of all pages: 71.5% and 83.0%, the same before and after the fix. So on these questions the graph did not help to find documents. The load test was slowest with it: 95% within 12.2 seconds.
 
+### Again after a permissions fix, the same day
+
+**These scenarios had missed a leak.** When pages with different readers stated the same fact, the readers of one page also got the quotes, names and attributes of the others. It was found by reading the code. No page of BrightCart repeated a fact of another one for other people, so scenarios 2 and 17 could not notice. Two wiki pages were added: one for Human Resources and one for Finance, both with facts that a page for all staff states too, and each with a secret.
+
+Scenarios 1, 2, 5, 15 and 17 on a fresh setup with the fix (`4b78823`):
+
+| | Result |
+|---|---|
+| 2 | Passed. 490 answers looked at, nothing in a wrong place |
+| 5 | Passed, all changes show |
+| 15 | Passed |
+| 17, default build | 5.5 minutes, 55 calls. Permissions passed, 490 answers looked at. **The same check as before failed:** the page for all staff has 37 words and was not read, so no fact reached the test question |
+| 17, graph of all pages | All checks passed, 23.5 minutes and 353 calls. 490 more answers looked at. Three facts stood on all three pages |
+
+**The old and the new code on this same graph:** with the old code, the finance analyst's export of the graph holds the code name of the investigation that only Human Resources may know. With the new code it does not, and it still holds everything from her own pages.
+
+Scenario 4 with the graph of all pages: 72.4% of the right documents among the first five. The other scenarios were not run again.
+
 ### Faults that the rehearsal found in the app, all fixed
 
 - After a start, the app could open many pools of connections to a database of another team and fill it.

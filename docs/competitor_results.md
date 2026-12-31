@@ -178,6 +178,6 @@ Limits of this test: ontology-anything `83b10846` ran `grounded_v17` with its ex
 - **Ahead of this project:** formal reasoning (HermiT). This project now checks SHACL rules for relations and properties and uses the class hierarchy, but runs no OWL reasoner. Also ahead: SQL answers through ontology mappings, governed metrics, a web interface, and an installer.
 - **Behind, or different:** access is granted per workspace. Its documentation describes no permissions per document. It runs entity extraction over the chunks of every ingested document. It needs an AWS account with Neptune, OpenSearch and Bedrock.
 
-## NVIDIA Auto Ontology: not comparable
+## NVIDIA Auto Ontology: test planned
 
-It drafts an ontology from database schemas and query history, and answers with SQL. It does not read wiki pages. A fair test needs a question set that mixes tables and documents, and none was run.
+[It](https://github.com/NVIDIA/auto-ontology) drafts an ontology from database schemas and query history, and its agent answers with SQL. It also takes uploaded documents now (read at `cd83e8c`, 2026-12-31). The plan and the rules of a test on one computer with one model: [`examples/ontology_products`](../examples/ontology_products/README.md). No results yet.
