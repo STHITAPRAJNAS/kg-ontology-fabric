@@ -122,4 +122,4 @@ For other tools, the app exports the same content in the standard formats OWL (m
 
 > Our knowledge is spread over many systems, and every team uses its own words. This app builds one shared dictionary of what things are and how they connect. AI makes the first draft and people correct it. With it, the app collects facts and explanations, each with its source. When an AI assistant gets a question, the app hands it the right knowledge from the right places, and only what the person asking may see.
 
-**More detail:** [The First Build, Step by Step](./first_build_explained.md) - [Writing the Ontology as Files](./ontology_as_files.md) - [How the App Works](./how_the_app_works.md)
+**More detail:** [Connecting an Enterprise's Systems](./enterprise_setup_explained.md) - [The First Build, Step by Step](./first_build_explained.md) - [Writing the Ontology as Files](./ontology_as_files.md) - [How the App Works](./how_the_app_works.md)

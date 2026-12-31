@@ -18,7 +18,7 @@ All data warehouse crawlers implement [`WarehouseCatalogAdapterPort`](../src/ent
 | **`snowflake`** | `SnowflakeCatalogAdapter` | RSA Key-Pair (`PKCS#8` PEM), SSO `authenticator`, or password; `INFORMATION_SCHEMA.{TABLES,COLUMNS}` + `SHOW PRIMARY KEYS` / `SHOW IMPORTED KEYS` + `LAST_ALTERED` incremental watermarks. |
 | **`postgres`** | `PostgresCatalogAdapter` | Read-only `information_schema` tables, columns, primary keys, and foreign keys (automatically skipping internal `kg_*` fabric tables). |
 | **`sqlite`** | `SqliteCatalogAdapter` | Read-only `?mode=ro` `sqlite_master`, `PRAGMA table_info`, and `PRAGMA foreign_key_list` introspection. |
-| **`dbt` & SQL Logs** | `DataPlatformCatalogIngestor` | `POST /v1/catalog/ingest-dbt` (`manifest.json` models, sources, tests, MetricFlow `semantic_models`) and `POST /v1/catalog/mine-sql-history` (`sqlglot` AST join & `CREATE TABLE AS SELECT` lineage discovery). |
+| **`dbt` & SQL Logs** | `DataPlatformCatalogIngestor` | `POST /v1/catalog/dbt-manifest` (`manifest.json` models, sources, tests, MetricFlow `semantic_models`) and `POST /v1/catalog/mine-sql-history` (`sqlglot` AST join & `CREATE TABLE AS SELECT` lineage discovery). |
 
 All connector credentials are referenced strictly by `KG_FABRIC_CONN_*` environment variable names (`validate_connector_secret_refs`), never persisted in plaintext inside PostgreSQL, and non-loopback warehouse hosts enforce `https://`.
 

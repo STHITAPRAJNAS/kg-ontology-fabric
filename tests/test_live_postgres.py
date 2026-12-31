@@ -242,6 +242,59 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
 
 
 @pytest.mark.asyncio
+async def test_a_vector_table_in_another_database_needs_a_login_that_can_only_read() -> None:
+    """What docs/enterprise_setup_explained.md promises to the team that owns the table."""
+    import json
+
+    import asyncpg
+
+    from enterprise_kg_fabric.models import ChunkSearchRequest, KBSourceType, VectorKBColumnMapping, VectorKBRegistration
+
+    async with _Db() as own, _Db() as theirs:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        reader = f"reader_{own.name[-10:]}"
+        adm = await theirs.admin()
+        await adm.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await adm.execute("CREATE SCHEMA support")
+        await adm.execute("CREATE TABLE support.faq_chunks (id TEXT PRIMARY KEY, content TEXT, embedding vector(64), metadata JSONB, doc_id TEXT)")
+        for i, (text, acl) in enumerate((("Unused headphones can be returned within thirty days.", ["public"]), ("Returned headphones cost us nine percent of the margin.", ["finance"]))):
+            vec = "[" + ",".join(f"{x:.6f}" for x in emb.embed_text(text)) + "]"
+            await adm.execute("INSERT INTO support.faq_chunks VALUES ($1, $2, $3::vector, $4::jsonb, $5)", f"c{i}", text, vec, json.dumps({"acl_groups": acl}), f"d{i}")
+        await adm.execute(f"CREATE ROLE {reader} LOGIN PASSWORD 'throwaway' NOSUPERUSER")
+        await adm.execute(f"GRANT USAGE ON SCHEMA support TO {reader}")
+        await adm.execute(f"GRANT SELECT ON support.faq_chunks TO {reader}")
+        try:
+            conn = await asyncpg.connect(_dsn(theirs.name, reader, "throwaway"))
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                await conn.execute("DELETE FROM support.faq_chunks")
+            await conn.close()
+            store = await own.app_store(allowed_legacy_tables=["support.*"], dsn_aliases={"service_db": _dsn(theirs.name, reader, "throwaway")})
+            svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+            await svc.register_vector_kb(
+                VectorKBRegistration(
+                    kb_id="faq", tenant_id="t1", domain_tag="service", source_type=KBSourceType.EXISTING_PGVECTOR_KB, postgres_dsn_alias="service_db",
+                    schema_name="support", table_name="faq_chunks", embedding_dim=64, embedding_model_id="hash",
+                    column_mapping=VectorKBColumnMapping(id_column="id"),
+                )
+            )
+            await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")
+            await svc.rebuild_chunk_clusters("t1")
+            hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="Can headphones be returned?", caller_acl_groups=["public"], top_k=5))
+            assert [h.doc_id for h in hits] == ["d0"] and "thirty days" in hits[0].text
+            assert store.source_search_failures_total == 0
+            mine = await own.admin()
+            assert await mine.fetchval("SELECT count(*) FROM unified_rag_chunks") == 2
+            assert await mine.fetchval("SELECT count(*) FROM unified_rag_chunks WHERE text <> ''") == 0, "only pointers"
+            await mine.close()
+        finally:
+            for st in own.stores:
+                await st.close()
+            await adm.execute(f"DROP OWNED BY {reader}")
+            await adm.execute(f"DROP ROLE {reader}")
+            await adm.close()
+
+
+@pytest.mark.asyncio
 async def test_words_of_the_question_count_in_a_source_table_that_has_vectors_only() -> None:
     """The nearest passages are read from the table, scored by the words of the question, and forgotten again."""
     import json
