@@ -74,6 +74,22 @@ Passages, answers and verdicts: [`examples/competitors/results`](../examples/com
 - **Judges:** blind as before. They agreed on true or not true for 1,166 of 1,214 facts.
 - **The tools find different things:** only 58 facts were given by both. ontology-anything gives more facts about parts of things and about what a rule applies to, this project more about who asked for, proposed or did something.
 
+### Sixty more new pages (2026-12-30)
+
+| 60 new passages, `qwen3.8:27b` for both | This project | ontology-anything |
+|---|---|---|
+| Facts given | 1,036 | 1,536 |
+| True, judge A / B | **1,004 / 1,003** | 906 / 908 |
+| Wrong, judge A / B | **32 / 33** | 630 / 628 |
+| Share of its facts that is right | **97%** | 59% |
+| Time | 182 minutes | **172 minutes** |
+
+- **The third test with this model.** The first was lost and the second was level, both are above. Between the second and this one, the project got the turning of reversed facts. Nothing was tuned on these 60 pages, and nothing was changed after the run. Code `e7fbdc7`, one run per tool.
+- **Judges:** blind as before, two for each of 8 parts. They agreed on true or not true for 2,335 of 2,384 facts. They are the same kind of model, so they can share a mistake. No person has checked the verdicts yet.
+- **Where the wrong facts of ontology-anything come from:** mostly a real connection with the wrong relation or direction (446 to 458 of about 630). This project holds such facts back for a person to look at: 439 on these pages.
+- **Different things again:** only 188 facts were given by both.
+- **On the 30 pages of the first test,** which have an answer key, the version before this one found 144 of 306 key facts and stepped into 9 of 91 traps. ontology-anything found 146 and stepped into 20. These pages were known by then, so this is no new test.
+
 ## ontology-anything: measured on its own public benchmark
 
 **First run.** 160 texts of the held-out set of ontology-anything, its labels, its schema of 3 classes and 9 relations, and its scoring rules. qwen3:8b for both, code `95669f5`, 2026-12-26.

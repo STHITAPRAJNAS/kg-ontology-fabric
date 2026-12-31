@@ -6,10 +6,11 @@ Last changed on 2026-12-30. This page gives the results, how each test was made 
 
 | Test | Public data | Compared with | Result |
 |---|---|---|---|
+| **Facts from company pages, larger model, third test** (qwen3.8:27b, 60 pages not read before) | EnterpriseRAG-Bench | ontology-anything | **Win.** 1,003 to 1,004 true facts against 906 to 908, and 32 to 33 wrong against 628 to 630. It is the third test with this model, after one lost and one level |
 | **Facts from company pages, small model** (qwen3:8b) | EnterpriseRAG-Bench, 30 unseen passages | ontology-anything | **Win.** 180 to 188 true facts against 26 to 29, and fewer than half as many wrong ones |
 | The same, slower thinking mode for the other tool | The same | ontology-anything | **Win.** 185 true facts against 57 to 60 |
-| **Facts from company pages, larger model** (qwen3.8:27b) | The same | ontology-anything | **Not won.** 94% of this project's facts are right against 57 to 59%, but ontology-anything finds a third more true ones: 381 to 393 against 287 |
-| **The same after a change**, on 30 pages not read before (qwen3.8:27b) | EnterpriseRAG-Bench | ontology-anything | **Level on true facts, far ahead on wrong ones.** 444 to 457 true against 437 to 450, and 33 to 46 wrong against 332 to 345. One of two judges sees it 6 true facts behind, so by our rule it is not a win |
+| The first test with the larger model (qwen3.8:27b) | EnterpriseRAG-Bench, the 30 passages of the small model | ontology-anything | **Not won.** 94% of this project's facts are right against 57 to 59%, but ontology-anything finds a third more true ones: 381 to 393 against 287 |
+| The second one, after a change, on 30 pages not read before | EnterpriseRAG-Bench | ontology-anything | **Level on true facts, far ahead on wrong ones.** 444 to 457 true against 437 to 450, and 33 to 46 wrong against 332 to 345. One of two judges sees it 6 true facts behind, so by our rule it is not a win |
 | **Finding documents** | EnterpriseRAG-Bench, 470 questions, up to 511,958 documents | LlamaIndex | **Win at all three sizes**, by 7 to 10 points |
 | | | Plain BM25 | **Level.** Ahead by about 1 to 2 points at 5,722 and 50,722 documents, behind by 1 with all of them |
 | **Finding documents in 70 outside tables**, without storing their text | EnterpriseRAG-Bench, 233 unused questions | Our own version of the day before | **Better:** 71% instead of 52% of the right documents in the first five. [Details](./scale_results.md#many-knowledge-bases-which-ones-to-search-and-how-2026-12-29). Not compared with another tool |
@@ -18,7 +19,7 @@ Last changed on 2026-12-30. This page gives the results, how each test was made 
 | Facts from short sentences | Our own 60 to 120 sentences | ontology-anything | **Mixed.** It finds more true facts, this project lets fewer false ones through |
 | AWS Context, Context Ontology Accelerator, NVIDIA Auto Ontology | None | | **Not tested side by side.** No claim is made |
 
-**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right names in Re-DocRED and CrossRE than ontology-anything, and more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it. The lead in true facts holds for the 8B model only. **With a larger model (`qwen3.8:27b`), say:** *"Both tools found about the same number of true facts on 30 new company pages. 91 to 93% of this project's facts were right, against 56 to 58% of those from ontology-anything."*
+**What you can say:** *"With the same local 8B model, this project found six to seven times as many true facts in unseen company pages as ontology-anything, and three times as many as its slower thinking mode. It also finds more of the right names in Re-DocRED and CrossRE than ontology-anything, and more of the right documents than LlamaIndex on EnterpriseRAG-Bench."* Name the model and the data with it. **With a larger model (`qwen3.8:27b`), say:** *"On 60 new company pages, 97% of this project's facts were right, against 59% of those from ontology-anything, and it found about 10% more true facts."* The first half is certain. The 10% can be chance: with other pages it could be anything from slightly fewer to a quarter more.
 
 **What you cannot say:** that it finds more facts than ontology-anything with every model, that it beats AWS Context or NVIDIA, that it beats BM25 at finding text, or that these numbers hold for Claude on Bedrock or for your own pages. None of that was shown.
 
@@ -75,6 +76,20 @@ Larger models now [check facts against the whole passage](./scale_results.md#a-l
 | Time | **50 minutes** | 77 minutes |
 
 **By the rule this is not a win, but close:** it asks for at least as many true facts with *each* judge, and judge A counts 6 fewer. Drawn again at random by passage, the difference in true facts is anything from 115 fewer to 139 more. That this project gives far fewer wrong facts is certain (186 to 418 fewer). Details: [comparison](./competitor_results.md#new-pages-after-the-change-2026-12-30).
+
+### Third test: 60 more new pages, a win (2026-12-30)
+
+After the second test one more thing was added: a fact that the passage states the other way round is [turned and checked again](./scale_results.md#a-larger-model-checks-facts-against-the-whole-passage-2026-12-30). Twice as many new pages, so that a small difference can be seen, and the same rule:
+
+| 60 new passages, `qwen3.8:27b` for both | This project | ontology-anything |
+|---|---|---|
+| Facts given | 1,036 | 1,536 |
+| True, judge A / B | **1,004 / 1,003** | 906 / 908 |
+| Wrong, judge A / B | **32 / 33** | 630 / 628 |
+| Share of its facts that is right | **97%** | 59% |
+| Time | 182 minutes | **172 minutes** |
+
+**By the rule this is a win:** more true facts and fewer wrong ones, for each judge. How sure is that? Drawn again at random by passage, the difference in true facts is anything from 48 fewer to 245 more, so the lead in true facts is likely but not proven. That it gives far fewer wrong facts is certain (471 to 740 fewer). Details: [comparison](./competitor_results.md#sixty-more-new-pages-2026-12-30).
 
 ### How the test was made fair
 
