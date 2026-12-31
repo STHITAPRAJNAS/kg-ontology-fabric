@@ -13,7 +13,13 @@ from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..adapters.graph_stores import InMemoryOpenCypherGraphEmulator, PropertyGraphStorePort
+from ..adapters.graph_stores import (
+    GraphReads,
+    InMemoryOpenCypherGraphEmulator,
+    PropertyGraphStorePort,
+    graph_missing,
+)
+from ..adapters.outage import store_is_gone
 from ..adapters.pgvector_store import InMemoryPgVectorStoreEmulator, PgVectorStorePort
 from ..adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
 from ..auth import get_current_principal
@@ -130,6 +136,9 @@ class GraphQueryAndRetrievalService:
         )
         self.topics_check_sec = float(os.getenv("KG_FABRIC_TOPICS_CHECK_SEC", "5"))
         self._topics_version: dict[str, tuple[float, str | None]] = {}
+        self._loading: dict[tuple[str, str], asyncio.Lock] = {}
+        self.ping_timeout_sec = 3.0
+        self._databases_seen: tuple[float, dict[str, bool]] | None = None
         self._cluster_cache: dict[str, tuple[float, list[Any], dict[Any, Any], set[str]]] = {}
         self._profile_cache: dict[str, tuple[float, dict[str, list[KBProfile]]]] = {}
         self.fanout_max_kbs = int(os.getenv("KG_FABRIC_FANOUT_MAX_KBS", "16"))
@@ -640,6 +649,14 @@ class GraphQueryAndRetrievalService:
             recs = by_kb.get(kb.kb_id)
             if not recs or (kb_ids and kb.kb_id not in kb_ids):
                 continue
+            # A group whose passages have no reader in common any more (see `resync_cluster_acls`) is hidden from
+            # everybody: its passages are put into groups again
+            recs = [r for r in recs if r.acl_groups != ["__no_shared_acl__"]]
+            if not recs:
+                sub = await self.rebuild_chunk_clusters(safe_tenant, kb_ids=[kb.kb_id])
+                report.kbs_retrained.append(kb.kb_id)
+                report.clusters_built += sub.clusters_built
+                continue
             sig_of = {r.cluster_id: ",".join(sorted(g.lower() for g in r.acl_groups)) for r in recs}
             known = {m for r in recs for m in r.member_chunk_ids}
             centroids = normalize_rows([r.centroid for r in recs])
@@ -787,14 +804,15 @@ class GraphQueryAndRetrievalService:
 
     async def _load_profiles(self, tenant_id: str) -> dict[str, list[KBProfile]]:
         await self._drop_old_topics(tenant_id)
-        cached = self._profile_cache.get(tenant_id)
-        if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
-            return cached[1]
-        out: dict[str, list[KBProfile]] = {}
-        for p in await self.vector_store.list_kb_profiles(tenant_id, include_shared=True):
-            out.setdefault(p.kb_id, []).append(p)
-        self._profile_cache[tenant_id] = (time.monotonic(), out)
-        return out
+        async with self._loading.setdefault(("words", tenant_id), asyncio.Lock()):  # one loads, the others wait for it
+            cached = self._profile_cache.get(tenant_id)
+            if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
+                return cached[1]
+            out: dict[str, list[KBProfile]] = {}
+            for p in await self.vector_store.list_kb_profiles(tenant_id, include_shared=True):
+                out.setdefault(p.kb_id, []).append(p)
+            self._profile_cache[tenant_id] = (time.monotonic(), out)
+            return out
 
     async def _word_counts(self, tenant_id: str, query: str, caller_acl_groups: list[str] | None = None) -> WordCounts | None:
         profiles = await self._load_profiles(tenant_id)
@@ -850,7 +868,8 @@ class GraphQueryAndRetrievalService:
         limit = self.fanout_max_kbs
         if limit <= 0 or len(kbs) <= limit:
             return kbs
-        clustered = {c.kb_id for c in (await self._load_chunk_clusters(tenant_id))[0]}
+        # Without topics (the graph is gone) the words of a KB still tell whether it fits
+        clustered = {c.kb_id for c in (await self._load_chunk_clusters(tenant_id))[0]} | set(await self._load_profiles(tenant_id))
         candidates = {kb.kb_id for kb in kbs if kb.kb_id in clustered}
         rankings, _, _ = await self._match_kbs(tenant_id, query, caller_acl_groups, candidates)
         fused = fuse_ranks((r, 1.0) for r in rankings)
@@ -878,11 +897,23 @@ class GraphQueryAndRetrievalService:
         self, tenant_id: str
     ) -> tuple[list[ChunkClusterRecord], dict[Any, Any]]:
         await self._drop_old_topics(tenant_id)
-        cached = self._cluster_cache.get(tenant_id)
-        if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
-            return cached[1], cached[2]
-        clusters = await self.graph_store.list_chunk_clusters(tenant_id, include_shared=True)
-        return self._prime_cluster_cache(tenant_id, clusters)
+        async with self._loading.setdefault(("topics", tenant_id), asyncio.Lock()):
+            cached = self._cluster_cache.get(tenant_id)
+            if cached and (time.monotonic() - cached[0]) < self.cluster_cache_ttl_sec:
+                return cached[1], cached[2]
+            reads = getattr(self.rag_engine, "graph_store", None)
+            if not getattr(reads, "gone", False):
+                try:
+                    clusters = await self.graph_store.list_chunk_clusters(tenant_id, include_shared=True)
+                    return self._prime_cluster_cache(tenant_id, clusters)
+                except Exception as exc:
+                    if not store_is_gone(exc):
+                        raise
+                    if isinstance(reads, GraphReads):
+                        reads.note_gone(exc)
+            if (noted := graph_missing.get()) is not None:
+                noted.append("topics")
+            return (cached[1], cached[2]) if cached else ([], {})
 
     def _record_route_latency(self, route_name: str, latency_ms: float) -> None:
         key = str(route_name).strip().upper() or "UNKNOWN"
@@ -976,6 +1007,7 @@ class GraphQueryAndRetrievalService:
             tenant_clusters: dict[str, int] = {}
             for tid in targets:
                 clusters, _ = await self._load_chunk_clusters(tid)
+                await self._load_profiles(tid)
                 tenant_clusters[tid] = len(clusters)
 
             report = {
@@ -993,6 +1025,23 @@ class GraphQueryAndRetrievalService:
             raise
         finally:
             self._warmup_in_progress = False
+
+    async def databases_reachable(self) -> dict[str, bool]:
+        """Asks PostgreSQL and the graph, at most every two seconds."""
+        if self._databases_seen and time.monotonic() - self._databases_seen[0] < 2.0:
+            return self._databases_seen[1]
+
+        async def ok(store: Any) -> bool:
+            try:
+                await asyncio.wait_for(store.ping(), self.ping_timeout_sec)
+                return True
+            except Exception as exc:
+                logger.warning("%s cannot be reached: %s: %s", type(store).__name__, type(exc).__name__, exc)
+                return False
+
+        postgres, graph = await asyncio.gather(ok(self.vector_store), ok(self.graph_store))
+        self._databases_seen = (time.monotonic(), {"postgres": postgres, "graph": graph})
+        return self._databases_seen[1]
 
     def get_readiness_status(self) -> dict[str, Any]:
         if self._warmup_in_progress:

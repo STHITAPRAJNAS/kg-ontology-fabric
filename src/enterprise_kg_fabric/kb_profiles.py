@@ -11,7 +11,6 @@ choice that a hidden passage exists.
 from __future__ import annotations
 
 import math
-import re
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
@@ -20,7 +19,6 @@ from pydantic import BaseModel, Field
 
 from .chunk_clusters import _np
 
-_WORD = re.compile(r"[^\W_]+")
 _COMMON = frozenset(
     "a an the and or of to in for with is are was were be been by on at from that this it as its their our we i you they do does "
     "did how what when where which who why should would could can may must not no if then than into about after before any all us "
@@ -40,8 +38,20 @@ class KBProfile(BaseModel):
     counts: bytes = b""
 
 
+class _WordsOnly(dict[int, int]):
+    """For `str.translate`: what belongs to no word becomes a space."""
+
+    def __missing__(self, char: int) -> int:
+        self[char] = char if chr(char).isalnum() else 32
+        return self[char]
+
+
+_WORDS_ONLY = _WordsOnly()
+
+
 def split_words(text: str) -> list[str]:
-    return _WORD.findall(text.lower())
+    """Letters and digits, in lower case. A thousand passages per question go through here, so no regular expression."""
+    return text.lower().translate(_WORDS_ONLY).split()
 
 
 def telling_words(tokens: Sequence[str]) -> list[str]:
@@ -240,8 +250,9 @@ def keyword_scores(query: str, texts: Sequence[str], counts: WordCounts | None) 
         sets = [set(s) for s in split]
         counts = WordCounts(len(texts), sum(map(len, split)) / max(1, len(split)), {w: sum(w in s for s in sets) for w in words})
     weight = {w: math.log(1 + (counts.passages - n + 0.5) / (n + 0.5)) for w in words for n in [min(counts.holding.get(w, 0), counts.passages)]}
-    out = []
+    out, words_set = [], set(words)
     for s in split:
         long = 1.2 * (0.25 + 0.75 * len(s) / max(1.0, counts.avg_words))
-        out.append(sum(weight[w] * n * 2.2 / (n + long) for w in words if (n := s.count(w))))
+        there = words_set.intersection(s)
+        out.append(sum(weight[w] * n * 2.2 / (n + long) for w in words if w in there for n in (s.count(w),)) if there else 0)
     return out

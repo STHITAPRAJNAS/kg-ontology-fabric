@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from array import array
 import fnmatch
 import hashlib
 import json
@@ -9,13 +8,16 @@ import logging
 import math
 import os
 import re
+import time
 from abc import ABC, abstractmethod
+from array import array
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Iterable, NamedTuple, Sequence
 
 from ..kb_profiles import KBProfile, keyword_scores
+from .outage import store_is_gone
 from ..models import (
     SHARED_TENANT_ID,
     CommunitySummaryRecord,
@@ -182,6 +184,7 @@ _KEYWORDS_WORKED_OUT = """
                     SELECT c.chunk_id, c.tsv || ''::tsvector AS tsv
                     FROM unified_rag_chunks c
                     WHERE $3::text <> ''
+                      AND c.text <> ''
                       AND c.tsv @@ $3::text::tsquery
                       AND c.tenant_id = ANY($1::text[])
                       AND ($5::text[] IS NULL OR c.kb_id = ANY($5::text[]))
@@ -540,6 +543,10 @@ CREATE INDEX IF NOT EXISTS idx_unified_chunks_page_key
 -- For filters that few passages pass. Rows that only point at another table hold no vector
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_with_vector
     ON unified_rag_chunks (tenant_id, kb_id) WHERE canonical_embedding IS NOT NULL;
+-- With row-level security PostgreSQL does not use the index on `tsv` (`@@` is not marked as leakproof), so the
+-- keyword search reads all rows of the tenant. This leaves out those that only point at another table
+CREATE INDEX IF NOT EXISTS idx_unified_chunks_with_text
+    ON unified_rag_chunks (tenant_id, kb_id) WHERE text <> '';
 
 CREATE INDEX IF NOT EXISTS idx_unified_chunks_acl_gin
     ON unified_rag_chunks USING gin (acl_groups);
@@ -1445,6 +1452,9 @@ class PgVectorStorePort(ABC):
         self, tenant_id: str, chunk_ids: Sequence[str] | None = None
     ) -> dict[str, list[str]]:
         return {}
+
+    async def ping(self) -> None:
+        """Raises if the database cannot be reached."""
 
     async def fetch_row_readers(self, tenant_id: str, kb_id: str) -> dict[str, tuple[list[str], list[str] | None]]:
         """Of every stored row of a source table: its readers, and the readers its source named at the last sync."""
@@ -3271,6 +3281,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         # Best hits per foreign embedding model that are embedded again to rank them with the others
         self.rescore_per_model = max(1, int(os.getenv("KG_FABRIC_RESCORE_PER_MODEL", "20")))
         self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
+        self._source_again_at: dict[str, float] = {}
+        self._few_vectors: dict[tuple[str, ...], tuple[float, bool]] = {}
+        self._kbs_seen: dict[tuple[str | None, bool], tuple[float, list[VectorKBRegistration]]] = {}
         self.canonical_dim = canonical_dim
         self.auto_init_schema = auto_init_schema
         self.model_router = model_router or FederatedEmbeddingModelRouter(embedding_provider)
@@ -3482,6 +3495,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 await self._pool.release(conn)
 
     async def register_kb(self, registration: VectorKBRegistration) -> None:
+        self._kbs_seen.clear()
         async with self._scoped_conn("*") as conn:
             existing_owner = await conn.fetchval(
                 "SELECT tenant_id FROM kb_federation_registry WHERE kb_id = $1",
@@ -3537,6 +3551,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             )
 
     async def unregister_kb_chunks(self, tenant_id: str, kb_id: str) -> list[str]:
+        self._kbs_seen.clear()
         async with self._scoped_conn("*") as conn:
             owner = await conn.fetchval(
                 "SELECT tenant_id FROM kb_federation_registry WHERE kb_id = $1", kb_id
@@ -3926,6 +3941,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 acl_map[str(r["chunk_id"])] = [str(g) for g in parsed] if parsed else ["public"]
             return acl_map
 
+    async def ping(self) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute("SELECT 1")
+
     async def fetch_row_readers(self, tenant_id: str, kb_id: str) -> dict[str, tuple[list[str], list[str] | None]]:
         async with self._scoped_conn(tenant_id) as conn:
             rows = await conn.fetch(
@@ -3997,6 +4017,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             return updated_cids
 
     async def purge_tenant(self, tenant_id: str) -> dict[str, int]:
+        self._kbs_seen.clear()
         async with self._scoped_conn(tenant_id) as conn:
             kbs = await conn.fetch(
                 "SELECT kb_id FROM kb_federation_registry WHERE tenant_id = $1", tenant_id
@@ -4734,7 +4755,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             for kb in (
                 kbs
                 if kbs is not None
-                else await self.list_registered_kbs(tenant_id=tenant_id, include_shared=True)
+                else await self._kbs_for_questions(tenant_id, True)
             )
             if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
         }
@@ -6381,6 +6402,26 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         finally:
             self._lex_refreshing.discard(tenant_id)
 
+    async def _kbs_for_questions(self, tenant_id: str | None, include_shared: bool) -> list[VectorKBRegistration]:
+        """The registry, read again after five seconds. One question needs it several times, with hundreds of KBs in it."""
+        at, kbs = self._kbs_seen.get((tenant_id, include_shared), (0.0, []))
+        if not at or time.monotonic() - at > 5.0:
+            kbs = await self.list_registered_kbs(tenant_id=tenant_id, include_shared=include_shared)
+            self._kbs_seen[(tenant_id, include_shared)] = (time.monotonic(), kbs)
+        return list(kbs)
+
+    async def _has_few_vectors(self, conn: Any, tids: list[str], few: int = 5000) -> bool:
+        key = tuple(tids)
+        at, known = self._few_vectors.get(key, (0.0, False))
+        if time.monotonic() - at > 60.0 or not at:
+            n = await conn.fetchval(
+                "SELECT count(*) FROM (SELECT 1 FROM unified_rag_chunks WHERE tenant_id = ANY($1::text[]) "
+                f"AND canonical_embedding IS NOT NULL LIMIT {few + 1}) x", tids,
+            )
+            known = n <= few
+            self._few_vectors[key] = (time.monotonic(), known)
+        return known
+
     async def hybrid_search_chunks(
         self,
         tenant_id: str,
@@ -6454,12 +6495,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         )
         args = (tids, vec_str, words, pool_k, kb_filter, dom_exact, pool_k, acl_list, dom_prefixes, *scoring)
         async with self._scoped_conn(tenant_id) as conn:
-            await self._widen_vector_scan(conn, pool_k)
-            rows = await conn.fetch(sql, *args)
-            if not rows or rows[0]["n_dense"] < pool_k:
-                # Only a small part of the table passes the filters, and the index gave up before it found
-                # enough of it. Reading that part in full is cheap. `+ 0` keeps the index out.
-                rows = await conn.fetch(sql.replace("canonical_embedding <=> $2::vector", "(canonical_embedding <=> $2::vector) + 0"), *args)
+            # `+ 0` keeps the vector index out. Reading in full is cheap where a tenant has few passages of its own,
+            # or where only a small part of the table passes the filters and the index gave up too early
+            exact = sql.replace("canonical_embedding <=> $2::vector", "(canonical_embedding <=> $2::vector) + 0")
+            if await self._has_few_vectors(conn, tids):
+                rows = await conn.fetch(exact, *args)
+            else:
+                await self._widen_vector_scan(conn, pool_k)
+                rows = await conn.fetch(sql, *args)
+                if not rows or rows[0]["n_dense"] < pool_k:
+                    rows = await conn.fetch(exact, *args)
             caller_acls = {g.lower() for g in caller_acl_groups} if caller_acl_groups is not None else None
             results: list[RetrievedChunkContext] = []
             for r in rows:
@@ -6498,7 +6543,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         spread = False
         if self.allowed_legacy_tables:
             try:
-                kbs = await self.list_registered_kbs(tenant_id=tenant_id, include_shared=include_shared)
+                kbs = await self._kbs_for_questions(tenant_id, include_shared)
             except Exception:
                 kbs = []
             legacy_kbs = [
@@ -6525,6 +6570,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 # read. Fetch more for a restricted caller, or hidden rows would crowd out visible ones.
                 per_kb = max(top_k, self.source_keyword_pool)
                 fetch_k = per_kb if caller_acl_groups is None else max(per_kb, top_k * 10)
+                # Most tables hide few rows from a caller: twice what is needed first, all of it only where that was not enough
+                first_k = min(fetch_k, 2 * per_kb)
 
                 def _legacy_select(kb: VectorKBRegistration, k: int) -> str:
                     cm = kb.column_mapping
@@ -6550,7 +6597,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         f'ORDER BY "{cm.embedding_column}" <=> $1::vector LIMIT $2)'
                     )
 
-                async def _query_legacy_batch(batch: list[VectorKBRegistration]) -> list[Any]:
+                async def _query_legacy_batch(batch: list[VectorKBRegistration], k_rows: int) -> list[Any]:
                     """
                     One statement for a few KBs that share a database and an embedding model: a
                     transaction per KB cost five round trips each, which capped an API process at
@@ -6558,14 +6605,24 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     its own so one broken KB cannot hide the others.
                     """
                     n_vec_str = group_vec_lits[(batch[0].embedding_model_id, batch[0].embedding_dim)]
+                    alias = batch[0].postgres_dsn_alias or "primary"
                     async with sem:
+                        if time.monotonic() < self._source_again_at.get(alias, 0.0):
+                            self.source_search_failures_total += len(batch)
+                            return [ConnectionError(alias)] * len(batch)
                         try:
                             selects = [_legacy_select(kb, k) for k, kb in enumerate(batch)]
                             async with self._scoped_alias_conn(batch[0].postgres_dsn_alias, batch[0].tenant_id) as lconn:
-                                await lconn.execute(f"SET LOCAL hnsw.ef_search = {min(1000, max(40, fetch_k))}")
-                                rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, fetch_k)
+                                await lconn.execute(f"SET LOCAL hnsw.ef_search = {min(1000, max(40, k_rows))}")
+                                rows = await lconn.fetch(" UNION ALL ".join(selects), n_vec_str, k_rows)
                             return [(kb, [r for r in rows if r["k"] == k]) for k, kb in enumerate(batch)]
                         except Exception as exc:
+                            if store_is_gone(exc):
+                                # The database does not answer: asking it once per KB would only take time
+                                self._source_again_at[alias] = time.monotonic() + 10.0
+                                self.source_search_failures_total += len(batch)
+                                logger.warning("The source database '%s' cannot be reached: %s", alias, exc)
+                                return [exc] * len(batch)
                             if len(batch) == 1:
                                 # Results still come from the other KBs, so say that this one is missing
                                 self.source_search_failures_total += 1
@@ -6573,48 +6630,41 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                     "Search of source table for KB '%s' failed: %s", batch[0].kb_id, exc
                                 )
                                 return [exc]
-                    retried = await asyncio.gather(*[_query_legacy_batch([kb]) for kb in batch])
+                    retried = await asyncio.gather(*[_query_legacy_batch([kb], k_rows) for kb in batch])
                     return [o for outs in retried for o in outs]
 
-                by_source: dict[tuple[str, str, str, int], list[VectorKBRegistration]] = {}
-                for kb in legacy_kbs:
-                    by_source.setdefault(
-                        (kb.postgres_dsn_alias or "primary", kb.tenant_id, kb.embedding_model_id, kb.embedding_dim), []
-                    ).append(kb)
-                per_stmt = 4  # measured: latency as low as one KB per statement, twice the throughput
-                leg_outcomes = [
-                    o
-                    for outs in await asyncio.gather(
-                        *[
-                            _query_legacy_batch(group[i : i + per_stmt])
-                            for group in by_source.values()
-                            for i in range(0, len(group), per_stmt)
-                        ]
-                    )
-                    for o in outs
-                ]
-                hits_of = [
-                    [f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}" for lr in o[1]]
-                    for o in leg_outcomes
-                    if not isinstance(o, BaseException)
-                ]
+                async def _search_tables(tables: list[VectorKBRegistration], k_rows: int) -> list[Any]:
+                    by_source: dict[tuple[str, str, str, int], list[VectorKBRegistration]] = {}
+                    for kb in tables:
+                        by_source.setdefault(
+                            (kb.postgres_dsn_alias or "primary", kb.tenant_id, kb.embedding_model_id, kb.embedding_dim), []
+                        ).append(kb)
+                    per_stmt = 4  # measured: latency as low as one KB per statement, twice the throughput
+                    return [
+                        o
+                        for outs in await asyncio.gather(
+                            *[
+                                _query_legacy_batch(group[i : i + per_stmt], k_rows)
+                                for group in by_source.values()
+                                for i in range(0, len(group), per_stmt)
+                            ]
+                        )
+                        for o in outs
+                    ]
+
                 pointers: dict[str, Any] = {}
                 pointer_acls: dict[str, Any] = {}
-                # The rights of the nearest hits first, and of the others only where too few of these are
-                # visible: reading them for every hit took most of the time of a question on many KBs
-                first_part = 2 * per_kb
-                for part in (0, 1):
+
+                async def _read_rights(outcomes: list[Any]) -> None:
                     wanted = [
                         cid
-                        for cids in hits_of
-                        for cid in (
-                            cids[:first_part]
-                            if part == 0
-                            else cids[first_part:] if sum(c in pointer_acls for c in cids[:first_part]) < per_kb else []
-                        )
+                        for o in outcomes
+                        if not isinstance(o, BaseException)
+                        for lr in o[1]
+                        if (cid := f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}") not in pointers
                     ]
                     if not wanted:
-                        continue
+                        return
                     async with self._scoped_conn(tenant_id) as pconn:
                         found = await pconn.fetch(
                             "SELECT chunk_id, acl_groups, doc_id, metadata->>'page_id' AS page_id, "
@@ -6630,6 +6680,20 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         held = {str(g).lower() for g in groups}
                         if caller_acls is None or "public" in held or caller_acls & held:
                             pointer_acls[cid] = groups
+
+                leg_outcomes = await _search_tables(legacy_kbs, first_k)
+                await _read_rights(leg_outcomes)
+                short = [
+                    o[0]
+                    for o in leg_outcomes
+                    if first_k < fetch_k and not isinstance(o, BaseException) and len(o[1]) >= first_k
+                    and sum(f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}" in pointer_acls for lr in o[1]) < per_kb
+                ]
+                if short:
+                    again = await _search_tables(short, fetch_k)
+                    await _read_rights(again)
+                    ids = {kb.kb_id for kb in short}
+                    leg_outcomes = [o for o in leg_outcomes if isinstance(o, BaseException) or o[0].kb_id not in ids] + again
                 if caller_acls is not None:
                     # So many near hits were hidden that visible ones may have been cut off:
                     # search those KBs again exactly, among permitted rows only

@@ -281,6 +281,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             workers=args.workers,
+            # Longer than the 60 seconds of usual load balancers. If the server closes an idle connection first,
+            # the balancer can send a request into it, and the caller gets an error
+            timeout_keep_alive=int(os.getenv("KG_FABRIC_KEEP_ALIVE_SEC", "75")),
             **(hang if set(hang) <= set(inspect.signature(uvicorn.run).parameters) else {}),
         )
         return 0

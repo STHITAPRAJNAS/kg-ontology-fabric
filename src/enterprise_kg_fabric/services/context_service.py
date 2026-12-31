@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..adapters.graph_stores import graph_missing
 from .. import concept_flow
 from ..auth import get_current_principal
 from ..graph_analytics import _is_acl_allowed as is_acl_allowed
@@ -107,6 +108,9 @@ class OntologyTerm(BaseModel):
     rules: list[str] = Field(default_factory=list)
 
 
+GRAPH_MISSING = "Note: the graph cannot be reached right now. Passages are complete, but facts and tables may be missing."
+
+
 class ContextPack(BaseModel):
     query: str
     answerable: bool = Field(
@@ -146,6 +150,18 @@ class ContextService:
         self.svc = service
 
     async def get_context(self, req: ContextRequest) -> ContextPack:
+        noted: list[str] = []
+        token = graph_missing.set(noted)
+        try:
+            pack = await self._get_context(req)
+        finally:
+            graph_missing.reset(token)
+        if noted:
+            pack.hint = f"{GRAPH_MISSING} {pack.hint}".strip()
+            pack.text = f"{pack.text.rstrip()}\n\n{GRAPH_MISSING}\n"
+        return pack
+
+    async def _get_context(self, req: ContextRequest) -> ContextPack:
         tenant, acls = self.svc.security.enforce_principal(req.tenant_id, req.caller_acl_groups, required_role="reader")
         base = GraphRAGQueryRequest(
             tenant_id=tenant, query=req.query, caller_acl_groups=acls, domain_filter=req.domain_filter,
@@ -297,7 +313,7 @@ class ContextService:
                 wanted.setdefault(name.lower(), f"Named by the sources of '{rec.title}'")
         out: dict[str, TablePointer] = {}
         for name, why in list(wanted.items())[:20]:
-            hits = await self.svc.graph_store.search_entities_indexed(
+            hits = await self.svc.rag_engine.graph_store.search_entities_indexed(
                 tenant_id=tenant, query=name, limit=25, include_quarantined=False, caller_acl_groups=acls
             )
             fits = {
@@ -336,7 +352,7 @@ class ContextService:
         for name in names:
             if len(out) == MAX_MATCHING_TABLES:
                 break
-            found = await self.svc.graph_store.search_entities_indexed(
+            found = await self.svc.rag_engine.graph_store.search_entities_indexed(
                 tenant_id=tenant, query=name, limit=5, include_quarantined=False, caller_acl_groups=acls
             )
             table = next((e for e in found if e.ontology_class == "DataTable" and e.canonical_name == name and is_acl_allowed(e.acl_groups, acls)), None)
@@ -345,7 +361,7 @@ class ContextService:
         return out
 
     async def _pointer(self, tenant: str, acls: list[str] | None, table: Any, why: str) -> TablePointer:
-        facts, _ = await self.svc.graph_store.expand_k_hop_subgraph(
+        facts, _ = await self.svc.rag_engine.graph_store.expand_k_hop_subgraph(
             tenant_id=tenant, seed_entity_ids=[table.entity_id], max_hops=1, caller_acl_groups=acls
         )
         prefix = table.canonical_name.lower() + "."

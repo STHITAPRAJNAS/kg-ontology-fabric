@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
@@ -442,6 +444,52 @@ async def test_new_readers_of_a_row_count_at_the_next_sync(with_time: bool) -> N
         await adm.execute("UPDATE unified_rag_chunks SET metadata = metadata - 'source_acl'")
         got = await sync(*[(n, '{"acl_groups": ["staff"]}') for n in ("n6", "n7")])
         assert "n6" not in got["staff"] and "n7" in got["staff"]
+        await adm.close()
+
+
+@pytest.mark.asyncio
+async def test_pointers_do_not_slow_down_the_search_in_the_own_passages() -> None:
+    """Rows that only point at a team's table are the most by far. A question must not read through all of them."""
+    from enterprise_kg_fabric import RawDocumentInput
+    from enterprise_kg_fabric.models import ChunkSearchRequest
+
+    async with _Db() as db:
+        emb = SemanticFeatureHashEmbeddingProvider(default_dim=64)
+        store = await db.app_store()
+        svc = EnterpriseKGOntologyService(vector_store=store, embedding_provider=emb, canonical_embedding_dim=64)
+        await svc.ingest_raw_documents([RawDocumentInput(doc_id=f"d{i}", kb_id="own", tenant_id="t1", domain_tag="x", title="", content=f"Return policy number {i} for unused products.") for i in range(30)])
+        adm = await db.admin()
+        await adm.execute(
+            "INSERT INTO unified_rag_chunks (chunk_id, kb_id, tenant_id, domain_tag, doc_id, text, content_sha256, metadata) "
+            "SELECT 'p' || g, 'bought', 't1', 'x', 'd' || g, '', md5(g::text), '{\"storage\": \"reference\"}' FROM generate_series(1, 60000) g"
+        )
+        await adm.execute("VACUUM ANALYZE unified_rag_chunks")
+        seen: list[tuple[str, tuple]] = []
+        scoped = store._scoped_conn
+
+        class Spy:
+            def __init__(self, conn: Any) -> None:
+                self._conn = conn
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._conn, name)
+
+            async def fetch(self, sql: str, *args: Any) -> Any:
+                if "dense AS (" in sql:
+                    plan = await self._conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS) {sql}", *args)
+                    seen.append(("\n".join(r[0] for r in plan), args))
+                return await self._conn.fetch(sql, *args)
+
+        @asynccontextmanager
+        async def spying(tenant_id: str) -> Any:
+            async with scoped(tenant_id) as conn:
+                yield Spy(conn)
+
+        store._scoped_conn = spying  # type: ignore[method-assign]
+        hits = await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="return policy number 7", caller_acl_groups=["public"], top_k=5))
+        assert len(hits) == 5 and "number 7" in hits[0].text
+        assert len(seen) == 1, "the search runs once"
+        assert "Seq Scan on unified_rag_chunks" not in seen[0][0], seen[0][0]
         await adm.close()
 
 

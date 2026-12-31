@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import concept_flow
-from .adapters.graph_stores import PropertyGraphStorePort
+from .adapters.graph_stores import GraphReads, PropertyGraphStorePort
 from .adapters.pgvector_store import PgVectorStorePort
 from .adaptive_router import AdaptiveQueryRouter, PluggableCrossEncoderReranker
 from .concept_models import ConceptRecord
@@ -50,7 +50,7 @@ class EnterpriseHybridGraphRAGEngine:
         answer_synthesizer: Any | None = None,
     ):
         self.vector_store = vector_store
-        self.graph_store = graph_store
+        self.graph_store: Any = GraphReads(graph_store)
         self.embedding_provider = embedding_provider
         self.canonical_dim = canonical_dim
         self.graph_analytics = graph_analytics or GraphAnalyticsEngine(

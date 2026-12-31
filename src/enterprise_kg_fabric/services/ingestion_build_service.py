@@ -758,7 +758,7 @@ class GraphIngestionAndBuildService:
 
             changed = (await self.retract_rows_deleted_at_source(tenant_id, kb))["retracted"]
             if is_pg:
-                await self._apply_source_readers(tenant_id, kb.kb_id, legacy_chunks)
+                changed += await self._apply_source_readers(tenant_id, kb.kb_id, legacy_chunks)
             if not legacy_chunks:
                 if changed and self._clusters is not None:
                     await self._clusters.update_clusters_if_built(tenant_id, kb.kb_id)
@@ -800,8 +800,8 @@ class GraphIngestionAndBuildService:
             skipped_missing_acl=skipped_missing_acl,
         )
 
-    async def _apply_source_readers(self, tenant_id: str, kb_id: str, rows: Sequence[VectorChunkRecord]) -> None:
-        """New readers of rows that are stored already. A row can get other readers without a change of its text."""
+    async def _apply_source_readers(self, tenant_id: str, kb_id: str, rows: Sequence[VectorChunkRecord]) -> int:
+        """New readers of rows that are stored already, and how many rows that are. A row can get other readers without a change of its text."""
         stored = await self.vector_store.fetch_row_readers(tenant_id, kb_id)
         refused = getattr(self.vector_store, "last_refused_rows", {}).get(kb_id, [])
         at_source = {c.chunk_id: sorted(c.acl_groups) for c in rows} | {cid: [] for cid in refused if cid in stored}
@@ -825,6 +825,7 @@ class GraphIngestionAndBuildService:
             await self._apply_acl_grants(tenant_id, [{"kb_id": kb_id, "acl_groups": list(g), "chunk_ids": ids} for g, ids in grants.items()])
         if noted:
             await self.vector_store.note_source_readers(tenant_id, kb_id, noted)
+        return sum(map(len, grants.values()))
 
     async def repair_legacy_acls(
         self,

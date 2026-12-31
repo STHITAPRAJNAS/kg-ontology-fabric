@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import logging
+import os
+import time
 import asyncio
 import json
 import re
+from contextvars import ContextVar
 from abc import ABC, abstractmethod
 from collections import deque
 from typing import Any, Sequence
 
+from .outage import store_is_gone
 from ..models import (
     SHARED_TENANT_ID,
     EnterpriseCompiledTBox,
@@ -17,6 +22,9 @@ from ..models import (
     UpperOntologyCategory,
     domain_matches_filter,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _graph_read_tenants(tenant_id: str, include_shared: bool = True) -> list[str]:
@@ -151,6 +159,9 @@ class PropertyGraphStorePort(ABC):
                 if eid in id_set and eid not in out:
                     out[eid] = ent
         return out
+
+    async def ping(self) -> None:
+        """Raises if the graph cannot be reached."""
 
     async def count_entities(self, tenant_id: str) -> int:
         """Returns the total entity count for a tenant (used to gate inline vs external Leiden)."""
@@ -1099,6 +1110,7 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
                 self.uri, auth=(self.username, self.password),
                 # A new graph has no labels yet. Neo4j says so for every name of every query, a page of log each time
                 notifications_disabled_categories=["UNRECOGNIZED"],
+                connection_timeout=float(os.environ.get("KG_FABRIC_GRAPH_CONNECT_TIMEOUT_SEC", "5")),
             )
         return self._driver
 
@@ -1106,6 +1118,10 @@ class Neo4jOpenCypherGraphAdapter(PropertyGraphStorePort):
         if self._driver is not None:
             await self._driver.close()
             self._driver = None
+
+    async def ping(self) -> None:
+        async with self._get_driver().session() as session:
+            await (await session.run("RETURN 1")).consume()
 
     async def persist_ontology_tbox(self, tbox: EnterpriseCompiledTBox) -> None:
         driver = self._get_driver()
@@ -3273,6 +3289,9 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             )
         return len(upd_ents), len(upd_edges)
 
+    async def ping(self) -> None:
+        await self.execute_opencypher("RETURN 1 AS ok")
+
     async def execute_opencypher(
         self,
         tenant_id: str,
@@ -3435,3 +3454,50 @@ class NeptuneOpenCypherGraphAdapter(PropertyGraphStorePort):
             {"tenant_id": tenant_id},
         )
         return int(res[0].get("cnt", 0)) if res else 0
+
+
+graph_missing: ContextVar[list[str] | None] = ContextVar("graph_missing", default=None)
+
+
+class GraphReads:
+    """
+    The graph as questions see it. The graph adds facts to an answer, so a graph that cannot be reached must
+    not end the question: lookups give nothing, `graph_missing` notes it, and for some seconds it is not asked again.
+    """
+
+    _NOTHING: dict[str, Any] = {
+        "search_entities_indexed": list, "get_entity_by_id": lambda: None, "expand_k_hop_subgraph": lambda: ([], []),
+        "fetch_ego_subgraph": lambda: ({}, []), "get_all_entities": dict, "get_all_edges": list, "execute_opencypher": list,
+    }  # fmt: skip
+    pause_sec = 10.0
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+        self._again_at = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._store, name)
+        if name not in self._NOTHING:
+            return target
+
+        async def read(*args: Any, **kw: Any) -> Any:
+            if time.monotonic() >= self._again_at:
+                try:
+                    return await target(*args, **kw)
+                except Exception as exc:
+                    if not store_is_gone(exc):
+                        raise
+                    self.note_gone(exc)
+            if (noted := graph_missing.get()) is not None:
+                noted.append(name)
+            return self._NOTHING[name]()
+
+        return read
+
+    @property
+    def gone(self) -> bool:
+        return time.monotonic() < self._again_at
+
+    def note_gone(self, exc: BaseException) -> None:
+        self._again_at = time.monotonic() + self.pause_sec
+        logger.warning("The graph cannot be reached, questions are answered from passages: %s", exc)

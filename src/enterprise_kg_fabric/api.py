@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+import socket
 import json
 import os
 from contextlib import asynccontextmanager
@@ -59,6 +62,9 @@ except PackageNotFoundError:
     API_VERSION = "0.3.0"
 
 VALID_SERVICE_ROLES = {"all", "ingestion", "governance", "query"}
+
+
+logger = logging.getLogger(__name__)
 
 
 def create_kg_fabric_app(
@@ -137,6 +143,31 @@ def create_kg_fabric_app(
         _request: Request, exc: PermissionError
     ) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    async def _store_gone(_request: Request, exc: Exception) -> JSONResponse:
+        logger.error("A database cannot be reached: %s: %s", type(exc).__name__, exc)
+        return JSONResponse(status_code=503, content={"detail": "A database of the service cannot be reached. Try again soon."})
+
+    async def _bad_character(_request: Request, _exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": "The request holds a character that no text can have (NUL)."})
+
+    gone: list[type[Exception]] = [ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror]
+    try:
+        from neo4j.exceptions import ServiceUnavailable, SessionExpired
+
+        gone += [ServiceUnavailable, SessionExpired]
+    except ImportError:
+        pass
+    try:
+        import asyncpg
+
+        gone += [asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.TooManyConnectionsError, asyncpg.AdminShutdownError]
+        for bad in (asyncpg.CharacterNotInRepertoireError, asyncpg.UntranslatableCharacterError):
+            app.add_exception_handler(bad, _bad_character)
+    except ImportError:
+        pass
+    for error in gone:
+        app.add_exception_handler(error, _store_gone)
 
     _public_paths = {
         "/health",

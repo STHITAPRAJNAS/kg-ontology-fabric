@@ -40,7 +40,8 @@ x-app: &app
     KG_FABRIC_LLM_MODEL: ${REHEARSAL_MODEL:-qwen3.8:27b}
     KG_FABRIC_OLLAMA_URL: ${REHEARSAL_OLLAMA_URL:-http://host.docker.internal:11434}
     KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC: "900"
-    OMP_NUM_THREADS: "2"
+    OMP_NUM_THREADS: "1"
+    MALLOC_ARENA_MAX: "2"
   extra_hosts: ["host.docker.internal:host-gateway"]
   depends_on:
     setup: {condition: service_completed_successfully}

@@ -44,10 +44,18 @@ def register_ops_and_mcp_routes(
 
     @app.get("/readyz")
     async def readyz() -> JSONResponse:
-        readiness = svc.get_readiness_status()
-        status_code = 200 if readiness.get("ready") else 503
+        # Open to everybody who can reach the port, so without names of tenants and texts of errors
+        full = svc.get_readiness_status()
+        readiness = {k: full[k] for k in ("ready", "status", "cached_clusters_total", "route_latency_budgets_ms") if k in full}
+        readiness["cached_tenants"] = len(full.get("cached_cluster_tenants", []))
+        readiness["databases"] = databases = await svc.query.databases_reachable()
+        if not databases["postgres"]:
+            readiness.update(ready=False, status="database_unreachable")
+        elif readiness["ready"] and not databases["graph"]:
+            # Questions are answered from passages without the graph. "Not ready" would end them too
+            readiness["status"] = "degraded"
         return JSONResponse(
-            status_code=status_code,
+            status_code=200 if readiness["ready"] else 503,
             content={**readiness, "service_role": service_role},
         )
 

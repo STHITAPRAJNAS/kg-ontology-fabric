@@ -369,7 +369,8 @@ async def s6() -> None:
         note("6", "a token of another tenant is refused", r.status_code == 403, status=r.status_code)
     async with Api("", token=co.token("ann", groups=[], acl_groups=[])) as empty:
         r = await empty.post("/v1/context", {**q, "query": "Until when can a customer return unused products?"})
-        note("6", "a person without groups gets an empty answer", r.status_code == 200 and "30 days" not in r.text, status=r.status_code)
+        kbs = r.json().get("knowledge_bases", []) if r.status_code == 200 else ["?"]
+        note("6", "a person without groups gets only what is public", not set(kbs) & set(OWN) and "within 30 days of delivery" not in r.text, status=r.status_code, knowledge_bases=kbs)
     async with Api("ann") as ann, Api("ann", ADMIN) as ann_admin:
         r = await ann.post("/v1/context", {**q, "caller_acl_groups": ["group:finance", "finance", "public"]})
         note("6", "nobody can claim groups in the request", "31.4 percent" not in r.text)
@@ -455,17 +456,19 @@ async def s10() -> None:
     """Neo4j is gone, then the app's PostgreSQL restarts."""
     question = {"tenant_id": co.TENANT, "query": "Until when can a customer return unused products?"}
     async with Api("ann") as ann:
+        await ann.post("/v1/context", question)  # connections are open, as on any working day
         compose("stop", "graph")
         t = time.perf_counter()
         r = await ann.post("/v1/context", question)
         note("10", "without Neo4j, questions are answered from passages", r.status_code == 200 and "within 30 days" in r.text, status=r.status_code, ms=round(1000 * (time.perf_counter() - t)), answer=r.text[:200] if r.status_code != 200 else "")
         ready = await ann.http.get("/readyz")
-        note("16", "readiness tells that Neo4j is gone", ready.status_code == 503, status=ready.status_code, answer=ready.text[:300])
+        said = ready.json()
+        note("16", "readiness tells that Neo4j is gone, and the server stays in service", ready.status_code == 200 and said["status"] == "degraded" and said["databases"] == {"postgres": True, "graph": False}, status=ready.status_code, answer=ready.text[:200])
         compose("start", "graph")
         ok, t0 = False, time.monotonic()
         while time.monotonic() - t0 < 120 and not ok:
             await asyncio.sleep(2)
-            ok = (await ann.http.get("/readyz")).status_code == 200
+            ok = (await ann.http.get("/readyz")).json()["status"] == "ready"
         note("10", "Neo4j comes back without a restart of the app", ok, seconds=round(time.monotonic() - t0))
         compose("stop", "app-db")
         ready = await ann.http.get("/readyz")
@@ -485,6 +488,7 @@ async def s11() -> None:
     """A worker is killed in the middle of a job."""
     async with Api("ops", ADMIN) as ops, Api("dev") as dev:
         many = [k["kb_id"] for k in good(await ops.http.get("/v1/kbs", params={"tenant_id": co.TENANT}))][:60]
+        good(await ops.post("/v1/kbs/sync-legacy", {"tenant_id": co.TENANT}))  # rows that earlier scenarios added are not the job's
         probe = [q for _, q, _ in co.QUESTIONS[:6]]
         before = [[s["chunk_id"] for i in (await dev.ask(q))["items"] for s in i["sources"]] for q in probe]
         counts = compose("exec", "-T", "app-db", "psql", "-U", "postgres", "-d", "kg", "-At", "-c", "SELECT count(*), count(DISTINCT chunk_id) FROM unified_rag_chunks").strip()
@@ -746,6 +750,8 @@ async def run(which: list[str]) -> int:
             await fn()
         except Exception as exc:
             note(n, "the scenario ran to its end", False, error=f"{type(exc).__name__}: {exc}"[:800])
+            compose("start", "app-db", "teams-db", "graph", "saas", "query-1", "query-2", "admin", "worker-1", "worker-2", check=False)
+            await asyncio.sleep(30)  # what this scenario stopped must not fail the next one
         print(f"  ({round(time.monotonic() - t)} s)", flush=True)
     done = [n for n in ORDER if n in results]
     failed = [n for n in done if not results[n]["ok"]]
@@ -776,6 +782,8 @@ if __name__ == "__main__":
     if what == "up":
         up()
     elif what == "run":
+        if sys.platform == "win32":  # the default loop prints an error for every connection the other side closed
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         raise SystemExit(asyncio.run(run(rest)))
     elif what == "down":
         compose("down", *(["-v"] if "--all" in rest else []), quiet=False)
