@@ -252,6 +252,33 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
 
 
 @pytest.mark.asyncio
+async def test_the_vector_index_is_used_under_row_level_security() -> None:
+    """The planner takes the policy for a strict filter, expected few rows, and read the whole table: 289 ms instead of 39."""
+    async with _Db() as db:
+        store = await db.app_store()
+        await store._get_pool()
+        adm = await db.admin()
+        await adm.execute(
+            "INSERT INTO unified_rag_chunks (chunk_id, tenant_id, kb_id, doc_id, text, domain_tag, acl_groups, content_sha256, canonical_embedding) "
+            "SELECT 'c' || i, 't1', 'kb' || i % 4, 'd' || i, repeat(md5(i::text) || ' ', 40), 'x', '[\"public\"]', "
+            "md5(i::text), (SELECT array_agg(sin(i * j)) FROM generate_series(1, 64) j)::vector FROM generate_series(1, 9000) i"
+        )
+        await adm.execute("ANALYZE unified_rag_chunks")
+        await adm.close()
+        vec = "[" + ",".join("0.1" for _ in range(64)) + "]"
+        async with store._scoped_conn("t1") as c:
+            assert not await c.fetchval("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            await store._widen_vector_scan(c, 160)
+            assert not await store._take_vector_index(c, ["nobody"], 160), "a tenant with next to nothing is read in full"
+            assert await store._take_vector_index(c, ["t1", "__shared__"], 160)
+            plan = "\n".join(r[0] for r in await c.fetch(
+                "EXPLAIN SELECT chunk_id, text, metadata FROM unified_rag_chunks WHERE tenant_id = ANY($1::text[]) AND (acl_groups ? 'public' OR acl_groups ?| $2::text[]) "
+                "AND canonical_embedding IS NOT NULL ORDER BY canonical_embedding <=> $3::vector LIMIT 160", ["t1", "__shared__"], ["public"], vec,
+            ))
+        assert "hnsw" in plan, plan
+
+
+@pytest.mark.asyncio
 async def test_a_sync_names_big_source_tables_without_an_index() -> None:
     """Such a table is read in full for every question that goes there. Nobody noticed until many people asked."""
     from enterprise_kg_fabric.models import KBSourceType, VectorKBColumnMapping, VectorKBRegistration

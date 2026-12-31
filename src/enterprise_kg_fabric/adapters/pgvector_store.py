@@ -3285,6 +3285,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
         self._source_again_at: dict[str, float] = {}
         self.slow_sources: dict[str, str] = {}  # KB -> the index that its source table lacks, from its last sync
+        self._index_pays: dict[tuple[Any, ...], tuple[float, bool]] = {}
         self._kb_again_at: dict[str, float] = {}  # source tables that cannot be searched as they are
         self.opensearch = OpenSearchSource()
         self._few_vectors: dict[tuple[str, ...], tuple[float, bool]] = {}
@@ -3416,9 +3417,32 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         if self._iterative_scan is None:
             version = str(await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'vector'") or "0")
             self._iterative_scan = tuple(int(x) for x in re.findall(r"\d+", version)[:2]) >= (0, 8)
-        await conn.execute(f"SET LOCAL hnsw.ef_search = {min(1000, max(40, want))}")
-        if self._iterative_scan:
-            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+        # The cost of random reads on an SSD, so that the planner does not avoid indexes
+        await conn.execute(
+            f"SET LOCAL hnsw.ef_search = {min(1000, max(40, want))}; SET LOCAL random_page_cost = 1.1; "
+            "SET LOCAL jit = off; SET LOCAL plan_cache_mode = force_custom_plan"
+            + ("; SET LOCAL hnsw.iterative_scan = strict_order" if self._iterative_scan else "")
+        )
+
+    async def _take_vector_index(self, conn: Any, tids: list[str], want: int) -> bool:
+        """
+        Under row-level security the planner expects far too few rows, and reads and sorts all passages of the tenant
+        instead of asking the vector index. For this transaction it is made to use it, if the tenant has so large a part
+        of the table that `want` of its rows turn up among the 20,000 nearest that pgvector reads at most.
+        """
+        key = (*tids, want)
+        at, pays = self._index_pays.get(key, (0.0, False))
+        if not at or time.monotonic() - at > 60.0:
+            total = await conn.fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'unified_rag_chunks'::regclass")
+            need = max(1, math.ceil(max(0, total) * want / 20_000))
+            found = await conn.fetchval(
+                f"SELECT count(*) FROM (SELECT 1 FROM unified_rag_chunks WHERE tenant_id = ANY($1::text[]) AND canonical_embedding IS NOT NULL LIMIT {need}) x", tids
+            )
+            pays = found >= need
+            self._index_pays[key] = (time.monotonic(), pays)
+        if pays:
+            await conn.execute("SET LOCAL enable_sort = off")
+        return pays
 
     async def migrate_schema_and_rls(
         self,
@@ -6630,6 +6654,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 rows = await conn.fetch(exact, *args)
             else:
                 await self._widen_vector_scan(conn, pool_k)
+                if kb_filter is None and domain_filter is None:
+                    await self._take_vector_index(conn, tids, pool_k)
                 rows = await conn.fetch(sql, *args)
                 if not rows or rows[0]["n_dense"] < pool_k:
                     rows = await conn.fetch(exact, *args)
