@@ -18,7 +18,7 @@ from typing import Any, AsyncIterator, Iterable, NamedTuple, Sequence
 
 from ..kb_profiles import KBProfile, keyword_scores
 from .opensearch_source import OpenSearchSource
-from .outage import store_is_gone
+from .outage import store_is_gone, table_is_unusable
 from ..models import (
     OUTSIDE_SOURCES,
     SHARED_TENANT_ID,
@@ -3284,6 +3284,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self.rescore_per_model = max(1, int(os.getenv("KG_FABRIC_RESCORE_PER_MODEL", "20")))
         self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
         self._source_again_at: dict[str, float] = {}
+        self._kb_again_at: dict[str, float] = {}  # source tables that cannot be searched as they are
         self.opensearch = OpenSearchSource()
         self._few_vectors: dict[tuple[str, ...], tuple[float, bool]] = {}
         self._kbs_seen: dict[tuple[str | None, bool], tuple[float, list[VectorKBRegistration]]] = {}
@@ -3326,18 +3327,24 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         # of the question. 0 turns it off. See docs/scale_results.md
         self.source_keyword_pool = max(0, int(os.getenv("KG_FABRIC_SOURCE_KEYWORD_POOL", "40")))
         self.fanout_concurrency = max(1, int(os.getenv("KG_FABRIC_FANOUT_CONCURRENCY", "8")))
+        # Connections of one process: to the app's own database, and to each database of another team
+        self.pool_max = max(2, int(os.getenv("KG_FABRIC_PG_POOL_MAX", "10")))
+        self.source_pool_max = max(1, int(os.getenv("KG_FABRIC_SOURCE_POOL_MAX", "4")))
+        self._alias_locks: dict[str, asyncio.Lock] = {}
 
     async def _get_pool_for_alias(self, alias: str | None = None) -> Any:
         key = (alias or "primary").strip()
         if not key or key == "primary" or key not in self.dsn_aliases:
             return await self._get_pool()
-        pool = self._alias_pools.get(key)
-        if pool is None:
-            import asyncpg
+        if key not in self._alias_pools:
+            async with self._alias_locks.setdefault(key, asyncio.Lock()):  # as in _get_pool
+                if key not in self._alias_pools:
+                    import asyncpg
 
-            pool = await asyncpg.create_pool(dsn=self.dsn_aliases[key], min_size=1, max_size=6)
-            self._alias_pools[key] = pool
-        return pool
+                    self._alias_pools[key] = await asyncpg.create_pool(
+                        dsn=self.dsn_aliases[key], min_size=1, max_size=self.source_pool_max
+                    )
+        return self._alias_pools[key]
 
     @asynccontextmanager
     async def _scoped_alias_conn(
@@ -3360,7 +3367,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             if self._pool is None:
                 import asyncpg
 
-                pool = await asyncpg.create_pool(dsn=self.dsn, min_size=1, max_size=10)
+                pool = await asyncpg.create_pool(dsn=self.dsn, min_size=1, max_size=self.pool_max)
                 if self.auto_init_schema:
                     try:
                         async with pool.acquire() as conn:
@@ -3499,6 +3506,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
     async def register_kb(self, registration: VectorKBRegistration) -> None:
         self._kbs_seen.clear()
+        self._kb_again_at.pop(registration.kb_id, None)
         async with self._scoped_conn("*") as conn:
             existing_owner = await conn.fetchval(
                 "SELECT tenant_id FROM kb_federation_registry WHERE kb_id = $1",
@@ -4633,6 +4641,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         and reverse-hydrates `VectorChunkRecord`s inside a tenant-scoped transaction.
         """
         cm = registration.column_mapping
+        self._kb_again_at.pop(registration.kb_id, None)
         if registration.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
             self._check_size(registration, await self.opensearch.vector_size(registration))
             rows = await self.opensearch.rows(registration, since_updated_at, include_native_embedding)
@@ -6711,6 +6720,9 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             if len(batch) == 1:
                                 # Results still come from the other KBs, so say that this one is missing
                                 self.source_search_failures_total += 1
+                                if table_is_unusable(exc):
+                                    # In a batch it would make the healthy tables run twice, for every question
+                                    self._kb_again_at[batch[0].kb_id] = time.monotonic() + 60.0
                                 logger.warning(
                                     "Search of source table for KB '%s' failed: %s", batch[0].kb_id, exc
                                 )
@@ -6736,6 +6748,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
 
                 async def _search_tables(sources: list[VectorKBRegistration], k_rows: int) -> list[Any]:
                     by_source: dict[tuple[str, str, str, int], list[VectorKBRegistration]] = {}
+                    now = time.monotonic()
+                    usable = [kb for kb in sources if now >= self._kb_again_at.get(kb.kb_id, 0.0)]
+                    self.source_search_failures_total += len(sources) - len(usable)
+                    sources = usable
                     indexes = [kb for kb in sources if kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB]
                     for kb in sources:
                         if kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:

@@ -13,6 +13,9 @@ All notable changes to `enterprise-kg-ontology-fabric` are documented in this fi
 - Topics and permissions that one server changed reach the others within seconds, before within an hour.
 - Faster with many source tables: fewer rights and hits are read, texts of other embedding models are embedded once, the app's own passages are found without reading all pointers. **New index `idx_unified_chunks_with_text`: run `kg-fabric migrate-db`.**
 - `KG_FABRIC_FANOUT_MAX_KBS` is 24 by default, before 16.
+- A source table that cannot work (missing column, vectors of another size, no right to read) is left alone for a minute after it failed, and tried again after a sync. Before, one such table made up to three healthy ones run twice, for every question.
+- A build job without a limit reported 0 model calls (`llm_calls_used`). It now reports what it made.
+- **Too many connections to databases of other teams.** The first questions after a start, when they came together, each opened a connection pool of their own, and all but one were lost with their connections. In the rehearsal this filled the other team's PostgreSQL. One pool now, limited by `KG_FABRIC_SOURCE_POOL_MAX` (4 for each process and database, before 6) and `KG_FABRIC_PG_POOL_MAX`. A full database is left alone for 10 seconds.
 
 ### Added: existing OpenSearch indexes, searched in place (2026-12-30)
 - `source_type` `EXISTING_OPENSEARCH_KB`: pointers in the app, text and vectors in the index, search by vector and by words. Extra `opensearch`. [How to connect one](docs/enterprise_setup_explained.md#1b-existing-opensearch-indexes).

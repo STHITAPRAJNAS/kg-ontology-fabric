@@ -79,6 +79,7 @@ curl -X POST $URL/v1/kbs/sync-legacy -H 'Content-Type: application/json' -d '{"t
 - Name a column with the time of the last change in `updated_at_column` if there is one. Later syncs then read only what changed.
 - Tables made by LlamaIndex need only `"column_mapping": {"layout": "llamaindex"}`.
 - Many tables at once: `POST /v1/kbs/register-batch`.
+- Connections: each process of the app keeps at most 4 to one of these databases (`KG_FABRIC_SOURCE_POOL_MAX`). With 3 servers of 2 processes and 2 workers, that is up to 32.
 - Write the alias exactly as in `KG_FABRIC_PG_DSN_ALIASES`. An alias that is not listed there means the app's own database.
 
 ### 1b. Existing OpenSearch indexes

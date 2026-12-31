@@ -146,6 +146,8 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_EXTRA_EMBEDDING_MODELS` | JSON map or `alias=provider:model[:dim],...` | Secondary native query encoders for zero-copy federated `pgvector` KBs (`KG_FABRIC_AUTO_RESOLVE_MODELS=true` auto-resolves known models) |
 | `KG_FABRIC_EXISTING_KB_STORAGE` | `reference` (default) · `copy` | `reference` keeps lightweight pointer rows (`92.8%` storage reduction) and queries legacy tables in place |
 | `KG_FABRIC_FANOUT_MAX_KBS` | Integer (`24` default, `0` = all) | How many source tables one question searches at most. They are chosen by topic group, words and word pairs. Run `POST /v1/clusters/rebuild` once after loading, and once after updating from a version before 2026-12-29 |
+| `KG_FABRIC_PG_POOL_MAX` | Integer (`10`) | Most connections of one process to the app's own PostgreSQL. A server has `UVICORN_WORKERS` processes, a worker has one |
+| `KG_FABRIC_SOURCE_POOL_MAX` | Integer (`4`) | Most connections of one process to each database in `KG_FABRIC_PG_DSN_ALIASES`. All servers and workers together take at most: processes x databases x this number. Agree on it with the team that owns the database, or set `ALTER ROLE ... CONNECTION LIMIT` there |
 | `KG_FABRIC_SOURCE_KEYWORD_POOL` | Integer (`40` default, `0` = off) | How many of the nearest passages of each searched source table are read and ranked by the words of the question. Nothing of them is stored |
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS` | Integer (no limit if unset) | Most LLM calls one build may make. Unfinished pages continue in the next build |
 | `KG_FABRIC_LLM_BUDGET_MAX_CALLS_PER_DOMAIN` / `KG_FABRIC_LLM_STAGE_SHARES` | Integer / JSON map | Limits per domain, and how the budget is divided between steps |

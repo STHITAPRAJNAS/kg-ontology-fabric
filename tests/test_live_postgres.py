@@ -241,6 +241,14 @@ async def test_search_reads_a_llamaindex_table_and_hidden_rows_do_not_crowd_out_
         await adm.close()
         assert await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback")) == []
         assert store.source_search_failures_total == 1
+        # A table that cannot work is left alone for a while: one in a batch made the healthy ones run twice, for each question
+        asked, connect = [], store._scoped_alias_conn
+        store._scoped_alias_conn = lambda *a: asked.append(a) or connect(*a)
+        assert await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback")) == []
+        assert store.source_search_failures_total == 2 and not asked
+        await svc.hydrate_from_registered_legacy_kbs(tenant_id="t1")  # a sync gives it another chance
+        assert await svc.search_vector_chunks(ChunkSearchRequest(tenant_id="t1", query="chargeback")) == []
+        assert store.source_search_failures_total == 3 and asked
 
 
 @pytest.mark.asyncio

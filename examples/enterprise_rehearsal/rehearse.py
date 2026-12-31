@@ -39,7 +39,8 @@ results: dict[str, dict[str, Any]] = json.loads(OUT.read_text(encoding="utf-8"))
 
 
 def compose(*args: str, check: bool = True, quiet: bool = True) -> str:
-    r = subprocess.run(["docker", "compose", "-f", str(HERE / "compose.yaml"), *args], capture_output=quiet, text=True, encoding="utf-8", errors="replace")
+    files = ["compose.yaml", *(["compose.dev.yaml"] if os.environ.get("REHEARSAL_SRC") else [])]
+    r = subprocess.run(["docker", "compose", *(x for f in files for x in ("-f", str(HERE / f))), *args], capture_output=quiet, text=True, encoding="utf-8", errors="replace")
     if check and r.returncode:
         raise RuntimeError(f"docker compose {' '.join(args)}: {(r.stderr or '')[-1500:]}")
     return (r.stdout or "") + (r.stderr or "")
@@ -651,18 +652,18 @@ async def s16() -> None:
 async def s17() -> None:
     """The first build with the model, then a second one."""
     async with Api("ops", ADMIN) as ops:
-        body = {"tenant_id": co.TENANT, "kb_ids": OWN, "page_selection": "all", "if_busy": "queue"}
+        body = {"tenant_id": co.TENANT, "kb_ids": OWN, "if_busy": "queue"}
         used = []
         for name in ("first", "second"):
             t = time.monotonic()
             j = await job_done(ops, good(await ops.post("/v1/jobs/build", body)), 600)
             used.append(j["llm_calls_used"])
             note("17", f"the {name} build ends without an error", j["status"] == "COMPLETED" and not j["dlq_count"], minutes=round((time.monotonic() - t) / 60, 1), llm_calls=j["llm_calls_used"], not_read=j["dlq_count"], error=j["error"])
-        note("17", "the second build needs at most 5% of the calls", used[1] <= 0.05 * max(1, used[0]), first=used[0], second=used[1])
+        note("17", "the second build needs at most 5% of the calls", used[0] > 0 and used[1] <= 0.05 * used[0], first=used[0], second=used[1])
         n = good(await ops.http.get("/v1/graph/export", params={"tenant_id": co.TENANT, "format": "property_graph"}))
         note("17", "the graph for somebody without groups (for reading, no limit)", True, size=len(json.dumps(n)))
-    async with Api("dev") as dev:
-        cs = good(await dev.http.get("/v1/concepts", params={"tenant_id": co.TENANT}))
+    async with Api("dev") as dev, Api("dev", ADMIN) as admin:
+        cs = good(await admin.http.get("/v1/concepts", params={"tenant_id": co.TENANT}))
         note("17", "there are definitions", len(cs) > 0, number=len(cs), titles=[c.get("title") for c in cs][:15])
         p = await dev.ask("If stock-service fails, which other services are affected?", depth="wide")
         note("17", "facts of the graph reach a question", any(i["kind"] == "fact" for i in p["items"]), facts=[i["text"] for i in p["items"] if i["kind"] == "fact"][:6])

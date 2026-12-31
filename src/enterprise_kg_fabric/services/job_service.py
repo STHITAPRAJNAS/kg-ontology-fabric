@@ -304,6 +304,13 @@ class JobService:
         limit = params.pop("llm_budget", None)
         budget = LLMBudget(max(0, int(limit) - job.llm_calls_used)) if limit is not None else None
         used_before = job.llm_calls_used
+
+        def count_calls(report: KGGraphBuildReport) -> None:
+            if budget is not None:
+                job.llm_calls_used = used_before + budget.snapshot()["total_used"]
+            else:
+                job.llm_calls_used += sum(report.llm_calls_by_stage.values())
+
         if budget is not None:
             params["llm_budget"] = budget
         batch = self.ing.build_batch_chunks
@@ -313,7 +320,7 @@ class JobService:
                 tenant_id=job.tenant_id, incremental=incremental, **({"max_chunks": asked} if asked else {}), **params
             )
             job.chunks_done = report.delta_chunks_extracted
-            job.llm_calls_used = used_before + (budget.snapshot()["total_used"] if budget else 0)
+            count_calls(report)
             return report
         while True:
             size = min(batch, asked - job.chunks_done) if asked else batch
@@ -321,7 +328,7 @@ class JobService:
                 tenant_id=job.tenant_id, incremental=True, refresh_communities=False, max_chunks=size, **params
             )
             job.batch_done(report.delta_chunks_extracted)
-            job.llm_calls_used = used_before + (budget.snapshot()["total_used"] if budget else 0)
+            count_calls(report)
             if not await self.store.beat_sync_job(job):
                 raise _JobLostError
             if (

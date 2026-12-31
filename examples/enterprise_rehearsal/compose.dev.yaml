@@ -1,0 +1,7 @@
+# Used when REHEARSAL_SRC is set: runs the code of that folder without a new image
+services:
+  query-1: {volumes: ["${REHEARSAL_SRC}:/app/src:ro"]}
+  query-2: {volumes: ["${REHEARSAL_SRC}:/app/src:ro"]}
+  admin: {volumes: ["${REHEARSAL_SRC}:/app/src:ro"]}
+  worker-1: {volumes: ["${REHEARSAL_SRC}:/app/src:ro"]}
+  worker-2: {volumes: ["${REHEARSAL_SRC}:/app/src:ro"]}

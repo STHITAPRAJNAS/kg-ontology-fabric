@@ -6,7 +6,6 @@ x-app: &app
   mem_limit: 2500m
   volumes:
     - work:/work:ro
-    - ${REHEARSAL_SRC:-code}:/app/src:ro  # REHEARSAL_SRC=../../src runs the code of this folder without a new image
   environment: &env
     PGVECTOR_DSN: postgresql://kg_app:app-secret-value@app-db:5432/kg
     GRAPH_BACKEND: neo4j
@@ -120,4 +119,3 @@ volumes:
   teams-data:
   graph-data:
   work:
-  code:

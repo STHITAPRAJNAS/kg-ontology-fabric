@@ -407,6 +407,23 @@ async def test_one_budget_covers_all_batches() -> None:
     assert (done.chunks_done, done.llm_calls_used) == (5, 3) and not build.calls
 
 
+@pytest.mark.asyncio
+async def test_calls_are_counted_without_a_limit_too() -> None:
+    """A job without `llm_budget` said that it had made no call, whatever it cost."""
+    svc = _svc()
+    svc.build_batch_chunks = 2
+
+    async def batches(**kw: Any) -> KGGraphBuildReport:
+        n = kw["max_chunks"]
+        return _report(tenant_id="a", delta_chunks_extracted=n, delta_chunks_attempted=n, llm_calls_by_stage={"EXTRACTION": n, "CLAIM_CHECK": 1})
+
+    svc.ingestion._invoke_build = batches  # type: ignore[method-assign]
+    done = await _until(svc, (await svc.submit_async_build_job("a", max_chunks=5)).job_id, DONE)
+    assert done.llm_calls_used == 5 + 3
+    done = await _until(svc, (await svc.submit_async_build_job("a", max_chunks=5, incremental=False)).job_id, DONE)
+    assert done.llm_calls_used == 5 + 1
+
+
 def test_utc_now_sorts_with_run_after() -> None:
     assert js._later(60) > utc_now_iso()
 
