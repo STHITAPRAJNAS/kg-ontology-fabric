@@ -45,6 +45,7 @@ from ..graph_serializers import filter_graph_for_export, serialize_knowledge_gra
 from ..llama_index_bridge import LlamaIndexHierarchicalNodeParser, LlamaIndexSchemaAndDynamicExtractor
 from ..llm_extractor import StructuredLLMExtractorAdapter
 from ..models import (
+    OUTSIDE_SOURCES,
     SHARED_TENANT_ID,
     ChunkExtractionResult,
     DLQFailedChunkRecord,
@@ -456,14 +457,18 @@ class GraphIngestionAndBuildService:
         existing_reg = next((r for r in existing_regs if r.kb_id == registration.kb_id), None)
         is_existing_legacy = (
             existing_reg is not None
-            and existing_reg.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+            and existing_reg.source_type in OUTSIDE_SOURCES
         )
-        is_incoming_legacy = registration.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+        is_incoming_legacy = registration.source_type in OUTSIDE_SOURCES
         if is_existing_legacy or is_incoming_legacy:
             is_pg = isinstance(self.vector_store, PostgresPgVectorStoreAdapter)
             if get_current_principal() is not None:
                 self.security.require_platform_admin()
-            if is_incoming_legacy:
+            if is_incoming_legacy and registration.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
+                if not is_pg:
+                    raise ValueError("Existing OpenSearch indexes need PostgreSQL as the app's own database.")
+                self.vector_store.opensearch.check(registration)
+            elif is_incoming_legacy:
                 cm = registration.column_mapping
                 req_cols = [
                     cm.id_column,
@@ -676,7 +681,7 @@ class GraphIngestionAndBuildService:
         has_inmem_legacy = bool(getattr(self.vector_store, "_legacy_source_tables", None))
         if not is_pg and not has_inmem_legacy:
             return HydrationReport()
-        if is_pg and not self.vector_store.allowed_legacy_tables:
+        if is_pg and not self.vector_store.allowed_legacy_tables and not self.vector_store.opensearch.aliases:
             return HydrationReport()
         registered_kbs = await self.vector_store.list_registered_kbs(tenant_id=tenant_id)
         target_ids = set(kb_ids) if kb_ids else None
@@ -687,7 +692,7 @@ class GraphIngestionAndBuildService:
             is_pg and getattr(self.vector_store, "existing_kb_storage", "copy") == "reference"
         )
         for kb in registered_kbs:
-            if kb.source_type != KBSourceType.EXISTING_PGVECTOR_KB:
+            if kb.source_type not in OUTSIDE_SOURCES:
                 continue
             if target_ids is not None and kb.kb_id not in target_ids:
                 continue
@@ -845,7 +850,7 @@ class GraphIngestionAndBuildService:
         target_kbs = [
             kb
             for kb in registered
-            if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+            if kb.source_type in OUTSIDE_SOURCES
             and (kb_id is None or kb.kb_id == kb_id)
         ]
 

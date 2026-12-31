@@ -116,7 +116,12 @@ class OntologyStatus(str, Enum):
 
 class KBSourceType(str, Enum):
     EXISTING_PGVECTOR_KB = "EXISTING_PGVECTOR_KB"
+    EXISTING_OPENSEARCH_KB = "EXISTING_OPENSEARCH_KB"
     MANAGED_RAW_DOC_KB = "MANAGED_RAW_DOC_KB"
+
+
+# Knowledge bases of other teams: the app keeps pointers, and reads text and vectors where they are
+OUTSIDE_SOURCES = frozenset({KBSourceType.EXISTING_PGVECTOR_KB, KBSourceType.EXISTING_OPENSEARCH_KB})
 
 
 class PageMetadataMapping(BaseModel):
@@ -210,9 +215,12 @@ class VectorKBRegistration(BaseModel):
         description="When True (or tenant_id='__shared__'), this KB is readable across all isolated DB tenants (still governed by ABAC acl_groups). Writes require platform_admin.",
     )
     source_type: KBSourceType = Field(default=KBSourceType.EXISTING_PGVECTOR_KB)
-    postgres_dsn_alias: str = Field(default="primary_pgvector_cluster")
+    postgres_dsn_alias: str = Field(
+        default="primary_pgvector_cluster",
+        description="Name of the database in KG_FABRIC_PG_DSN_ALIASES, or of the cluster in KG_FABRIC_OPENSEARCH_ALIASES",
+    )
     schema_name: str = Field(default="public")
-    table_name: str = Field(..., description="PostgreSQL pgvector table backing this KB")
+    table_name: str = Field(..., description="PostgreSQL pgvector table, or OpenSearch index, backing this KB")
     embedding_dim: int = Field(default=768, ge=16, le=4096)
     embedding_model_id: str = Field(default="text-embedding-004")
     column_mapping: VectorKBColumnMapping = Field(default_factory=VectorKBColumnMapping)
@@ -240,6 +248,8 @@ class VectorKBRegistration(BaseModel):
         from .acl import _token_prefix_for_metadata_key
 
         self.domain_tag = normalize_domain_path(self.domain_tag) or "general"
+        if self.source_type == KBSourceType.EXISTING_OPENSEARCH_KB and "id_column" not in self.column_mapping.model_fields_set:
+            self.column_mapping = self.column_mapping.model_copy(update={"id_column": "_id"})
         cleaned_keys: list[str] = []
         for k in self.acl_metadata_keys:
             ks = str(k).strip()

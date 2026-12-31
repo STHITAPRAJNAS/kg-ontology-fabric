@@ -17,8 +17,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Iterable, NamedTuple, Sequence
 
 from ..kb_profiles import KBProfile, keyword_scores
+from .opensearch_source import OpenSearchSource
 from .outage import store_is_gone
 from ..models import (
+    OUTSIDE_SOURCES,
     SHARED_TENANT_ID,
     CommunitySummaryRecord,
     DLQFailedChunkRecord,
@@ -3282,6 +3284,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self.rescore_per_model = max(1, int(os.getenv("KG_FABRIC_RESCORE_PER_MODEL", "20")))
         self._passage_vector_cache: dict[tuple[int, bytes], Any] = {}
         self._source_again_at: dict[str, float] = {}
+        self.opensearch = OpenSearchSource()
         self._few_vectors: dict[tuple[str, ...], tuple[float, bool]] = {}
         self._kbs_seen: dict[tuple[str | None, bool], tuple[float, list[VectorKBRegistration]]] = {}
         self.canonical_dim = canonical_dim
@@ -3831,18 +3834,23 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         Pages through the fabric's rows for the KB and asks the source table, by primary key,
         which of them still exist. Memory stays bounded and the source's own key index is used.
         """
-        if kb.source_type != KBSourceType.EXISTING_PGVECTOR_KB:
+        if kb.source_type not in OUTSIDE_SOURCES:
             return []
         cm = kb.column_mapping
-        validate_legacy_table_access(
-            schema_name=kb.schema_name,
-            table_name=kb.table_name,
-            column_names=[cm.id_column],
-            allowed_patterns=self.allowed_legacy_tables,
-            enforce_allowlist=True,
-        )
-        source = f'"{kb.schema_name}"."{kb.table_name}"'
-        id_type = await self._source_id_type(kb)  # raises if the table is gone: never "all deleted"
+        in_index = kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB
+        source = id_type = ""
+        if in_index:
+            await self.opensearch.vector_size(kb)  # raises if the index is gone: never "all deleted"
+        else:
+            validate_legacy_table_access(
+                schema_name=kb.schema_name,
+                table_name=kb.table_name,
+                column_names=[cm.id_column],
+                allowed_patterns=self.allowed_legacy_tables,
+                enforce_allowlist=True,
+            )
+            source = f'"{kb.schema_name}"."{kb.table_name}"'
+            id_type = await self._source_id_type(kb)  # raises if the table is gone: never "all deleted"
         prefix = f"{kb.tenant_id}::{kb.kb_id}::"
         missing: list[str] = []
         last = ""
@@ -3860,6 +3868,10 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 return missing
             last = rows[-1]["chunk_id"]
             row_ids = [r["chunk_id"][len(prefix) :] for r in rows if r["chunk_id"].startswith(prefix)]
+            if in_index:
+                there = await self.opensearch.by_id(kb, row_ids, [cm.id_column])
+                missing.extend(prefix + rid for rid in row_ids if rid not in there)
+                continue
             async with self._scoped_alias_conn(kb.postgres_dsn_alias, kb.tenant_id) as src:
                 found = {
                     r["cid"]
@@ -4155,6 +4167,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         return val
 
     async def close(self) -> None:
+        await self.opensearch.close()
         for lock_key in list(self._advisory_lock_conns.keys()):
             await self.release_advisory_lock(lock_key)
         if self._pool is not None:
@@ -4527,20 +4540,18 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 cursor_iso,
             )
 
-    async def reverse_hydrate_from_legacy_pgvector_table(
-        self,
-        registration: VectorKBRegistration,
-        *,
-        enforce_allowlist: bool = True,
-        since_updated_at: str | None = None,
-        compute_canonical: bool = True,
-        include_native_embedding: bool = True,
-    ) -> list[VectorChunkRecord]:
-        """
-        Directly reads an explicitly allowlisted legacy PostgreSQL `pgvector` table
-        (supporting multi-DB `postgres_dsn_alias` and incremental `updated_at_column` cursors)
-        and reverse-hydrates `VectorChunkRecord`s inside a tenant-scoped transaction.
-        """
+    @staticmethod
+    def _check_size(registration: VectorKBRegistration, size: int | None) -> None:
+        if size and size != registration.embedding_dim:
+            raise ValueError(
+                f"The vectors in '{registration.schema_name}.{registration.table_name}' have {size} numbers, but the KB "
+                f"is registered with embedding_dim={registration.embedding_dim} (model '{registration.embedding_model_id}'). "
+                "Register it again with the model that made these vectors."
+            )
+
+    async def _read_source_table(
+        self, registration: VectorKBRegistration, enforce_allowlist: bool, since_updated_at: str | None, include_native_embedding: bool
+    ) -> tuple[list[Any], bool]:
         cm = registration.column_mapping
         col_list = [
             cm.id_column,
@@ -4591,12 +4602,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             sample = await conn.fetchval(
                 f'SELECT "{cm.embedding_column}"::text FROM {schema_q}.{table_q} WHERE "{cm.embedding_column}" IS NOT NULL LIMIT 1'
             )
-            if sample and (size := str(sample).count(",") + 1) != registration.embedding_dim:
-                raise ValueError(
-                    f"The vectors in '{registration.schema_name}.{registration.table_name}' have {size} numbers, but the KB "
-                    f"is registered with embedding_dim={registration.embedding_dim} (model '{registration.embedding_model_id}'). "
-                    "Register it again with the model that made these vectors."
-                )
+            self._check_size(registration, str(sample).count(",") + 1 if sample else None)
             if cm.updated_at_column:
                 has_upd_col = cm.updated_at_column in src_cols
             if has_upd_col:
@@ -4610,7 +4616,31 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     rows = await conn.fetch(sql_with_ts)
             else:
                 rows = await conn.fetch(f"{core_sql} FROM {schema_q}.{table_q}")
+        return rows, has_upd_col
 
+    async def reverse_hydrate_from_legacy_pgvector_table(
+        self,
+        registration: VectorKBRegistration,
+        *,
+        enforce_allowlist: bool = True,
+        since_updated_at: str | None = None,
+        compute_canonical: bool = True,
+        include_native_embedding: bool = True,
+    ) -> list[VectorChunkRecord]:
+        """
+        Directly reads an explicitly allowlisted legacy PostgreSQL `pgvector` table
+        (supporting multi-DB `postgres_dsn_alias` and incremental `updated_at_column` cursors)
+        and reverse-hydrates `VectorChunkRecord`s inside a tenant-scoped transaction.
+        """
+        cm = registration.column_mapping
+        if registration.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
+            self._check_size(registration, await self.opensearch.vector_size(registration))
+            rows = await self.opensearch.rows(registration, since_updated_at, include_native_embedding)
+            has_upd_col = bool(since_updated_at) or any(r["upd_ts"] for r in rows)
+        else:
+            rows, has_upd_col = await self._read_source_table(
+                registration, enforce_allowlist, since_updated_at, include_native_embedding
+            )
         from ..acl import resolve_row_acl
 
         page_meta_map = await self.fetch_page_metadata_map(
@@ -4688,13 +4718,15 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         self, registration: VectorKBRegistration
     ) -> dict[str, dict[str, Any] | None]:
         cm = registration.column_mapping
-        validate_legacy_table_access(
-            schema_name=registration.schema_name,
-            table_name=registration.table_name,
-            column_names=[cm.id_column, cm.metadata_column],
-            allowed_patterns=self.allowed_legacy_tables,
-            enforce_allowlist=True,
-        )
+        in_index = registration.source_type == KBSourceType.EXISTING_OPENSEARCH_KB
+        if not in_index:
+            validate_legacy_table_access(
+                schema_name=registration.schema_name,
+                table_name=registration.table_name,
+                column_names=[cm.id_column, cm.metadata_column],
+                allowed_patterns=self.allowed_legacy_tables,
+                enforce_allowlist=True,
+            )
         async with self._scoped_conn(registration.tenant_id) as conn:
             synced_rows = await conn.fetch(
                 "SELECT chunk_id FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2",
@@ -4706,6 +4738,11 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         if not synced_cids:
             return {}
         row_ids = [cid[len(prefix) :] for cid in synced_cids]
+        if in_index:
+            docs = await self.opensearch.by_id(registration, row_ids, [cm.metadata_column])
+            return {
+                cid: meta if isinstance(meta := (docs.get(rid) or {}).get("meta"), dict) else None for cid, rid in zip(synced_cids, row_ids)
+            }
         src_type = await self._source_id_type(registration)
         async with self._scoped_alias_conn(
             registration.postgres_dsn_alias, registration.tenant_id
@@ -4757,28 +4794,46 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 if kbs is not None
                 else await self._kbs_for_questions(tenant_id, True)
             )
-            if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+            if kb.source_type in OUTSIDE_SOURCES
         }
         allowed_tenants = set(_read_tenant_ids(tenant_id, include_shared=True)) if tenant_id else None
         todo: dict[tuple[str, str], list[tuple[VectorKBRegistration, list[Any], list[str]]]] = {}
+        from_index: list[tuple[VectorKBRegistration, list[Any], list[str]]] = []
         for kb_id, pending in by_kb.items():
             kb = regs.get(kb_id)
             if kb is None:
                 continue
             cm = kb.column_mapping
-            validate_legacy_table_access(
-                schema_name=kb.schema_name,
-                table_name=kb.table_name,
-                column_names=[cm.id_column, cm.text_column, cm.embedding_column],
-                allowed_patterns=self.allowed_legacy_tables,
-                enforce_allowlist=True,
-            )
+            in_index = kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB
+            if not in_index:
+                validate_legacy_table_access(
+                    schema_name=kb.schema_name,
+                    table_name=kb.table_name,
+                    column_names=[cm.id_column, cm.text_column, cm.embedding_column],
+                    allowed_patterns=self.allowed_legacy_tables,
+                    enforce_allowlist=True,
+                )
             # A pointer may only resolve inside the KB owner's tenant: `{tenant}::{kb}::{row_id}`
             pending = [it for it in pending if it.chunk_id.startswith(f"{kb.tenant_id}::{kb.kb_id}::")]
             if not pending or (allowed_tenants is not None and kb.tenant_id not in allowed_tenants):
                 continue
             row_ids = [it.chunk_id.split("::", 2)[2] for it in pending]
+            if in_index:
+                from_index.append((kb, pending, row_ids))
+                continue
             todo.setdefault((kb.postgres_dsn_alias or "primary", kb.tenant_id), []).append((kb, pending, row_ids))
+
+        async def _read_index(kb: VectorKBRegistration, pending: list[Any], row_ids: list[str]) -> None:
+            cm = kb.column_mapping
+            docs = await self.opensearch.by_id(kb, row_ids, [cm.text_column, *([cm.embedding_column] if with_vectors else [])])
+            for it, rid in zip(pending, row_ids):
+                if (doc := docs.get(rid)) is not None:
+                    it.text = str(doc["txt"] or "")
+                    if with_vectors and doc["emb"]:
+                        it.native_embedding = [float(x) for x in doc["emb"]]
+
+        if from_index:
+            await asyncio.gather(*(_read_index(*x) for x in from_index))
         for (alias, kb_tenant), group in todo.items():
             for start in range(0, len(group), 16):
                 part = group[start : start + 16]
@@ -4819,9 +4874,21 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 kb.kb_id,
             )
         acls = {r["chunk_id"]: self._parse_json_safe(r["acl_groups"]) or ["public"] for r in pointer_rows}
-        from_source = kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB and any(
-            r["is_pointer"] for r in pointer_rows
-        )
+        from_source = kb.source_type in OUTSIDE_SOURCES and any(r["is_pointer"] for r in pointer_rows)
+        if from_source and kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
+            got_ids: list[str] = []
+            got: list[list[float]] = []
+            async for rid, vec in self.opensearch.vectors(kb):
+                if (cid := f"{kb.tenant_id}::{kb.kb_id}::{rid}") not in acls:
+                    continue
+                got_ids.append(cid)
+                got.append(vec)
+                if len(got_ids) >= page_size:
+                    yield got_ids, got, [acls[i] for i in got_ids]
+                    got_ids, got = [], []
+            if got_ids:
+                yield got_ids, got, [acls[i] for i in got_ids]
+            return
         if from_source:
             cm = kb.column_mapping
             validate_legacy_table_access(
@@ -6319,6 +6386,24 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 )
             )
 
+    async def _search_permitted_documents(
+        self, kb: VectorKBRegistration, vector: Sequence[float], words: str, caller_acls: set[str], top_k: int, most: int = 10_000
+    ) -> list[Any]:
+        """The same for an OpenSearch index: its search is limited to the documents the caller may read."""
+        prefix = f"{kb.tenant_id}::{kb.kb_id}::"
+        async with self._scoped_conn(kb.tenant_id) as conn:
+            rows = await conn.fetch(
+                "SELECT chunk_id, acl_groups, doc_id, metadata->>'page_id' AS page_id, metadata->>'title' AS title, "
+                "metadata->>'url' AS url FROM unified_rag_chunks WHERE tenant_id = $1 AND kb_id = $2 "
+                "AND (acl_groups ? 'public' OR acl_groups ?| $3::text[]) LIMIT $4",
+                kb.tenant_id, kb.kb_id, sorted(caller_acls), most,
+            )
+        may_read = {r["chunk_id"][len(prefix) :]: r for r in rows}
+        if not may_read:
+            return []
+        hits = await self.opensearch.nearest(kb, vector, words, top_k, only_ids=list(may_read))
+        return [{**dict(may_read[h["cid"]]), **h} for h in hits if h["cid"] in may_read]
+
     # ---- BM25 -------------------------------------------------------------------------
 
     _LEX_SAMPLE = 50_000
@@ -6541,7 +6626,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
         # Native-dimension vector fan-out over allowlisted legacy pgvector tables + RRF fusion
         # (Executed AFTER releasing the primary `_scoped_conn` above to prevent asyncpg pool exhaustion!)
         spread = False
-        if self.allowed_legacy_tables:
+        if self.allowed_legacy_tables or self.opensearch.aliases:
             try:
                 kbs = await self._kbs_for_questions(tenant_id, include_shared)
             except Exception:
@@ -6549,7 +6634,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
             legacy_kbs = [
                 kb
                 for kb in kbs
-                if kb.source_type == KBSourceType.EXISTING_PGVECTOR_KB
+                if kb.source_type in OUTSIDE_SOURCES
                 and (kb_filter is None or kb.kb_id in kb_filter)
                 and (domain_filter is None or domain_matches_filter(kb.domain_tag, domain_filter))
             ]
@@ -6633,9 +6718,28 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                     retried = await asyncio.gather(*[_query_legacy_batch([kb], k_rows) for kb in batch])
                     return [o for outs in retried for o in outs]
 
-                async def _search_tables(tables: list[VectorKBRegistration], k_rows: int) -> list[Any]:
+                async def _query_index(kb: VectorKBRegistration, k_rows: int) -> list[Any]:
+                    alias = f"opensearch:{kb.postgres_dsn_alias}"
+                    async with sem:
+                        if time.monotonic() >= self._source_again_at.get(alias, 0.0):
+                            try:
+                                vec = group_vecs[(kb.embedding_model_id, kb.embedding_dim)]
+                                return [(kb, await self.opensearch.nearest(kb, vec, query_text, k_rows))]
+                            except Exception as exc:
+                                if store_is_gone(exc):
+                                    self._source_again_at[alias] = time.monotonic() + 10.0
+                                self.source_search_failures_total += 1
+                                logger.warning("Search of the OpenSearch index for KB '%s' failed: %s", kb.kb_id, exc)
+                                return [exc]
+                        self.source_search_failures_total += 1
+                        return [ConnectionError(alias)]
+
+                async def _search_tables(sources: list[VectorKBRegistration], k_rows: int) -> list[Any]:
                     by_source: dict[tuple[str, str, str, int], list[VectorKBRegistration]] = {}
-                    for kb in tables:
+                    indexes = [kb for kb in sources if kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB]
+                    for kb in sources:
+                        if kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
+                            continue
                         by_source.setdefault(
                             (kb.postgres_dsn_alias or "primary", kb.tenant_id, kb.embedding_model_id, kb.embedding_dim), []
                         ).append(kb)
@@ -6647,7 +6751,8 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                                 _query_legacy_batch(group[i : i + per_stmt], k_rows)
                                 for group in by_source.values()
                                 for i in range(0, len(group), per_stmt)
-                            ]
+                            ],
+                            *[_query_index(kb, k_rows) for kb in indexes],
                         )
                         for o in outs
                     ]
@@ -6704,11 +6809,16 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                         prefix = f"{kb.tenant_id}::{kb.kb_id}::"
                         if sum(f"{prefix}{lr['cid']}" in pointer_acls for lr in o[1]) >= top_k:
                             continue
-                        if (kb.postgres_dsn_alias or "primary") in self.dsn_aliases:
+                        if kb.source_type == KBSourceType.EXISTING_OPENSEARCH_KB:
+                            extra = await self._search_permitted_documents(
+                                kb, group_vecs[(kb.embedding_model_id, kb.embedding_dim)], query_text, caller_acls, top_k
+                            )
+                        elif (kb.postgres_dsn_alias or "primary") in self.dsn_aliases:
                             continue  # pointers and source are in different databases
-                        extra = await self._search_permitted_rows(
-                            kb, group_vec_lits[(kb.embedding_model_id, kb.embedding_dim)], caller_acls, top_k
-                        )
+                        else:
+                            extra = await self._search_permitted_rows(
+                                kb, group_vec_lits[(kb.embedding_model_id, kb.embedding_dim)], caller_acls, top_k
+                            )
                         leg_outcomes[pos] = (kb, extra)
                         for ptr in extra:
                             cid = f"{prefix}{ptr['cid']}"

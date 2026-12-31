@@ -12,16 +12,19 @@ from enterprise_kg_fabric.models import VectorKBRegistration
 GUIDE = (Path(__file__).parents[1] / "docs" / "enterprise_setup_explained.md").read_text(encoding="utf-8")
 
 
-def _body(route: str) -> dict:
-    return json.loads(re.search(rf"\$URL{re.escape(route)} -H [^\n]*? -d '(.*?)'", GUIDE, re.S).group(1))
+def _bodies(route: str) -> list[dict]:
+    return [json.loads(b) for b in re.findall(rf"\$URL{re.escape(route)} -H [^\n]*? -d '(.*?)'", GUIDE, re.S)]
 
 
 def test_the_calls_in_the_guide_are_valid() -> None:
     for route, model in (("/v1/kbs/register", VectorKBRegistration), ("/v1/sources", ContentSourceConfig), ("/v1/catalog/connectors", WarehouseConnectorConfig)):
-        body = _body(route)
-        assert not set(body) - set(model.model_fields), route
-        model(**body)
-    validate_connector_secret_refs(WarehouseConnectorConfig(**_body("/v1/catalog/connectors")))
+        assert _bodies(route), route
+        for body in _bodies(route):
+            assert not set(body) - set(model.model_fields), route
+            model(**body)
+    assert len(_bodies("/v1/kbs/register")) == GUIDE.count("$URL/v1/kbs/register ")
+    for body in _bodies("/v1/catalog/connectors"):
+        validate_connector_secret_refs(WarehouseConnectorConfig(**body))
 
 
 def test_every_route_in_the_guide_exists() -> None:

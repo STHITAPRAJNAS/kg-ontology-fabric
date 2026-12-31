@@ -9,7 +9,7 @@ COPY src ./src
 
 # Install service with Presidio PII, AWS Neptune/Bedrock, MCP, Graph Analytics, Auth & OpenTelemetry extras
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir ".[pii,aws,mcp,graph-analytics,otel,auth]" && \
+    pip install --no-cache-dir ".[pii,aws,mcp,graph-analytics,otel,auth,opensearch]" && \
     python -m spacy download en_core_web_lg
 
 FROM python:3.11-slim AS runtime

@@ -577,13 +577,14 @@ async def s13() -> None:
 
 async def _mcp(who: str) -> Any:
     from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
+    from mcp.client import streamable_http
 
     class Ctx:
         async def __aenter__(self) -> Any:
-            self.outer = streamablehttp_client(f"{Q1}/mcp/context", headers={"Authorization": f"Bearer {co.token(who)}"})
-            read, write, _ = await self.outer.__aenter__()
-            self.session = ClientSession(read, write)
+            http = streamable_http.create_mcp_http_client(headers={"Authorization": f"Bearer {co.token(who)}"})
+            self.outer = streamable_http.streamable_http_client(f"{Q1}/mcp/context", http_client=http)
+            streams = await self.outer.__aenter__()
+            self.session = ClientSession(streams[0], streams[1])
             s = await self.session.__aenter__()
             await s.initialize()
             return s
@@ -607,7 +608,7 @@ async def s14() -> None:
         note("14", "and not what the person may not see", "31.4 percent" not in text)
         try:
             r = await s.call_tool("delete_kb", {"kb_id": "kb_wiki"})
-            refused = bool(getattr(r, "isError", False)) or "unknown" in str(r).lower()
+            refused = bool(getattr(r, "is_error", False)) or "unknown" in str(r).lower()
         except Exception:
             refused = True
         note("14", "a tool it does not have is refused", refused)
@@ -679,7 +680,7 @@ async def _agent(who: str, question: str, http: httpx.AsyncClient) -> tuple[str,
     """A small agent: the model on Ollama decides what to ask, the tools come over MCP with the token of the person."""
     model = os.environ.get("REHEARSAL_MODEL", "qwen3.8:27b")
     async with await _mcp(who) as s:
-        tools = [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.inputSchema}} for t in (await s.list_tools()).tools if t.name in {"get_context", "traverse_entity_subgraph", "get_concept"}]
+        tools = [{"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}} for t in (await s.list_tools()).tools if t.name in {"get_context", "traverse_entity_subgraph", "get_concept"}]
         said: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
         for calls in range(5):
             r = good(await http.post("/api/chat", json={"model": model, "messages": said, "tools": tools, "stream": False, "think": False, "options": {"num_ctx": 24576, "temperature": 0}}))["message"]

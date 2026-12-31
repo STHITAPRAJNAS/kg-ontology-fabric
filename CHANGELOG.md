@@ -3,6 +3,20 @@
 All notable changes to `enterprise-kg-ontology-fabric` are documented in this file.
 
 ## [Unreleased] (0.3.0)
+### Fixed and added after the first rehearsal of an enterprise deployment (2026-12-30)
+[A pretend company in Docker](examples/enterprise_rehearsal/README.md) showed what the unit tests did not.
+
+- **Security:** a row of a source table that got other readers, without a change of its text, kept its old readers in the app. Now the next sync applies them to passages, facts, topics and definitions. A row that lost its readers is shown to nobody. Readers set through `POST /v1/acls/sync` stay until the source changes its own. **After the update, sync all source tables once.** For rows stored before, the result is never wider than the old and the new readers. If a row should be open to more people than before, set that with `POST /v1/acls/sync`.
+- A table registered with the wrong vector size ended every question of the tenant with an error. It is refused at the sync now, and it can no longer disturb other tables.
+- Questions are answered from passages when the graph cannot be reached, with a note in `hint` and `text`. Other routes answer 503 instead of 500.
+- `/readyz` checks both databases: 503 without PostgreSQL, 200 with `"status": "degraded"` without the graph. It no longer lists tenants or the text of errors, because it needs no login. The EKS example uses it.
+- Topics and permissions that one server changed reach the others within seconds, before within an hour.
+- Faster with many source tables: fewer rights and hits are read, texts of other embedding models are embedded once, the app's own passages are found without reading all pointers. **New index `idx_unified_chunks_with_text`: run `kg-fabric migrate-db`.**
+- `KG_FABRIC_FANOUT_MAX_KBS` is 24 by default, before 16.
+
+### Added: existing OpenSearch indexes, searched in place (2026-12-30)
+- `source_type` `EXISTING_OPENSEARCH_KB`: pointers in the app, text and vectors in the index, search by vector and by words. Extra `opensearch`. [How to connect one](docs/enterprise_setup_explained.md#1b-existing-opensearch-indexes).
+
 ### Added: finding the right knowledge bases among many (2026-12-29)
 Measured on 70 KBs: [`docs/scale_results.md`](docs/scale_results.md#many-knowledge-bases-which-ones-to-search-and-how-2026-12-29).
 

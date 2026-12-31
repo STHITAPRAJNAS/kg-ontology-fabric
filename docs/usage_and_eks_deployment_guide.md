@@ -162,6 +162,11 @@ kg-fabric mcp --transport stdio
 | `KG_FABRIC_AUTH_MODE` | `none` (loopback only) · `api_key` · `jwt` · `custom` | Pure-ASGI authentication mode (unknown values fail closed) |
 | `KG_FABRIC_JWT_SECRET` / `KG_FABRIC_JWKS_URL` | `>=32B` HS256 secret **or** OIDC JWKS URL + `ISSUER` + `AUDIENCE` | Tenant-scoped & platform-admin JWT verification |
 | `KG_FABRIC_ALLOWED_LEGACY_TABLES` | Comma-separated `schema.table` globs (`public.legacy_*`) | Fail-closed allowlist required before reading physical `EXISTING_PGVECTOR_KB` tables |
+| `KG_FABRIC_OPENSEARCH_ALIASES` | JSON, name to address | OpenSearch clusters with indexes of other teams, for `EXISTING_OPENSEARCH_KB`. The address can hold user and password, so keep it in a secret |
+| `KG_FABRIC_ALLOWED_OPENSEARCH_INDEXES` | Comma-separated `cluster/index`, with `*` | Which indexes may be read. Empty means none |
+| `KG_FABRIC_RESCORE_PER_MODEL` | Integer (`20` default) | With source tables of several embedding models, so many of the best hits of each other model are embedded again to rank all together |
+| `KG_FABRIC_TOPICS_CHECK_SEC` | Seconds (`5` default) | How soon a server notices topics and permissions that another one changed |
+| `KG_FABRIC_KEEP_ALIVE_SEC`, `KG_FABRIC_WORKER_HANG_SEC` | Seconds (`75` and `60` default) | How long an idle connection stays open (longer than your load balancer's limit), and after how long without an answer a server process is replaced |
 | `PII_REDACTION_MODE` / `PII_HMAC_SECRET_KEY` / `PII_ENTITIES` | `replace_tag` · `hmac_pseudonymize` · `mask` | How and what is masked in answers and exports, see section 4 |
 
 ### C. Core Operational & Retrieval REST Calls (`curl`)
