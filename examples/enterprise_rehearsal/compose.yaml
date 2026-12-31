@@ -1,0 +1,119 @@
+# The pretend company. See README.md. Start it with `python rehearse.py up`, which also builds the images.
+name: kgf-rehearsal
+
+x-app: &app
+  image: kg-fabric:rehearsal
+  mem_limit: 2500m
+  volumes:
+    - work:/work:ro
+  environment: &env
+    PGVECTOR_DSN: postgresql://kg_app:app-secret-value@app-db:5432/kg
+    GRAPH_BACKEND: neo4j
+    NEO4J_URI: bolt://graph:7687
+    NEO4J_USER: neo4j
+    NEO4J_PASSWORD: graph-secret-value
+    KG_FABRIC_AUTH_MODE: jwt
+    KG_FABRIC_JWT_SECRET: rehearsal-only-secret-of-more-than-32-bytes
+    KG_FABRIC_JWT_ISSUER: https://login.brightcart.test
+    KG_FABRIC_JWT_AUDIENCE: kg-fabric
+    KG_FABRIC_JWT_PRINCIPAL_CLAIMS: group=groups,user=sub,user=email
+    KG_FABRIC_JOB_WORKER: external
+    KG_FABRIC_EMBEDDING_PROVIDER: sentence_transformers
+    KG_FABRIC_EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
+    KG_FABRIC_CANONICAL_DIM: "384"
+    KG_FABRIC_EXTRA_EMBEDDING_MODELS: all-MiniLM-L6-v2=sentence_transformers:sentence-transformers/all-MiniLM-L6-v2:384
+    KG_FABRIC_CHUNK_CHARS: "2000"
+    KG_FABRIC_PG_DSN_ALIASES: '{"service_db": "postgresql://kg_reader:reader-secret-value@teams-db:5432/service", "supplier_db": "postgresql://kg_reader:reader-secret-value@teams-db:5432/suppliers", "bought_db": "postgresql://kg_reader:reader-secret-value@teams-db:5432/bought"}'
+    KG_FABRIC_ALLOWED_LEGACY_TABLES: support.*,public.data_supplier_notes,src.*,drives.*
+    KG_FABRIC_CONN_WIKI_URL: https://saas.brightcart.test:9443
+    KG_FABRIC_CONN_WIKI_USER: bot@brightcart.test
+    KG_FABRIC_CONN_WIKI_TOKEN: wiki-token-value
+    KG_FABRIC_CONN_LAKE_HOST: https://saas.brightcart.test:9443/lake
+    KG_FABRIC_CONN_LAKE_CLIENT: lake-client
+    KG_FABRIC_CONN_LAKE_SECRET: lake-secret-value
+    KG_FABRIC_CONN_HR_FOLDER: /work/hr
+    SSL_CERT_FILE: /work/ca.pem
+    HF_HUB_OFFLINE: "1"
+    KG_FABRIC_USE_LIVE_LLM: "true"
+    KG_FABRIC_LLM_PROVIDER: ollama
+    KG_FABRIC_LLM_MODEL: ${REHEARSAL_MODEL:-qwen3.8:27b}
+    KG_FABRIC_OLLAMA_URL: ${REHEARSAL_OLLAMA_URL:-http://host.docker.internal:11434}
+    KG_FABRIC_LOCAL_LLM_TIMEOUT_SEC: "900"
+    OMP_NUM_THREADS: "2"
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  depends_on:
+    setup: {condition: service_completed_successfully}
+
+services:
+  app-db:  # the app's own database
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_PASSWORD: app-admin-secret, POSTGRES_DB: kg}
+    volumes: ["app-data:/var/lib/postgresql/data"]
+    shm_size: 512m
+    healthcheck: {test: [CMD-SHELL, "pg_isready -U postgres -d kg"], interval: 3s, retries: 40}
+
+  teams-db:  # belongs to other teams; the app may only read
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_PASSWORD: teams-admin-secret}
+    volumes: ["teams-data:/var/lib/postgresql/data"]
+    shm_size: 512m
+    healthcheck: {test: [CMD-SHELL, "pg_isready -U postgres"], interval: 3s, retries: 40}
+
+  graph:
+    image: neo4j:5-community
+    environment: {NEO4J_AUTH: neo4j/graph-secret-value, NEO4J_server_memory_heap_max__size: 1500m}
+    volumes: ["graph-data:/data"]
+    healthcheck: {test: [CMD-SHELL, "cypher-shell -u neo4j -p graph-secret-value 'RETURN 1' || exit 1"], interval: 5s, retries: 40}
+
+  setup:  # makes certificates, databases, logins, vector tables, and the app's schema; then ends
+    image: kg-fabric:rehearsal
+    user: root
+    command: [python, /rehearsal/prepare.py]
+    volumes: ["work:/work"]
+    environment:
+      APP_ADMIN_DSN: postgresql://postgres:app-admin-secret@app-db:5432/kg
+      TEAMS_ADMIN_DSN: postgresql://postgres:teams-admin-secret@teams-db:5432/postgres
+      BOUGHT_FROM_DSN: ${REHEARSAL_BOUGHT_FROM_DSN:-}
+      HF_HUB_OFFLINE: "1"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      app-db: {condition: service_healthy}
+      teams-db: {condition: service_healthy}
+      graph: {condition: service_healthy}
+
+  saas:  # the simulated Confluence and Databricks
+    image: kg-fabric:rehearsal
+    command: [python, /rehearsal/fake_servers.py, /work, "9443"]
+    volumes: ["work:/work:ro"]
+    networks: {default: {aliases: [saas.brightcart.test]}}
+    ports: ["127.0.0.1:18443:9443"]
+    healthcheck: {disable: true}
+    depends_on:
+      setup: {condition: service_completed_successfully}
+
+  query-1:
+    <<: *app
+    command: [kg-fabric, serve, --host, 0.0.0.0, --port, "8080", --role, query, --warmup]
+    ports: ["127.0.0.1:18301:8080"]
+  query-2:
+    <<: *app
+    command: [kg-fabric, serve, --host, 0.0.0.0, --port, "8080", --role, query, --warmup]
+    ports: ["127.0.0.1:18302:8080"]
+  admin:
+    <<: *app
+    command: [kg-fabric, serve, --host, 0.0.0.0, --port, "8080", --role, all]
+    ports: ["127.0.0.1:18303:8080"]
+  worker-1:
+    <<: *app
+    command: [kg-fabric, worker]
+    healthcheck: {disable: true}
+  worker-2:
+    <<: *app
+    command: [kg-fabric, worker]
+    healthcheck: {disable: true}
+
+volumes:
+  app-data:
+  teams-data:
+  graph-data:
+  work:
