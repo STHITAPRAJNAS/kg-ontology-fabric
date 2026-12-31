@@ -6906,7 +6906,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                 word_rank: dict[str, int] = {}
                 if self.source_keyword_pool:
                     pool = [
-                        RetrievedChunkContext.model_construct(chunk_id=f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}", kb_id=o[0].kb_id, domain_tag="", doc_id="", text="", rrf_score=0.0)
+                        RetrievedChunkContext(chunk_id=f"{o[0].tenant_id}::{o[0].kb_id}::{lr['cid']}", kb_id=o[0].kb_id, domain_tag="", doc_id="", text="", rrf_score=0.0)
                         for o in leg_outcomes
                         if not isinstance(o, BaseException)
                         for lr in o[1]
@@ -6975,7 +6975,7 @@ class PostgresPgVectorStoreAdapter(PgVectorStorePort):
                             if chan_name not in fused_map[cid].retrieval_channels:
                                 fused_map[cid].retrieval_channels.append(chan_name)
                         else:
-                            fused_map[cid] = RetrievedChunkContext.model_construct(  # our own values, a thousand for each question
+                            fused_map[cid] = RetrievedChunkContext(
                                 chunk_id=cid,
                                 kb_id=kb.kb_id,
                                 domain_tag=kb.domain_tag,

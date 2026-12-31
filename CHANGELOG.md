@@ -17,7 +17,6 @@ All notable changes to `enterprise-kg-ontology-fabric` are documented in this fi
 - A build job without a limit reported 0 model calls (`llm_calls_used`). It now reports what it made.
 - **Too many connections to databases of other teams.** The first questions after a start, when they came together, each opened a connection pool of their own, and all but one were lost with their connections. In the rehearsal this filled the other team's PostgreSQL. One pool now, limited by `KG_FABRIC_SOURCE_POOL_MAX` (4 for each process and database, before 6) and `KG_FABRIC_PG_POOL_MAX`. A full database is left alone for 10 seconds.
 - A sync names source tables of 1,000 rows or more that lack a vector index or an index on their id (`slow_sources`, and a warning in the log). Such a table is read in full by every question that goes there.
-- Less work for each hit in source tables.
 
 ### Added: existing OpenSearch indexes, searched in place (2026-12-30)
 - `source_type` `EXISTING_OPENSEARCH_KB`: pointers in the app, text and vectors in the index, search by vector and by words. Extra `opensearch`. [How to connect one](docs/enterprise_setup_explained.md#1b-existing-opensearch-indexes).
