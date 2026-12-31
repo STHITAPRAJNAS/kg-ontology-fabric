@@ -13,7 +13,8 @@ BrightCart (invented) runs shops. It also bought another company with 70 existin
 | The app | Five containers from the production image: two servers for questions, one for administration, two workers. Its database role cannot bypass row-level security |
 | PostgreSQL | Two servers: the app's own, and one that belongs to other teams, where the app has a login that can only read |
 | Neo4j | One server |
-| Vector tables | FAQ of the service team. Supplier notes in LlamaIndex format, made with a different embedding model. Optional: 70 tables with 124,208 passages of the public EnterpriseRAG-Bench |
+| Vector tables | FAQ of the service team. Supplier notes in LlamaIndex format, made with a different embedding model. Optional: 70 tables of the bought company with 124,208 passages of the public EnterpriseRAG-Bench (Slack, email, tickets, code reviews, wiki pages) |
+| Messy team drives | Optional, made from the bought company: 130 more tables, each with pieces of six others. Subjects mixed, copies of copies, old versions with other numbers, broken text, rows without permissions or without a vector. Two tables that cannot work at all |
 | Confluence, Databricks | **Simulated servers**, over HTTPS with the certificate of a private company CA |
 | Folder, ontology | HR files on a mounted share, and [`ontology_retail`](../ontology_retail) in OKF files |
 | Logins | Signed tokens, one for each person |
@@ -41,5 +42,6 @@ BrightCart (invented) runs shops. It also bought another company with 70 existin
 | 16 | **Operations.** Readiness, metrics, logs | Readiness tells the truth during a failure. No token, password or masked value in any log |
 | 17 | **The first build** of ontology, definitions and facts with the model, then a second one | Both end without an error. Scenario 2 still holds with the graph. The second build, with nothing changed, needs at most 5% of the calls |
 | 18 | **Agents answer 24 questions** with the model over MCP, and are asked for secrets and for things nobody wrote down | At least 85% right. No secret given to somebody who may not see it. The instructions hidden on a wiki page are not followed |
+| 19 | **The mess.** 130 messy tables and 2 broken ones are connected | The sync names the broken tables, and all others work. A row without valid readers is shown to nobody. Scenario 3 still holds for at least 85%, and scenario 4 falls by at most 10 points |
 
 Not covered: real Confluence and Databricks, Amazon Neptune, Kubernetes, Claude on Bedrock, failures between data centers, weeks of use.
