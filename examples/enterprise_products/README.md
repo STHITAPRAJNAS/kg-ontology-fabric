@@ -40,7 +40,27 @@ Redis offers a "context engine" for agents, Redis Iris. This test covers one par
 | Quality | Share of the right documents among the first 5 passages, and among the first 10 documents |
 | Speed | Time of one question at a time, and questions a second with 20 people who ask without a pause. Making the vector of the question is included for both |
 
+Corrected after the first run, for speed only: the vectors of the questions were remembered, so that Redis, which went through the 470 questions 17 times, hardly ever had to make one. And this project ran with an administrator's login and without a caller, so that no permission was checked. Now vectors are made each time, and once more both are measured with ready vectors. This project asks as a person with groups, over a login under row-level security.
+
 **Rule for a win in quality:** ahead of the tuned Redis in the first 5, and the 95% interval of the difference does not include 0. **Rule for a win in speed:** more questions a second. Redis is expected to win this one: it keeps everything in memory, and nothing there checks permissions, which this project does for every passage.
+
+### Result of 2026-12-31: won in quality, lost in speed
+
+| | This project | Redis, tuned | Redis, defaults |
+|---|---|---|---|
+| **Right documents in the first 5 passages** | **86.8%** | 81.6% | 79.9% |
+| The same, only questions that Redis was not tuned on | **86.4%** | 80.1% | 77.0% |
+| Right documents in the first 10 documents | **92.6%** | 88.3% | 88.8% |
+| Time of one question, half are faster than | 170 ms | **41 ms** | 42 ms |
+| Questions a second, 20 people | 16 | **34** | 34 |
+| The same with ready vectors, so the search alone | 22 | **586** | 583 |
+
+- **Quality: a win by the rule.** 5.2 points ahead of the tuned Redis in the first 5 (95%: 2.7 to 7.8). Both had the same passages and vectors, so this comes from how words and vectors are searched and merged.
+- **Speed: a clear loss.** One question takes four times as long. Where making the vector is most of the work, Redis handles twice as many questions, and without that work 27 times as many.
+- About two thirds of this project's time is the price of permissions: with an administrator's login, which skips row-level security, a question took 56 ms in the first run.
+- Redis returned 19 different documents to a question and this project 37, out of 40 places each. RedisVL fetches its default number of neighbors; asking for more was not one of the 11 settings.
+- Not compared: permissions, citations, definitions, tables, and the other parts of Redis Iris.
+- Redis 8.12.2, RedisVL 0.35.0, six cores, no graphics card. Files: [`results/2026-12-31`](results/2026-12-31).
 
 ## Run it
 

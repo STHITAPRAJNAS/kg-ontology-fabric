@@ -23,6 +23,15 @@ from pathlib import Path
 from typing import Any
 
 T, KEEP = "bench", 40
+
+
+class Forgetful(dict[str, Any]):
+    """In place of the memory for vectors of questions: real people do not repeat the same 470 questions."""
+
+    def __setitem__(self, *_: Any) -> None:
+        return None
+
+
 DEFAULTS: dict[str, Any] = {}
 TUNE = [
     *({"combination_method": "RRF", "rrf_window": w, "knn_ef_runtime": 200} for w in (20, 40, 100, 200)),
@@ -85,7 +94,7 @@ async def main() -> None:
     emb, dim = svc.vector_store.embedding_provider, svc.vector_store.canonical_dim
 
     async def ours(q: str) -> list[str]:
-        return [h.metadata.get("page_id") or h.doc_id for h in await svc.search_vector_chunks(ChunkSearchRequest(tenant_id=T, query=q, top_k=KEEP))]
+        return [h.metadata.get("page_id") or h.doc_id for h in await svc.search_vector_chunks(ChunkSearchRequest(tenant_id=T, query=q, top_k=KEEP, caller_acl_groups=["public"]))]
 
     def redis_with(settings: dict[str, Any]) -> Any:
         async def run(q: str) -> list[str]:
@@ -129,15 +138,20 @@ async def main() -> None:
     best = max(report["tuning"], key=lambda x: (x["first5"], x["first10"]))["settings"]
     ways = {"ours": ours, "redis, defaults": redis_with(DEFAULTS), "redis, tuned": redis_with(best)}
     report["best"] = best
-    # The vector of a question is remembered by the embedding provider. It is dropped, so that each way has to make it
+    async with svc.vector_store._scoped_conn(T) as c:
+        report["login"] = dict(await c.fetchrow("SELECT current_user::text AS name, rolsuper OR rolbypassrls AS sees_everything FROM pg_roles WHERE rolname = current_user"))
+    print(report["login"], flush=True)
     for name, run in ways.items():
-        emb._text_vec_cache.clear()
+        emb._text_vec_cache = Forgetful()
         rows = await ask(run, qs)
         ms = sorted(r["ms"] for r in rows)
-        emb._text_vec_cache.clear()
+        whole = await crowd(run)
+        emb._text_vec_cache = {}
+        for q in qs:
+            emb.embed_text(q["question"], dim)
         report[name] = {
             "first5": mean(rows, "r5"), "first10": mean(rows, "r10"), "first5_other_half": mean(rows[1::2], "r5"), "documents_given": round(statistics.mean(r["given"] for r in rows), 1),
-            "median_ms": round(ms[len(ms) // 2]), "p95_ms": round(ms[int(0.95 * len(ms))]), "crowd": await crowd(run), "rows": rows,
+            "median_ms": round(ms[len(ms) // 2]), "p95_ms": round(ms[int(0.95 * len(ms))]), "crowd": whole, "crowd_vectors_ready": await crowd(run), "rows": rows,
         }
         print(name, {k: v for k, v in report[name].items() if k != "rows"}, flush=True)
     for name in ("redis, defaults", "redis, tuned"):
