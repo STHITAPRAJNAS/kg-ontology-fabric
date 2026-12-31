@@ -47,6 +47,11 @@ def _svc() -> EnterpriseKGOntologyService:
     return EnterpriseKGOntologyService(canonical_embedding_dim=64)
 
 
+def test_the_retail_example_is_valid(capsys: pytest.CaptureFixture[str]) -> None:
+    """docs/explained_simply.md shows a part of it."""
+    assert cli(["check-ontology", str(ROOT.parent / "ontology_retail")]) == 0, capsys.readouterr().out
+
+
 # ---- compile ----------------------------------------------------------------
 
 

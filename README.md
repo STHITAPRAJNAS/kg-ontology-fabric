@@ -181,6 +181,7 @@ python examples/live_docker_unseen_kb_and_warmup_benchmark.py --heldout-per-type
 
 ## Documentation
 
+* **[The App in Plain Words](./docs/explained_simply.md)** - For people who do not build software: what an ontology is, how the app works in nine steps, with a shop as example.
 * **[How the App Works — End-to-End Plain-Spoken Explainer](./docs/how_the_app_works.md)** — Isolation boundaries (`tenant_id` vs `__shared__` vs `domain_path` vs `acl_groups`), 3-service architecture, sagas, quote verification, and operational trade-offs.
 * **[The First Build, Step by Step](./docs/first_build_explained.md)** — What happens after the first load, with one example followed from page to answer, and how to plan it for large knowledge bases.
 * **[Benchmarks](./docs/benchmarks.md)** - Results on public data against ontology-anything, LlamaIndex and BM25: wins, losses, how each test was made fair, and the files to check it.
