@@ -37,9 +37,10 @@ MAX_CHARS = 24000  # of one tool result
 SYSTEM = (
     "You answer a question about a SQLite database by writing one SQL query. You do not know the database. "
     "Find out with your tools which tables and columns you need, how they are joined and how the values are written. "
+    "If you have tools for context, look there first. run_sql is for trying your query and for looking at values.\n"
     "Run your query with run_sql before you answer, and correct it if it fails or if the result cannot be right.\n"
     f"You have at most {MAX_CALLS} tool calls. The evidence, if there is one, is right: follow it.\n"
-    "Return exactly the requested output fields and NO others. "
+    "Return exactly the requested output fields and NO others: no counts, ids or other columns that help you to check. "
     'End with the final query between "```sql" and "```". It is run as it is, so it must be complete.'
 )
 RUN_SQL = {
@@ -151,7 +152,7 @@ def main() -> None:
     ap.add_argument("--key", default="")
     ap.add_argument("--llm", default="http://127.0.0.1:11434/v1", help="an address that speaks the OpenAI protocol")
     ap.add_argument("--model", default="qwen3.8:27b")
-    ap.add_argument("--at-once", type=int, default=2)
+    ap.add_argument("--at-once", type=int, default=1)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     context: Any = Schema(a.databases) if a.context == "schema" else Ours(a.url, a.key) if a.context == "ours" else AutoOntology(a.url)
@@ -160,9 +161,11 @@ def main() -> None:
 
     def ask(q: dict[str, Any]) -> None:
         t0, db = time.perf_counter(), q["db_id"]
-        parts = [f"### Database\n{db} (SQLite). In your tools for context it has the same name.", f"### Question\n{q['question']}"]
-        parts += [f"### Evidence\n{q['evidence']}"] if q.get("evidence") else []
+        # What is the same for many questions comes first, so that a server can keep it
+        parts = [f"### Database\n{db} (SQLite). In your tools for context it has the same name."]
         parts += [context.prompt(db)] if context.prompt(db) else []
+        parts += [f"### Question\n{q['question']}"]
+        parts += [f"### Evidence\n{q['evidence']}"] if q.get("evidence") else []
         talk: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}]
         r: dict[str, Any] = {"question_id": q["question_id"], "db_id": db, "answer": "", "calls": [], "tokens_in": 0, "tokens_out": 0, "model_calls": 0, "error": ""}
         try:

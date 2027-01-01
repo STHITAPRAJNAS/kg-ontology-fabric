@@ -60,6 +60,8 @@ Time and model calls for building. Time, model calls and tokens for each questio
 - **Tools of this project:** those of `/mcp/context`. **Tools of Auto Ontology:** the ones of its MCP server, with their names and descriptions, called at the address where that server calls them. Its `ask_question` is not given to our agent, because it hands the question to NVIDIA's own agent, and that is run 4.
 - **Auto Ontology is version `47595cc8`,** the one that NVIDIA's evaluation (`837b6a9`) uses. Settings are the defaults, except for the models.
 - **Reranking model:** `BAAI/bge-reranker-base`. **Embedding model:** `BAAI/bge-small-en-v1.5`, 384 numbers.
+- **One question at a time,** because the local model then keeps what it has read. Auto Ontology waits up to 1,800 seconds for the model instead of 120, or it would give up calls on this slow computer.
+- **Tried with 11 to 22 questions of Mini-Dev,** to see that the programs work. Then two sentences were added to the instructions of the shared agent: look in the tools for context first, and return no extra columns. The first is there because the agent often explored the small databases with SQL only, and that would not test a product.
 - **While this test was set up, this project got better for this work:** `get_context` now also gives the type, the meaning and example values of columns, and joins that nobody declared. That was seen as missing on a question of Mini-Dev. Auto Ontology does all of this too. No question of the test was looked at.
 
 ## Do it yourself
