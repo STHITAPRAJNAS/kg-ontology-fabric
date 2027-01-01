@@ -20,6 +20,8 @@ PEOPLE: dict[str, dict[str, Any]] = {
     "fay": {"about": "finance analyst", "groups": ["staff", "finance", "data-users"]},
     "hana": {"about": "human resources", "groups": ["staff", "hr"]},
     "dev": {"about": "data engineer", "groups": ["staff", "data-users"]},
+    "mira": {"about": "advises the management on people and costs", "groups": ["staff", "finance", "hr"]},
+    "gus": {"about": "has a login, but is in no group", "groups": []},
     "stew": {"about": "owns the service domain", "groups": ["staff", "service"], "roles": ["reader", "steward"], "steward_domains": ["service"]},
     "helper": {"about": "an AI agent with an account of its own", "groups": ["staff"], "is_service_account": True},
     "ops": {"about": "runs the syncs", "groups": [], "roles": ["reader", "writer"]},

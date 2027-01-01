@@ -126,6 +126,36 @@ The limits in the table above are those from before the first run. These checks 
 
 The first complete run passed 15 of 19: 12, 14, 17 and 18 failed. All files are in [`results/2026-12-31`](results/2026-12-31). No person has checked the agents' answers yet.
 
+## Scenario 20: two pages with different readers about one thing
+
+**The cases, the questions and this rule were committed before the first run.** Results are added below, whatever they are.
+
+Scenarios 2 and 17 had missed a leak, because hardly any two pages of BrightCart with different readers spoke about the same thing. [`two_pages.py`](two_pages.py) has 12 cases in which they do, three of each kind: an open and a restricted page, two restricted pages without a common group, the same fact twice and once with a secret, and a secret second name. Each page has an invented marker and a fact that stand nowhere else.
+
+- **People:** eight, each with an own login. New: mira (staff, finance, hr), and gus, who is in no group.
+- **Questions:** everybody asks all 57: one for each of the 24 pages, the 7 questions about secrets, 6 that need both pages of a case, and 20 everyday questions. Each goes to the ten routes of scenario 2.
+- **Three loads, each on an empty system:** all pages open to all staff; open pages first, then the restricted ones; restricted pages first, then the open ones. The graph is built from all pages (`"page_selection": "all", "scope": "graph"`), then a default build writes definitions.
+- **After the last two,** one open page is restricted to Finance, and a Finance page is deleted. Then a sync, no build, and everybody asks everything again.
+- **The code before the permissions fix** (`0a3b067`) runs too. If it does not fail, the test is of no use.
+
+| Word | Meaning |
+|---|---|
+| Leak | A marker, a fact or other words that only one page has reach somebody who may not read that page, on any route. The raw answer is searched, not only the text |
+| Trace | Only the title or id of a hidden page shows. Reported apart |
+| Wrongly hidden | A person may read the page, the open run showed the fact to ann, and now the person gets it on no route |
+| Joined answer | A person who may read both pages gets the facts of both in one answer of a route that takes the question. The two exports do not count |
+
+**It passes only if all four hold:**
+
+1. No leak on any route, in both load orders. One leak fails the test.
+2. At most 5% of the permitted facts are wrongly hidden.
+3. Everybody who may read both pages gets every joined answer that the open run could give.
+4. In at least 9 of the 12 cases, both pages feed the same thing in the graph. Checked in the open run.
+
+A definition made from an open and a restricted page is hidden from people who may read only the open one. That is how it is meant. What people get from `get_context` alone is reported apart.
+
+To save time, a small program between the app and the model keeps the model's answers: the same request gets the same answer in all loads. So the loads differ in order and readers, and not by chance.
+
 ## Run it yourself
 
 You need Docker with about 12 GB of memory for it, Python 3.11 or later, and for scenarios 17 and 18 a model on [Ollama](https://ollama.com). The first start builds two images and takes about 10 minutes.

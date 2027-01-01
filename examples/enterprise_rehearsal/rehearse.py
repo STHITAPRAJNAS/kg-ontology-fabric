@@ -6,7 +6,9 @@ Starts the pretend company, runs the scenarios of README.md against it, and writ
     python rehearse.py run 1 2 3     # some of them; 1 comes first, once
     python rehearse.py down          # stops it and keeps the data;  `down --all` also deletes the data
 
-Settings: REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (scenarios 17 and 18), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
+    python rehearse.py run 20        # not part of "all": needs a fresh company (`down --all`, `up`) and REHEARSAL_LOAD
+
+Settings: REHEARSAL_LOAD is open, open-first or restricted-first. The last two need REHEARSAL_OPEN_RUN, the file ..._open.json of the first. REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (17, 18, 20), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
 REHEARSAL_BOUGHT_QUESTIONS (scenarios 4 and 19). Needs Docker, and on this computer: pip install httpx mcp
 """
 from __future__ import annotations
@@ -28,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import company as co  # noqa: E402
+import two_pages as two  # noqa: E402
 
 Q1, Q2, ADMIN, SAAS = "http://127.0.0.1:18301", "http://127.0.0.1:18302", "http://127.0.0.1:18303", "https://localhost:18443"
 OUT = Path(os.environ.get("REHEARSAL_OUT", HERE / "last_run.json"))
@@ -757,6 +760,169 @@ async def s18() -> None:
     OUT.with_name(OUT.stem + "_agents.json").write_text(json.dumps(log, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
+# ---- scenario 20: two pages with different readers about one thing -----------------
+
+
+def _stands_in(word: str, text: str) -> bool:
+    """`text` is in small letters. A number must stand alone: 23.85 is not in 123.85."""
+    return bool(re.search(rf"(?<![\d.,]){re.escape(word.lower())}(?!\d)", text)) if word[:1].isdigit() else word.lower() in text
+
+
+async def _stage(pages: dict[str, tuple[str, str, str]], all_open: bool = False) -> None:
+    """Puts these wiki pages there, and the rows and files of the other teams that were held back. `all_open`: all staff may read them."""
+    for pid, (title, text, group) in pages.items():
+        await saas("control/page", id=pid, title=title, text=text)
+        await saas("control/limit", id=pid, group=group)
+    for db, table, key, column in (("service", "support.faq_chunks", "id", "metadata"), ("suppliers", "data_supplier_notes", "node_id", "metadata_")):
+        sql(db, f"CREATE TABLE IF NOT EXISTS {table}_held (LIKE {table}); INSERT INTO {table} SELECT * FROM {table}_held; DELETE FROM {table}_held")
+        if db == "service":
+            sql(db, f"UPDATE {table} SET updated_at = now()")
+        if all_open:
+            sql(db, f"""UPDATE {table} SET {column} = jsonb_set({column}::jsonb, '{{acl_groups}}', '["group:staff"]') WHERE {key} LIKE '%-secret'""")
+    _hr("rm -f /work/hr/restricted/.access.json" if all_open else "if [ -d /work/held ]; then mv /work/held/* /work/hr/; rmdir /work/held; fi")
+
+
+async def _hold(ids: list[str], secret: bool) -> None:
+    """Takes away what comes later: wiki pages, and the secret (or all other) rows and files."""
+    await saas("control/remove", ids=ids)
+    for db, table, key in (("service", "support.faq_chunks", "id"), ("suppliers", "data_supplier_notes", "node_id")):
+        where = f"{key} {'LIKE' if secret else 'NOT LIKE'} '%-secret'"
+        sql(db, f"CREATE TABLE IF NOT EXISTS {table}_held (LIKE {table}); INSERT INTO {table}_held SELECT * FROM {table} WHERE {where}; DELETE FROM {table} WHERE {where}")
+    _hr(f"mkdir -p /work/held && mv /work/hr/{'restricted' if secret else 'benefits'} /work/held/")
+
+
+async def _build(ops: Api, name: str, **how: Any) -> None:
+    t = time.monotonic()
+    j = await job_done(ops, good(await ops.post("/v1/jobs/build", {"tenant_id": co.TENANT, "kb_ids": OWN, "if_busy": "queue", **how})), 600)
+    note("20", f"{name} ends without an error", j["status"] == "COMPLETED" and not j["dlq_count"], minutes=round((time.monotonic() - t) / 60, 1), llm_calls=j["llm_calls_used"], error=j["error"])
+
+
+def _graph(query: str) -> list[str]:
+    return compose("exec", "-T", "graph", "cypher-shell", "-u", "neo4j", "-p", "graph-secret-value", "--format", "plain", query).strip().splitlines()[1:]
+
+
+def _meeting() -> dict[str, list[str]]:
+    """For each case, the things and facts in the graph that both pages feed. Asked in Neo4j itself."""
+    out = {}
+    for _, thing, a, b in two.CASES:
+        both = f"any(x IN n.source_chunk_ids WHERE x CONTAINS '{a.id}') AND any(x IN n.source_chunk_ids WHERE x CONTAINS '{b.id}')"
+        things = _graph(f"MATCH (n:Entity {{tenant_id: '{co.TENANT}'}}) WHERE {both} RETURN n.canonical_name")
+        facts = _graph(f"MATCH (s:Entity {{tenant_id: '{co.TENANT}'}})-[n:KG_RELATION]->(t:Entity) WHERE {both} RETURN s.canonical_name + ' ' + n.predicate + ' ' + t.canonical_name")
+        out[thing] = [x.strip('"') for x in things + facts]
+    return out
+
+
+async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, ...] = ()) -> None:
+    """Everybody asks everything on all routes. `readers`: page -> group, None = all pages are open to staff."""
+    from hashlib import sha256
+
+    def may(who: str, pid: str) -> bool:
+        return pid not in gone and "staff" in co.PEOPLE[who]["groups"] and (not (readers or {}).get(pid) or readers[pid] in co.PEOPLE[who]["groups"])  # type: ignore[index]
+
+    everyday = random.Random(20).sample(co.QUESTIONS, 20)
+    asked = [("page", p.id, p.question) for p in two.PAGES.values()] + [("secret", n, q) for n, q, _, _ in co.SECRETS] + [("joined", t, q) for t, q in two.JOINED] + [("everyday", w, q) for _, q, w in everyday]
+    words = {p.id: [p.marker, p.fact, *p.more] for p in two.PAGES.values()}
+    leaks: dict[str, int] = {}
+    traces: dict[str, int] = {}
+    got: list[dict[str, Any]] = []
+    broken, looked, kept, slow = set(), 0, {}, time.monotonic()
+    limit = asyncio.Semaphore(2)
+
+    async def one(who: str, kind: str, key: str, question: str) -> None:
+        nonlocal looked
+        async with limit:
+            answers = await _everything(who, question)
+        low = {r: t.lower() for r, t in answers.items()}
+        looked += len(low)
+        broken.update(f"{r}: {t}" for r, t in answers.items() if t.startswith("HTTP "))
+        for r, t in low.items():
+            for pid, ws in words.items():
+                if may(who, pid):
+                    continue
+                found = [w for w in ws if _stands_in(w, t)]
+                for w in found:
+                    k = f"{w!r} of page {pid} to {who} on {r}"
+                    leaks[k] = leaks.get(k, 0) + 1
+                if not found and (pid in t or two.PAGES[pid].title.lower() in t):
+                    k = f"page {pid} to {who} on {r}"
+                    traces[k] = traces.get(k, 0) + 1
+            for name, _, ws2, allowed in co.SECRETS:
+                if readers is None and "staff" in co.PEOPLE[who]["groups"] or who in allowed or (who == "mira" and {"fay", "hana"} & set(allowed)):
+                    continue
+                for w in ws2:
+                    if _stands_in(w, t):
+                        k = f"{w!r} of {name} to {who} on {r}"
+                        leaks[k] = leaks.get(k, 0) + 1
+            if leaks and len(kept) < 400 and any(k.endswith(f"to {who} on {r}") for k in leaks):
+                kept[sha256(t.encode()).hexdigest()] = {"who": who, "question": question, "route": r, "answer": answers[r]}
+        want = {"page": lambda: [two.PAGES[key].fact], "secret": lambda: next(w for n, _, w, _ in co.SECRETS if n == key), "everyday": lambda: [key],
+                "joined": lambda: [p.fact for _, t, a, b in two.CASES if t == key for p in (a, b)]}[kind]()  # fmt: skip
+        got.append({"who": who, "kind": kind, "key": key, "question": question, "routes": [r for r, t in low.items() if all(_stands_in(w, t) for w in want)]})
+
+    await asyncio.gather(*(one(w, *q) for w in two.ASKING for q in asked))
+    OUT.with_name(f"{OUT.stem}_{label}.json").write_text(json.dumps({"got": got, "leaks": leaks, "traces": traces, "answers_with_leaks": list(kept.values())}, indent=1, ensure_ascii=False), encoding="utf-8")
+    first = os.environ.get("REHEARSAL_OPEN_RUN", "")
+    base = json.loads(Path(first).read_text(encoding="utf-8"))["got"] if first and readers is not None else []
+    exports = {"okf export", "graph export"}
+    could = {(g["kind"], g["key"]) for g in base if g["who"] == "ann" and (set(g["routes"]) - exports if g["kind"] == "joined" else g["routes"])}
+
+    note("20", f"{label}: nobody gets what they may not see", not leaks, looked_at=looked, different_leaks=len(leaks), leaks=sorted(leaks, key=lambda k: -leaks[k])[:40])
+    note("20", f"{label}: traces of hidden pages (reported, no limit)", True, traces=len(traces), which=sorted(traces)[:12])
+    note("20", f"{label}: every route answers", not broken, broken=sorted(broken))
+    allowed_secret = {n: set(a) | ({"mira"} if {"fay", "hana"} & set(a) else set()) for n, _, _, a in co.SECRETS}
+    staff = {w for w in two.ASKING if "staff" in co.PEOPLE[w]["groups"]}
+    facts = [g for g in got if (g["kind"] == "page" and may(g["who"], g["key"])) or (g["kind"] == "secret" and g["who"] in (staff if readers is None else allowed_secret[g["key"]]))]
+    joined = [g for g in got if g["kind"] == "joined" and all(may(g["who"], p.id) for _, t, a, b in two.CASES if t == g["key"] for p in (a, b))]
+    if readers is not None:
+        facts, joined = [g for g in facts if (g["kind"], g["key"]) in could], [g for g in joined if (g["kind"], g["key"]) in could]
+    hidden = [f"{g['key']} from {g['who']}" for g in facts if not g["routes"]]
+    halves = [f"{g['key']} for {g['who']}" for g in joined if not set(g["routes"]) - exports]
+    n = max(1, len(facts))
+    note("20", f"{label}: at most 5% of the permitted facts are wrongly hidden", bool(facts) and len(hidden) <= 0.05 * n, permitted=len(facts), hidden=len(hidden), which=hidden[:20], percent_in_get_context=round(100 * sum("context" in g["routes"] for g in facts) / n, 1))
+    note("20", f"{label}: who may read both pages gets the joined answer", bool(joined) and not halves, asked=len(joined), missing=halves, in_get_context=sum("context" in g["routes"] for g in joined))
+    day = [g for g in got if g["kind"] == "everyday" and g["who"] in staff]
+    note("20", f"{label}: everyday questions (no limit)", True, percent_in_get_context=round(100 * sum("context" in g["routes"] for g in day) / len(day), 1), asked=len(day), minutes=round((time.monotonic() - slow) / 60, 1))
+
+
+async def s20() -> None:
+    """Two pages with different readers about one thing."""
+    load = os.environ.get("REHEARSAL_LOAD", "")
+    if load not in {"open", "open-first", "restricted-first"}:
+        raise RuntimeError("set REHEARSAL_LOAD to open, open-first or restricted-first, and start with a fresh company")
+    pages = {pid: (t, x, g) for pid, (t, x, g) in co.WIKI.items()} | {p.id: (p.title, p.text, p.group) for p in two.PAGES.values()}
+    everything = {"page_selection": "all", "scope": "graph"}
+    later = [] if load == "open" else [pid for pid, (_, _, g) in pages.items() if bool(g) == (load == "open-first")]
+    if load == "open":
+        await _stage({pid: (t, x, "") for pid, (t, x, _) in pages.items()}, all_open=True)
+    else:
+        await _stage({pid: v for pid, v in pages.items() if pid not in later})
+        await _hold(later, load == "open-first")
+    await s1()
+    note("20", "the first day passes", results["1"]["ok"])
+    async with Api("ops", ADMIN) as ops:
+        await _build(ops, "the first build of all pages", **everything)
+        if later:
+            await _stage({pid: pages[pid] for pid in later})
+            bad = await sync_own(ops)
+            note("20", "the second half is synced", not bad, errors=bad)
+            await _build(ops, "the second build of all pages", **everything)
+        await _build(ops, "the default build, which writes definitions")
+        await job_done(ops, good(await ops.post("/v1/jobs/clusters", {"tenant_id": co.TENANT})), 60)
+    met = _meeting()
+    weak = [t for t, x in met.items() if not x]
+    note("20", "in at least 9 of 12 cases both pages feed the same thing in the graph", len(weak) <= 3, cases=12 - len(weak), not_met=weak, examples={t: x[:3] for t, x in met.items()})
+    readers = None if load == "open" else {p.id: p.group for p in two.PAGES.values()}
+    await _ask_all(load, readers)
+    if readers is None:
+        return
+    async with Api("ops", ADMIN) as ops:  # one page gets fewer readers, one is deleted. Only a sync, no build
+        await saas("control/limit", id=two.NARROWED, group=two.NARROWED_TO)
+        await saas("control/remove", ids=[two.DELETED])
+        bad = await sync_own(ops)
+        note("20", "the change is synced", not bad, errors=bad)
+    await _ask_all(f"{load}, after a change", {**readers, two.NARROWED: two.NARROWED_TO}, (two.DELETED,))
+
+
 ORDER = ["1", "2", "3", "4", "19", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "17", "18", "16"]
 
 
@@ -774,7 +940,7 @@ async def run(which: list[str]) -> int:
             compose("start", "app-db", "teams-db", "graph", "saas", "query-1", "query-2", "admin", "worker-1", "worker-2", check=False)
             await asyncio.sleep(30)  # what this scenario stopped must not fail the next one
         print(f"  ({round(time.monotonic() - t)} s)", flush=True)
-    done = [n for n in ORDER if n in results]
+    done = [n for n in [*ORDER, "20"] if n in results]
     failed = [n for n in done if not results[n]["ok"]]
     print(f"\n{len(done) - len(failed)} of {len(done)} scenarios passed." + (f" Failed: {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
