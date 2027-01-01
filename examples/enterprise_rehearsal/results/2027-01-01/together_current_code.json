@@ -1,0 +1,186 @@
+{
+ "1": {
+  "checks": {
+   "the wiki can be checked before the first sync": {
+    "ok": true
+   },
+   "BrightCart's own systems are synced": {
+    "ok": true,
+    "errors": []
+   },
+   "topics are ready": {
+    "ok": true,
+    "seconds": 2,
+    "error": null
+   },
+   "no answer of the API shows a password": {
+    "ok": true
+   },
+   "time for the first day": {
+    "ok": true,
+    "minutes": 0.4
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 06:15:09"
+ },
+ "20": {
+  "checks": {
+   "the first day passes": {
+    "ok": true
+   },
+   "the first build of all pages ends without an error": {
+    "ok": true,
+    "minutes": 0.5,
+    "llm_calls": 502,
+    "error": null
+   },
+   "the default build, which writes definitions ends without an error": {
+    "ok": true,
+    "minutes": 0.1,
+    "llm_calls": 22,
+    "error": null
+   },
+   "in at least 9 of 12 cases both pages feed the same thing in the graph": {
+    "ok": true,
+    "cases": 12,
+    "not_met": [],
+    "examples": {
+     "Dario toaster": [
+      "Hartwell Metal",
+      "Dario toaster",
+      "Hartwell Metal PRODUCES Dario toaster"
+     ],
+     "Ripon repair shop": [
+      "Olive Marsh",
+      "Ripon repair shop"
+     ],
+     "refund-api": [
+      "team Checkout",
+      "refund-api",
+      "team Checkout RESPONSIBLE_FOR refund-api"
+     ],
+     "Derby office": [
+      "Derby office",
+      "Midlands"
+     ],
+     "Nimbus Staffing": [
+      "warehouse",
+      "Nimbus Staffing"
+     ],
+     "Exeter training center": [
+      "Petra Lowe",
+      "Exeter training center"
+     ],
+     "label-service": [
+      "Parcel Desk",
+      "label-service"
+     ],
+     "price-service": [
+      "price-service",
+      "tax-service",
+      "price-service REQUIRES tax-service"
+     ],
+     "Night Delivery": [
+      "Ines Calder",
+      "Night Delivery"
+     ],
+     "search-service": [
+      "Findability",
+      "search-service",
+      "Findability RESPONSIBLE_FOR search-service"
+     ],
+     "Carlisle depot": [
+      "Owen Pike",
+      "Carlisle depot"
+     ],
+     "Merlo armchair": [
+      "Northshore Textiles",
+      "Customer",
+      "Merlo armchair"
+     ]
+    }
+   },
+   "together: nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 4592,
+    "different_leaks": 0,
+    "leaks": []
+   },
+   "together: traces of hidden pages (reported, no limit)": {
+    "ok": true,
+    "traces": 0,
+    "which": []
+   },
+   "together: every route answers": {
+    "ok": true,
+    "broken": []
+   },
+   "together: at most 5% of the permitted facts are wrongly hidden": {
+    "ok": true,
+    "permitted": 104,
+    "hidden": 0,
+    "which": [],
+    "percent_in_get_context": 100.0
+   },
+   "together: who may read both pages gets the joined answer": {
+    "ok": true,
+    "asked": 8,
+    "missing": [],
+    "in_get_context": 8
+   },
+   "together: everyday questions (no limit)": {
+    "ok": true,
+    "percent_in_get_context": 100.0,
+    "asked": 140,
+    "minutes": 6.7
+   },
+   "the change is synced": {
+    "ok": true,
+    "errors": []
+   },
+   "together, after a change: nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 4592,
+    "different_leaks": 0,
+    "leaks": []
+   },
+   "together, after a change: traces of hidden pages (reported, no limit)": {
+    "ok": true,
+    "traces": 5,
+    "which": [
+     "page 880103 to hana on okf export",
+     "page 880108 to fay on okf export",
+     "page 880116 to ann on okf export",
+     "page 880120 to fay on clusters",
+     "page 880120 to mira on clusters"
+    ]
+   },
+   "together, after a change: every route answers": {
+    "ok": true,
+    "broken": []
+   },
+   "together, after a change: at most 5% of the permitted facts are wrongly hidden": {
+    "ok": true,
+    "permitted": 97,
+    "hidden": 0,
+    "which": [],
+    "percent_in_get_context": 100.0
+   },
+   "together, after a change: who may read both pages gets the joined answer": {
+    "ok": true,
+    "asked": 8,
+    "missing": [],
+    "in_get_context": 8
+   },
+   "together, after a change: everyday questions (no limit)": {
+    "ok": true,
+    "percent_in_get_context": 100.0,
+    "asked": 140,
+    "minutes": 6.3
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 06:29:33"
+ }
+}

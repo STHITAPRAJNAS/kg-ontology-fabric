@@ -163,6 +163,39 @@ A definition made from an open and a restricted page is hidden from people who m
 
 `together` was then run again with both versions. A page id inside a long random id was counted as a trace; that is corrected.
 
+### Result of 2027-01-01: passed
+
+The current code (`c38da7d`) holds all four rules in all loads. The code before the fix (`0a3b067`) fails. Model: `qwen3.8:27b` on Ollama.
+
+| | Current code | Before the fix |
+|---|---|---|
+| Open pages first | **0 leaks** in 9,120 answers | 1 leak |
+| Restricted pages first | **0** in 9,120 | 0 |
+| `together`, first time | **0** in 9,120 | 0 |
+| `together`, with all export formats | **0** in 9,184 | 10 different leaks |
+| `together-reversed`, with all export formats | **0** in 9,184 | 15 different leaks |
+| Permitted facts wrongly hidden | 0 of 104, and 0 of 97 after the change, in each load | the same |
+| Joined answers | 8 of 8 in each load | the same |
+| Cases in which both pages feed the same thing (open run) | 12 of 12 | |
+
+Each number of answers holds both rounds: after the load, and after one page was restricted and one deleted. In the open run, staff got 217 of 217 facts and 42 of 42 joined answers.
+
+**What the old code gave away,** always in the graph export: the amount 12,900 from a Finance page, to five who may not read it, and the code name TALON from a page of Human Resources, to five.
+
+**What this does not show**
+
+- Of the 12 new cases, only the one on price-service caught the old fault. In most others the pages meet on a thing, but the model did not write the same fact from both, or the sentence they share holds no secret. TALON is from a page that was there before. The secret second names did not become other names of the thing in the graph, so that kind was not really tested here. [Unit tests](../../tests/test_source_readers.py) cover it.
+- The first two loads asked for the graph as JSON-LD only, not in the other four formats.
+- No leak in these cases is not proof that there is none.
+
+**Traces in the current code.** After a page is deleted, its id stays in the topic groups until they are built again. Only people who could read the page before get it, without any text. The other traces in the files came up once in 57 questions each: in the OKF export, six digits of a time of day were the same as a page id. The check leaves these out now. In the open run, titles that are only the name of a thing were counted for gus; he got no content.
+
+**Scenarios 2, 5, 15 and 17 again:** 2, 5 and 15 passed. 17 passed the permissions check, 980 answers together with scenario 2, and failed the same check as before, because the default build does not read a page with 37 words.
+
+All files: [`results/2027-01-01`](results/2027-01-01).
+
+### How it was run
+
 To save time, a small program between the app and the model keeps the model's answers: the same request gets the same answer in all loads. So the loads differ in order and readers, and not by chance.
 
 ## Run it yourself

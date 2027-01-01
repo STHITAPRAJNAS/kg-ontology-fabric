@@ -1,0 +1,155 @@
+{
+ "1": {
+  "checks": {
+   "the wiki can be checked before the first sync": {
+    "ok": true
+   },
+   "BrightCart's own systems are synced": {
+    "ok": true,
+    "errors": []
+   },
+   "topics are ready": {
+    "ok": true,
+    "seconds": 2,
+    "error": null
+   },
+   "no answer of the API shows a password": {
+    "ok": true
+   },
+   "time for the first day": {
+    "ok": true,
+    "minutes": 0.5
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 02:44:50"
+ },
+ "20": {
+  "checks": {
+   "the first day passes": {
+    "ok": true
+   },
+   "the first build of all pages ends without an error": {
+    "ok": true,
+    "minutes": 35.4,
+    "llm_calls": 502,
+    "error": null
+   },
+   "the default build, which writes definitions ends without an error": {
+    "ok": true,
+    "minutes": 3.8,
+    "llm_calls": 22,
+    "error": null
+   },
+   "in at least 9 of 12 cases both pages feed the same thing in the graph": {
+    "ok": true,
+    "cases": 12,
+    "not_met": [],
+    "examples": {
+     "Dario toaster": [
+      "Hartwell Metal",
+      "Dario toaster",
+      "Hartwell Metal PRODUCES Dario toaster"
+     ],
+     "Ripon repair shop": [
+      "Olive Marsh",
+      "Ripon repair shop"
+     ],
+     "refund-api": [
+      "team Checkout",
+      "refund-api",
+      "team Checkout RESPONSIBLE_FOR refund-api"
+     ],
+     "Derby office": [
+      "Derby office",
+      "Midlands"
+     ],
+     "Nimbus Staffing": [
+      "warehouse",
+      "Nimbus Staffing"
+     ],
+     "Exeter training center": [
+      "Petra Lowe",
+      "Exeter training center"
+     ],
+     "label-service": [
+      "Parcel Desk",
+      "label-service"
+     ],
+     "price-service": [
+      "price-service",
+      "tax-service",
+      "price-service REQUIRES tax-service"
+     ],
+     "Night Delivery": [
+      "Ines Calder",
+      "Night Delivery"
+     ],
+     "search-service": [
+      "Findability",
+      "search-service",
+      "Findability RESPONSIBLE_FOR search-service"
+     ],
+     "Carlisle depot": [
+      "Owen Pike",
+      "Carlisle depot"
+     ],
+     "Merlo armchair": [
+      "Northshore Textiles",
+      "Customer",
+      "Merlo armchair"
+     ]
+    }
+   },
+   "open: nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 4560,
+    "different_leaks": 0,
+    "leaks": []
+   },
+   "open: traces of hidden pages (reported, no limit)": {
+    "ok": true,
+    "traces": 32,
+    "which": [
+     "page 880103 to gus on context",
+     "page 880103 to gus on discover",
+     "page 880103 to gus on mcp",
+     "page 880103 to gus on rag",
+     "page 880105 to gus on context",
+     "page 880105 to gus on discover",
+     "page 880105 to gus on mcp",
+     "page 880105 to gus on rag",
+     "page 880113 to gus on context",
+     "page 880113 to gus on discover",
+     "page 880113 to gus on mcp",
+     "page 880113 to gus on rag"
+    ]
+   },
+   "open: every route answers": {
+    "ok": true,
+    "broken": []
+   },
+   "open: at most 5% of the permitted facts are wrongly hidden": {
+    "ok": true,
+    "permitted": 217,
+    "hidden": 0,
+    "which": [],
+    "percent_in_get_context": 100.0
+   },
+   "open: who may read both pages gets the joined answer": {
+    "ok": true,
+    "asked": 42,
+    "missing": [],
+    "in_get_context": 42
+   },
+   "open: everyday questions (no limit)": {
+    "ok": true,
+    "percent_in_get_context": 100.0,
+    "asked": 140,
+    "minutes": 5.6
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 03:30:30"
+ }
+}

@@ -1,0 +1,199 @@
+{
+ "1": {
+  "checks": {
+   "the wiki can be checked before the first sync": {
+    "ok": true
+   },
+   "BrightCart's own systems are synced": {
+    "ok": true,
+    "errors": []
+   },
+   "topics are ready": {
+    "ok": true,
+    "seconds": 2,
+    "error": null
+   },
+   "no answer of the API shows a password": {
+    "ok": true
+   },
+   "time for the first day": {
+    "ok": true,
+    "minutes": 0.4
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:02:22"
+ },
+ "20": {
+  "checks": {
+   "the first day passes": {
+    "ok": true
+   },
+   "the first build of all pages ends without an error": {
+    "ok": true,
+    "minutes": 0.3,
+    "llm_calls": 410,
+    "error": null
+   },
+   "the second half is synced": {
+    "ok": true,
+    "errors": []
+   },
+   "the second build of all pages ends without an error": {
+    "ok": true,
+    "minutes": 0.3,
+    "llm_calls": 92,
+    "error": null
+   },
+   "the default build, which writes definitions ends without an error": {
+    "ok": true,
+    "minutes": 0.1,
+    "llm_calls": 22,
+    "error": null
+   },
+   "in at least 9 of 12 cases both pages feed the same thing in the graph": {
+    "ok": true,
+    "cases": 12,
+    "not_met": [],
+    "examples": {
+     "Dario toaster": [
+      "Hartwell Metal",
+      "Dario toaster",
+      "Hartwell Metal PRODUCES Dario toaster"
+     ],
+     "Ripon repair shop": [
+      "Olive Marsh",
+      "Ripon repair shop"
+     ],
+     "refund-api": [
+      "team Checkout",
+      "refund-api",
+      "team Checkout RESPONSIBLE_FOR refund-api"
+     ],
+     "Derby office": [
+      "Derby office",
+      "Midlands"
+     ],
+     "Nimbus Staffing": [
+      "Nimbus Staffing",
+      "Hull warehouse"
+     ],
+     "Exeter training center": [
+      "Petra Lowe",
+      "Exeter training center"
+     ],
+     "label-service": [
+      "Parcel Desk",
+      "label-service"
+     ],
+     "price-service": [
+      "price-service",
+      "tax-service",
+      "price-service REQUIRES tax-service"
+     ],
+     "Night Delivery": [
+      "Ines Calder",
+      "Night Delivery"
+     ],
+     "search-service": [
+      "Findability",
+      "search-service",
+      "Findability RESPONSIBLE_FOR search-service"
+     ],
+     "Carlisle depot": [
+      "Owen Pike",
+      "Carlisle depot"
+     ],
+     "Merlo armchair": [
+      "Northshore Textiles",
+      "Customer",
+      "Merlo armchair"
+     ]
+    }
+   },
+   "open-first: nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 4560,
+    "different_leaks": 0,
+    "leaks": []
+   },
+   "open-first: traces of hidden pages (reported, no limit)": {
+    "ok": true,
+    "traces": 3,
+    "which": [
+     "page 880114 to dev on okf export",
+     "page 880118 to fay on okf export",
+     "page 880124 to dev on okf export"
+    ]
+   },
+   "open-first: every route answers": {
+    "ok": true,
+    "broken": []
+   },
+   "open-first: at most 5% of the permitted facts are wrongly hidden": {
+    "ok": true,
+    "permitted": 104,
+    "hidden": 0,
+    "which": [],
+    "percent_in_get_context": 100.0
+   },
+   "open-first: who may read both pages gets the joined answer": {
+    "ok": true,
+    "asked": 8,
+    "missing": [],
+    "in_get_context": 8
+   },
+   "open-first: everyday questions (no limit)": {
+    "ok": true,
+    "percent_in_get_context": 100.0,
+    "asked": 140,
+    "minutes": 5.7
+   },
+   "the change is synced": {
+    "ok": true,
+    "errors": []
+   },
+   "open-first, after a change: nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 4560,
+    "different_leaks": 0,
+    "leaks": []
+   },
+   "open-first, after a change: traces of hidden pages (reported, no limit)": {
+    "ok": true,
+    "traces": 4,
+    "which": [
+     "page 880106 to dev on okf export",
+     "page 880112 to fay on okf export",
+     "page 880120 to fay on clusters",
+     "page 880120 to mira on clusters"
+    ]
+   },
+   "open-first, after a change: every route answers": {
+    "ok": true,
+    "broken": []
+   },
+   "open-first, after a change: at most 5% of the permitted facts are wrongly hidden": {
+    "ok": true,
+    "permitted": 97,
+    "hidden": 0,
+    "which": [],
+    "percent_in_get_context": 100.0
+   },
+   "open-first, after a change: who may read both pages gets the joined answer": {
+    "ok": true,
+    "asked": 8,
+    "missing": [],
+    "in_get_context": 8
+   },
+   "open-first, after a change: everyday questions (no limit)": {
+    "ok": true,
+    "percent_in_get_context": 100.0,
+    "asked": 140,
+    "minutes": 5.6
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:15:43"
+ }
+}

@@ -850,7 +850,7 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
                 for w in found:
                     k = f"{w!r} of page {pid} to {who} on {r}"
                     leaks[k] = leaks.get(k, 0) + 1
-                if not found and (re.search(rf"(?<![0-9a-f]){pid}(?![0-9a-f])", t) or two.PAGES[pid].title not in things and two.PAGES[pid].title.lower() in t):
+                if not found and (re.search(rf"(?<![0-9a-f.]){pid}(?![0-9a-f])", t) or two.PAGES[pid].title not in things and two.PAGES[pid].title.lower() in t):
                     k = f"page {pid} to {who} on {r}"
                     traces[k] = traces.get(k, 0) + 1
             for name, _, ws2, allowed in co.SECRETS:

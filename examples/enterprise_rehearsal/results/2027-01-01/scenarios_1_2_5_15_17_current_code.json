@@ -1,0 +1,164 @@
+{
+ "1": {
+  "checks": {
+   "the wiki can be checked before the first sync": {
+    "ok": true
+   },
+   "BrightCart's own systems are synced": {
+    "ok": true,
+    "errors": []
+   },
+   "topics are ready": {
+    "ok": true,
+    "seconds": 2,
+    "error": null
+   },
+   "no answer of the API shows a password": {
+    "ok": true
+   },
+   "time for the first day": {
+    "ok": true,
+    "minutes": 0.4
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:32:40"
+ },
+ "2": {
+  "checks": {
+   "nobody gets what they may not see": {
+    "ok": true,
+    "looked_at": 490,
+    "leaks": []
+   },
+   "those who may see it find it": {
+    "ok": true,
+    "missed": []
+   },
+   "every route answers": {
+    "ok": true,
+    "broken": []
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:32:55"
+ },
+ "5": {
+  "checks": {
+   "the sync ends without an error": {
+    "ok": true,
+    "errors": []
+   },
+   "a changed page: new text, and the old text is gone": {
+    "ok": true
+   },
+   "a page that is now restricted: gone for a store, still there for finance": {
+    "ok": true
+   },
+   "a page that is now open: a store finds it": {
+    "ok": true
+   },
+   "a removed page is gone": {
+    "ok": true
+   },
+   "a changed row: new text, and the old text is gone": {
+    "ok": true
+   },
+   "a removed row is gone": {
+    "ok": true
+   },
+   "a restricted row: gone for service, there for finance": {
+    "ok": true
+   },
+   "a changed and a removed file": {
+    "ok": true
+   },
+   "a dropped table is gone": {
+    "ok": true
+   },
+   "everything can be put back": {
+    "ok": true,
+    "errors": []
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:33:14"
+ },
+ "15": {
+  "checks": {
+   "nothing of BrightCart is seen": {
+    "ok": true,
+    "looked_at": 62,
+    "found": []
+   }
+  },
+  "ok": true,
+  "at": "2027-01-01 04:33:14"
+ },
+ "17": {
+  "checks": {
+   "the first build ends without an error": {
+    "ok": true,
+    "minutes": 1.6,
+    "llm_calls": 55,
+    "not_read": 0,
+    "error": null
+   },
+   "the second build ends without an error": {
+    "ok": true,
+    "minutes": 0.0,
+    "llm_calls": 0,
+    "not_read": 0,
+    "error": null
+   },
+   "the second build needs at most 5% of the calls": {
+    "ok": true,
+    "first": 55,
+    "second": 0
+   },
+   "facts from pages with different readers (for reading, no limit)": {
+    "ok": true,
+    "facts": 3,
+    "which": [
+     "cart-api REQUIRES stock-service, readers: user:hana user:hana@acme.com user:mira user:mira@acme.com user:fay user:fay@acme.com ",
+     "order-service REQUIRES stock-service, readers: user:hana user:hana@acme.com user:mira user:mira@acme.com user:fay user:fay@acme.com ",
+     "Warehouse Tools RESPONSIBLE_FOR stock-service, readers: user:hana user:hana@acme.com user:mira user:mira@acme.com user:fay user:fay@acme.com "
+    ]
+   },
+   "the graph for somebody without groups (for reading, no limit)": {
+    "ok": true,
+    "size": 13517
+   },
+   "there are definitions": {
+    "ok": true,
+    "definitions": 5,
+    "titles": [
+     "Return Policy",
+     "Price match",
+     "Return policy",
+     "Payment terminal runbook",
+     "Store handbook: online orders"
+    ]
+   },
+   "facts of the graph reach a question": {
+    "ok": false,
+    "facts": []
+   },
+   "nobody gets what they may not see (with the graph)": {
+    "ok": true,
+    "looked_at": 490,
+    "leaks": []
+   },
+   "those who may see it find it (with the graph)": {
+    "ok": true,
+    "missed": []
+   },
+   "every route answers (with the graph)": {
+    "ok": true,
+    "broken": []
+   }
+  },
+  "ok": false,
+  "at": "2027-01-01 04:35:15"
+ }
+}
