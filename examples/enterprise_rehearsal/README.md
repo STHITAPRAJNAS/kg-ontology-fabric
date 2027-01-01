@@ -154,6 +154,8 @@ Scenarios 2 and 17 had missed a leak, because hardly any two pages of BrightCart
 
 A definition made from an open and a restricted page is hidden from people who may read only the open one. That is how it is meant. What people get from `get_context` alone is reported apart.
 
+**Added after the code before the fix had run twice, and before any result of the code with the fix:** a fourth load, `together`. All pages are there from the start, each with its readers, and one build reads them all. The reason: with open and restricted pages in two builds, the old code leaked once in one order and not at all in the other, and the one leak came from older pages. The fault happens when one build joins two pages. None of the three loads had an open and a restricted page in the same build. The rule holds for this load too.
+
 To save time, a small program between the app and the model keeps the model's answers: the same request gets the same answer in all loads. So the loads differ in order and readers, and not by chance.
 
 ## Run it yourself

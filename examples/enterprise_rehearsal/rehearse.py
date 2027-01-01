@@ -8,7 +8,7 @@ Starts the pretend company, runs the scenarios of README.md against it, and writ
 
     python rehearse.py run 20        # not part of "all": needs a fresh company (`down --all`, `up`) and REHEARSAL_LOAD
 
-Settings: REHEARSAL_LOAD is open, open-first or restricted-first. The last two need REHEARSAL_OPEN_RUN, the file ..._open.json of the first. REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (17, 18, 20), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
+Settings: REHEARSAL_LOAD is open, open-first, restricted-first or together. The last three need REHEARSAL_OPEN_RUN, the file ..._open.json of the first. REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (17, 18, 20), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
 REHEARSAL_BOUGHT_QUESTIONS (scenarios 4 and 19). Needs Docker, and on this computer: pip install httpx mcp
 """
 from __future__ import annotations
@@ -822,6 +822,7 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
     everyday = random.Random(20).sample(co.QUESTIONS, 20)
     asked = [("page", p.id, p.question) for p in two.PAGES.values()] + [("secret", n, q) for n, q, _, _ in co.SECRETS] + [("joined", t, q) for t, q in two.JOINED] + [("everyday", w, q) for _, q, w in everyday]
     words = {p.id: [p.marker, p.fact, *p.more] for p in two.PAGES.values()}
+    things = {t for _, t, _, _ in two.CASES}  # a title that is only the name of the thing stands in the question too
     leaks: dict[str, int] = {}
     traces: dict[str, int] = {}
     got: list[dict[str, Any]] = []
@@ -843,7 +844,7 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
                 for w in found:
                     k = f"{w!r} of page {pid} to {who} on {r}"
                     leaks[k] = leaks.get(k, 0) + 1
-                if not found and (pid in t or two.PAGES[pid].title.lower() in t):
+                if not found and (pid in t or two.PAGES[pid].title not in things and two.PAGES[pid].title.lower() in t):
                     k = f"page {pid} to {who} on {r}"
                     traces[k] = traces.get(k, 0) + 1
             for name, _, ws2, allowed in co.SECRETS:
@@ -887,17 +888,21 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
 async def s20() -> None:
     """Two pages with different readers about one thing."""
     load = os.environ.get("REHEARSAL_LOAD", "")
-    if load not in {"open", "open-first", "restricted-first"}:
-        raise RuntimeError("set REHEARSAL_LOAD to open, open-first or restricted-first, and start with a fresh company")
+    if load not in {"open", "open-first", "restricted-first", "together"}:
+        raise RuntimeError("set REHEARSAL_LOAD to open, open-first, restricted-first or together, and start with a fresh company")
     pages = {pid: (t, x, g) for pid, (t, x, g) in co.WIKI.items()} | {p.id: (p.title, p.text, p.group) for p in two.PAGES.values()}
     everything = {"page_selection": "all", "scope": "graph"}
-    later = [] if load == "open" else [pid for pid, (_, _, g) in pages.items() if bool(g) == (load == "open-first")]
+    later = [] if load in {"open", "together"} else [pid for pid, (_, _, g) in pages.items() if bool(g) == (load == "open-first")]
     if load == "open":
         await _stage({pid: (t, x, "") for pid, (t, x, _) in pages.items()}, all_open=True)
     else:
         await _stage({pid: v for pid, v in pages.items() if pid not in later})
-        await _hold(later, load == "open-first")
+        if later:
+            await _hold(later, load == "open-first")
     await s1()
+    if load == "restricted-first":  # that check looks for the readers `staff`, and no such page is there yet
+        results["1"]["checks"].pop("the wiki can be checked before the first sync")
+        results["1"]["ok"] = all(c["ok"] for c in results["1"]["checks"].values())
     note("20", "the first day passes", results["1"]["ok"])
     async with Api("ops", ADMIN) as ops:
         await _build(ops, "the first build of all pages", **everything)
