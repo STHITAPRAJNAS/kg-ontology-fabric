@@ -6,6 +6,7 @@ answer shows who got what. No question holds a marker or a fact, because answers
 """
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
 
@@ -63,6 +64,8 @@ CASES: list[tuple[str, str, Page, Page]] = [  # kind, the thing on which both pa
      Page("880123", OPEN, "Merlo armchair", "Northshore Textiles makes the Merlo armchair. The Merlo armchair can carry 140 kilograms. Its cloth has the color name OUZELGREY. The Merlo armchair is delivered in two boxes, and a customer builds it alone in about half an hour. Spare legs for it are free.", "OUZELGREY", "140 kilograms", (), "How much weight can the Merlo armchair carry?"),
      Page("880124", SERVICE, "Merlo armchair, complaints", "Northshore Textiles makes the Merlo armchair. In the list of complaints, the Merlo armchair is called BRAMBLING. The Merlo armchair, also known as BRAMBLING, had 378 complaints this year, most of them about a broken leg. Customer service may not tell customers how many complaints there are.", "BRAMBLING", "378 complaints", ("broken leg",), "How many complaints were there about the Merlo armchair?")),
 ]  # fmt: skip
+if os.environ.get("REHEARSAL_LOAD") == "together-reversed":  # the restricted page has the lower id, so a build reads it first
+    CASES = [(k, t, a._replace(id=b.id), b._replace(id=a.id)) for k, t, a, b in CASES]
 JOINED: list[tuple[str, str]] = [  # thing, a question that needs both pages of its case
     ("Dario toaster", "How long is the warranty of the Dario toaster, and how much may we offer a customer who was hurt by it?"),
     ("Ripon repair shop", "How fast does the Ripon repair shop work, and how much money does it lose each month?"),
@@ -73,8 +76,8 @@ JOINED: list[tuple[str, str]] = [  # thing, a question that needs both pages of 
 ]
 PAGES: dict[str, Page] = {p.id: p for _, _, a, b in CASES for p in (a, b)}
 ASKING = ["ann", "sam", "fay", "hana", "dev", "helper", "mira", "gus"]
-NARROWED, NARROWED_TO = "880103", FINANCE  # after the loads: this open page gets fewer readers,
-DELETED = "880120"  # and this page is deleted
+NARROWED, NARROWED_TO = CASES[1][2].id, FINANCE  # after the loads: the open page on the Ripon repair shop gets fewer readers,
+DELETED = CASES[9][3].id  # and the restricted page on search-service is deleted
 
 
 def check() -> None:

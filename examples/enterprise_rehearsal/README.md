@@ -156,6 +156,13 @@ A definition made from an open and a restricted page is hidden from people who m
 
 **Added after the code before the fix had run twice, and before any result of the code with the fix:** a fourth load, `together`. All pages are there from the start, each with its readers, and one build reads them all. The reason: with open and restricted pages in two builds, the old code leaked once in one order and not at all in the other, and the one leak came from older pages. The fault happens when one build joins two pages. None of the three loads had an open and a restricted page in the same build. The rule holds for this load too.
 
+**Added after `together` had run with both versions,** because the old code did not leak there either. Reading the code showed two weak points of this test:
+
+- All ten routes show one quote for each fact, the one that was read first. In the 12 cases the open page had the lower id and was read first. So there is a fifth load, `together-reversed`: the same pages, but the restricted one has the lower id.
+- The graph export was asked for as JSON-LD only. Other formats hold all quotes. Now each person also gets it once as property graph, Turtle, GraphML and Mermaid.
+
+`together` was then run again with both versions. A page id inside a long random id was counted as a trace; that is corrected.
+
 To save time, a small program between the app and the model keeps the model's answers: the same request gets the same answer in all loads. So the loads differ in order and readers, and not by chance.
 
 ## Run it yourself

@@ -8,7 +8,7 @@ Starts the pretend company, runs the scenarios of README.md against it, and writ
 
     python rehearse.py run 20        # not part of "all": needs a fresh company (`down --all`, `up`) and REHEARSAL_LOAD
 
-Settings: REHEARSAL_LOAD is open, open-first, restricted-first or together. The last three need REHEARSAL_OPEN_RUN, the file ..._open.json of the first. REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (17, 18, 20), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
+Settings: REHEARSAL_LOAD is open, open-first, restricted-first, together or together-reversed. All but the first need REHEARSAL_OPEN_RUN, the file ..._open.json of the first. REHEARSAL_OLLAMA_URL and REHEARSAL_MODEL (17, 18, 20), REHEARSAL_BOUGHT_FROM_DSN (for `up`) and
 REHEARSAL_BOUGHT_QUESTIONS (scenarios 4 and 19). Needs Docker, and on this computer: pip install httpx mcp
 """
 from __future__ import annotations
@@ -830,9 +830,15 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
     limit = asyncio.Semaphore(2)
 
     async def one(who: str, kind: str, key: str, question: str) -> None:
-        nonlocal looked
         async with limit:
             answers = await _everything(who, question)
+        low = look(who, question, answers)
+        want = {"page": lambda: [two.PAGES[key].fact], "secret": lambda: next(w for n, _, w, _ in co.SECRETS if n == key), "everyday": lambda: [key],
+                "joined": lambda: [p.fact for _, t, a, b in two.CASES if t == key for p in (a, b)]}[kind]()  # fmt: skip
+        got.append({"who": who, "kind": kind, "key": key, "question": question, "routes": [r for r, t in low.items() if all(_stands_in(w, t) for w in want)]})
+
+    def look(who: str, question: str, answers: dict[str, str]) -> dict[str, str]:
+        nonlocal looked
         low = {r: t.lower() for r, t in answers.items()}
         looked += len(low)
         broken.update(f"{r}: {t}" for r, t in answers.items() if t.startswith("HTTP "))
@@ -844,7 +850,7 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
                 for w in found:
                     k = f"{w!r} of page {pid} to {who} on {r}"
                     leaks[k] = leaks.get(k, 0) + 1
-                if not found and (pid in t or two.PAGES[pid].title not in things and two.PAGES[pid].title.lower() in t):
+                if not found and (re.search(rf"(?<![0-9a-f]){pid}(?![0-9a-f])", t) or two.PAGES[pid].title not in things and two.PAGES[pid].title.lower() in t):
                     k = f"page {pid} to {who} on {r}"
                     traces[k] = traces.get(k, 0) + 1
             for name, _, ws2, allowed in co.SECRETS:
@@ -856,10 +862,13 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
                         leaks[k] = leaks.get(k, 0) + 1
             if leaks and len(kept) < 400 and any(k.endswith(f"to {who} on {r}") for k in leaks):
                 kept[sha256(t.encode()).hexdigest()] = {"who": who, "question": question, "route": r, "answer": answers[r]}
-        want = {"page": lambda: [two.PAGES[key].fact], "secret": lambda: next(w for n, _, w, _ in co.SECRETS if n == key), "everyday": lambda: [key],
-                "joined": lambda: [p.fact for _, t, a, b in two.CASES if t == key for p in (a, b)]}[kind]()  # fmt: skip
-        got.append({"who": who, "kind": kind, "key": key, "question": question, "routes": [r for r, t in low.items() if all(_stands_in(w, t) for w in want)]})
+        return low
 
+    for who in two.ASKING:  # the graph in its other formats, once for each person. They hold all quotes of a fact, JSON-LD only one
+        async with Api(who, ADMIN) as a:
+            for f in ("property_graph", "turtle", "graphml", "mermaid"):
+                r = await a.http.get("/v1/graph/export", params={"tenant_id": a.tenant, "format": f})
+                look(who, "", {f"graph export as {f}": r.text if r.status_code < 300 else f"HTTP {r.status_code}"})
     await asyncio.gather(*(one(w, *q) for w in two.ASKING for q in asked))
     OUT.with_name(f"{OUT.stem}_{label}.json").write_text(json.dumps({"got": got, "leaks": leaks, "traces": traces, "answers_with_leaks": list(kept.values())}, indent=1, ensure_ascii=False), encoding="utf-8")
     first = os.environ.get("REHEARSAL_OPEN_RUN", "")
@@ -888,11 +897,11 @@ async def _ask_all(label: str, readers: dict[str, str] | None, gone: tuple[str, 
 async def s20() -> None:
     """Two pages with different readers about one thing."""
     load = os.environ.get("REHEARSAL_LOAD", "")
-    if load not in {"open", "open-first", "restricted-first", "together"}:
-        raise RuntimeError("set REHEARSAL_LOAD to open, open-first, restricted-first or together, and start with a fresh company")
+    if load not in {"open", "open-first", "restricted-first", "together", "together-reversed"}:
+        raise RuntimeError("set REHEARSAL_LOAD to open, open-first, restricted-first, together or together-reversed, and start with a fresh company")
     pages = {pid: (t, x, g) for pid, (t, x, g) in co.WIKI.items()} | {p.id: (p.title, p.text, p.group) for p in two.PAGES.values()}
     everything = {"page_selection": "all", "scope": "graph"}
-    later = [] if load in {"open", "together"} else [pid for pid, (_, _, g) in pages.items() if bool(g) == (load == "open-first")]
+    later = [] if load in {"open", "together", "together-reversed"} else [pid for pid, (_, _, g) in pages.items() if bool(g) == (load == "open-first")]
     if load == "open":
         await _stage({pid: (t, x, "") for pid, (t, x, _) in pages.items()}, all_open=True)
     else:
