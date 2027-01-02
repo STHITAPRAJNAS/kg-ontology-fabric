@@ -2,7 +2,19 @@
 
 Short version, with how each test was made fair: [Benchmarks](./benchmarks.md).
 
-Last changed on 2026-12-30. One comparison was **measured** (ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
+Last changed on 2027-01-02. Two comparisons on this page were **measured** (Cognee, ontology-anything). The rest come from **published documents**, because the products need an AWS account or read other kinds of data. They support no claim that this project beats those products.
+
+## Cognee: a tie on permissions and joined answers
+
+Measured on 2027-01-02 with `qwen3:8b` for both, by a rule that was committed before the run. Twelve cases in which two pages with different readers speak about one thing, eight people, 57 questions each. Cognee 1.6.21 got one dataset for each set of readers. This project keeps one graph and the readers of each page.
+
+| | This project | Cognee |
+|---|---|---|
+| Leaks | 0 | 0 |
+| Permitted facts returned | 104 of 104 | 104 of 104 |
+| Questions that need two pages, both facts returned | 6 of 6 | 6 of 6 |
+
+A win needed at least two more joined answers than Cognee. Cognee gave all of them, so **this supports no claim that this project is safer or connects more**. The questions name the thing they ask about, which makes them easy for both. Rule, limits and raw answers: [scenario 20 with Cognee](../examples/enterprise_rehearsal/README.md#scenario-20-with-cognee).
 
 ## ontology-anything: measured on company pages
 

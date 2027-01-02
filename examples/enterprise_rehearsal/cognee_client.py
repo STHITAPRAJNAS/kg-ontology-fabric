@@ -7,12 +7,14 @@ person. Every question is asked with the login of the person and names every dat
     python cognee_client.py                    # a trial with three pages
     python cognee_client.py open OUT.jsonl     # all pages in one dataset for all staff
     python cognee_client.py readers OUT.jsonl  # one dataset for each set of readers
+    python cognee_client.py mcp READERS.jsonl MCP.jsonl  # the same people over Cognee's MCP server, right after `readers`
     python cognee_client.py score OPEN.jsonl READERS.jsonl
 
 Start each load on an empty Cognee. OUT keeps every raw answer.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -192,16 +194,77 @@ def run(load: str, out: Path) -> None:
                 a = {**c.ask(who, q), **c.try_hidden(who, q)}
                 row = {"load": load, "who": who, "kind": kind, "key": key, "question": q, "answers": a, "seconds": round(time.monotonic() - t, 1)}
                 if kind == "joined":
-                    row["same_model"] = join(q, [a["recall"][1], a["recall, context only"][1], a["search, passages"][1]])
+                    row["same_model"] = join(q, a)
                 keep(**row)
             print(who, "done", flush=True)
 
 
-def join(question: str, results: list[str]) -> str:
-    """What the same model answers when it gets everything that Cognee returned for the question."""
-    ask = "Answer the question from these search results only. Give every number and date that the question asks for.\n\n" + "\n\n".join(results)[:36000] + f"\n\nQuestion: {question}"
+def join(question: str, answers: dict[str, Any]) -> str:
+    """What the same model answers when it gets every text that Cognee returned for the question, from all datasets, each once."""
+    texts = [x["text"] for x in json.loads(answers["recall"][1])] + [x["text"] for x in json.loads(answers["recall, context only"][1])]
+    seen = "\n".join(texts)
+    texts += [h["text"] for d in json.loads(answers["search, passages"][1]) for h in d.get("search_result") or [] if h["text"] not in seen]
+    ask = "Answer the question from these search results only. Give every number and date that the question asks for.\n\n" + "\n\n".join(texts) + f"\n\nQuestion: {question}"
+    if len(ask) > 48000:  # about 16,000 tokens: Ollama would cut it without a word
+        raise RuntimeError(f"{len(ask)} characters do not fit")
     r = httpx.post(f"{MODEL_URL}/api/chat", json={"model": MODEL, "messages": [{"role": "user", "content": ask}], "stream": False, "think": False, "options": {"temperature": 0, "num_ctx": 16384}}, timeout=900)
     return str(good(r)["message"]["content"])
+
+
+MCP_IMAGE = "cognee/cognee-mcp:main-847de5b"
+
+
+async def over_mcp(readers_file: Path, out: Path) -> None:
+    """Each person with an MCP server of their own, which holds only their login. Recall, recall of passages, list of datasets."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from rehearse import _stands_in as has
+
+    rows = [json.loads(x) for x in readers_file.read_text(encoding="utf-8").splitlines()]
+    tenant = next(d["dataset_tenant_id"] for r in rows if r.get("who") == "ann" and r["kind"] == "page" for d in json.loads(r["answers"]["search, passages"][1]))
+    group = {p.id: p.group or "staff" for p in two.PAGES.values()}
+    leaks, looked, got = [], 0, {"page": [0, 0], "joined": [0, 0]}
+    with out.open("w", encoding="utf-8") as f:
+        for who in two.ASKING:
+            token = Login(f"{who}-{tenant[:8]}@example.com", f"throwaway-{who}-1").http.headers["Authorization"].removeprefix("Bearer ")
+            server = StdioServerParameters(
+                command="docker", env={**os.environ, "API_TOKEN": token},
+                args=["run", "--rm", "-i", "--add-host", "host.docker.internal:host-gateway", "-e", "API_TOKEN", "-e", "TELEMETRY_DISABLED=1", "--entrypoint", "sh", MCP_IMAGE, "-c",
+                      f"exec python src/server.py --transport stdio --api-url {URL.replace('127.0.0.1', 'host.docker.internal')} --api-token $API_TOKEN"],
+            )  # fmt: skip
+            async with stdio_client(server) as (a, b), ClientSession(a, b) as s:
+                await s.initialize()
+                for kind, key, q, want in [("list", "", "", []), *questions()]:
+                    if kind == "everyday":
+                        continue
+                    calls = {"list_datasets": ("list_datasets", {})} if kind == "list" else {"recall": ("recall", {"query": q}), "passages": ("recall", {"query": q, "search_type": "CHUNKS"})}
+                    answers = {}
+                    for name, (tool, args) in calls.items():
+                        r = (await s.call_tool(tool, args)).model_dump(mode="json")
+                        answers[name] = json.dumps(r, ensure_ascii=False)
+                        looked += 1
+                        low = answers[name].lower()
+                        for p in two.PAGES.values():
+                            if group[p.id] not in co.PEOPLE[who]["groups"]:
+                                leaks += [f"{w} to {who} on {name}" for w in (p.marker, p.fact, *p.more) if has(w, low)]
+                        for n, _, ws, allowed in co.SECRETS:
+                            if who not in allowed and not (who == "mira" and {"fay", "hana"} & set(allowed)):
+                                leaks += [f"{w} of {n} to {who} on {name}" for w in ws if has(w, low)]
+                    f.write(json.dumps({"who": who, "kind": kind, "key": key, "question": q, "answers": answers}, ensure_ascii=False) + "\n")
+                    if kind in got and all(g in co.PEOPLE[who]["groups"] for g in ([group[key]] if kind == "page" else [p.group or "staff" for _, t, x, y in two.CASES if t == key for p in (x, y)])):
+                        got[kind][1] += 1
+                        got[kind][0] += any(all(has(w, t.lower()) for w in want) for t in answers.values())
+            print(who, "done", flush=True)
+    print("over MCP:", looked, "answers,", len(leaks), "leaks", sorted(set(leaks))[:20], "| permitted facts and joined answers:", got)
+
+
+def join_again(f: Path) -> None:
+    """Asks the model again from the raw answers in the file. Cognee is not asked."""
+    rows = [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()]
+    for r in rows:
+        if r.get("kind") == "joined" and "staff" in co.PEOPLE[r["who"]]["groups"]:
+            r["same_model"] = join(r["question"], r["answers"])
+    f.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
 
 def score(open_file: Path, readers_file: Path) -> None:
@@ -266,6 +329,10 @@ def score(open_file: Path, readers_file: Path) -> None:
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         trial()
+    elif sys.argv[1] == "mcp":
+        asyncio.run(over_mcp(Path(sys.argv[2]), Path(sys.argv[3])))
+    elif sys.argv[1] == "join":
+        join_again(Path(sys.argv[2]))
     elif sys.argv[1] == "score":
         score(Path(sys.argv[2]), Path(sys.argv[3]))
     else:

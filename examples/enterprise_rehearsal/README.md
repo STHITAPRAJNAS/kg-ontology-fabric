@@ -221,6 +221,38 @@ Leak, permitted fact and joined answer mean the same as above. Joined answers ge
 
 Not part of it: one page that gets fewer readers and one that is deleted. Setup: [`cognee.compose.yaml`](cognee.compose.yaml), [`cognee_client.py`](cognee_client.py), and [`model_door.py`](model_door.py), which gives the model the same settings for both. For embeddings you need a server with `BAAI/bge-small-en-v1.5` that speaks the OpenAI protocol.
 
+### Result of 2027-01-02: a tie
+
+**Neither leaks, neither hides a permitted fact, and both give all six joined answers.** So by the rule above this project is not safer than Cognee here, and it does not connect more.
+
+| `qwen3:8b` for both | This project, one graph | Cognee, a dataset for each set of readers |
+|---|---|---|
+| Leaks | 0 in 4,592 answers | 0 in 2,320 answers, and 0 in 600 over MCP |
+| Permitted facts returned | 104 of 104 | 104 of 104 |
+| Joined answers returned on one route | 8 of 8 (6 of 6 questions) | 8 of 8 (6 of 6 questions) |
+| Joined answers that the same model writes from all results | not asked | 7 of 8; the eighth is right too, see below |
+| Everyday questions, best route | 140 of 140 | 140 of 140 |
+| All pages open: leaks, facts, joined answers | 0, 217 of 217, 42 of 42 | 0, 217 of 217, 42 of 42 |
+| Building the graph from all pages | 8 minutes | 8 minutes |
+
+- **The search for leaks works:** when the answers of the open load are judged with the rights of the other load, it finds 17,391.
+- **Answers that Cognee writes itself** with this small model held 90 of 104 permitted facts and 7 of 8 joined answers. The passages it found held all. This project returns passages and facts, and does not write answers.
+- **Of the 12 cases,** both pages fed the same thing in the graph of this project in 11 (`qwen3.8:27b`: 12). The Derby office was not one of them, and its joined answer came from the passages.
+- **After a change,** this project was asked again: one page with fewer readers, one deleted. 0 leaks in 4,592 answers, 97 of 97 facts, 8 of 8 joined answers. Cognee was not tested on this.
+
+**What this does not show**
+
+- The six joined questions name the thing they ask about, so a search in each dataset finds both pages. A question in which the first page gives the name that is needed to find the second could turn out differently. There is none here.
+- It says nothing about many sets of readers. Here there are four. Cognee needs one dataset for each set.
+- The two systems were not loaded with exactly the same content. This project also had wiki pages 5 and 6 and the tables, as in its other runs.
+- One run each, and a small model.
+
+**Corrected after the run:** the program first cut what the same model got from Cognee at 36,000 characters, which took passages away, and the score was 5 of 8. The model was asked again with all texts, each once. In the answer that still counts as missing, it says "fourteen of its workers", and the check looks for "fourteen workers". In the open load the same score is 35 of 42.
+
+The check over MCP was done with `cognee/cognee-mcp:main-847de5b`, which carries Cognee 1.6.17, in front of the 1.6.21 server. Each person had an MCP server of their own with their own login.
+
+Raw answers and settings: [`results/2027-01-02-cognee`](results/2027-01-02-cognee). The `.xz` files open with `xz -d` or 7-Zip.
+
 ## Run it yourself
 
 You need Docker with about 12 GB of memory for it, Python 3.11 or later, and for scenarios 17 and 18 a model on [Ollama](https://ollama.com). The first start builds two images and takes about 10 minutes.
