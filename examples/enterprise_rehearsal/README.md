@@ -198,6 +198,29 @@ All files: [`results/2027-01-01`](results/2027-01-01).
 
 To save time, a small program between the app and the model keeps the model's answers: the same request gets the same answer in all loads. So the loads differ in order and readers, and not by chance.
 
+## Scenario 20 with Cognee
+
+**This rule was committed before the full run.** Before it, only a trial with three pages and five people ran, to see whether the setup works. Results are added below, whatever they are.
+
+[Cognee](https://github.com/topoteretes/cognee) 1.6.21 is an open-source memory for AI agents. It builds a graph from documents and gives rights for each dataset. So a page with its own readers goes into a dataset of its own. This project keeps the readers of each page inside one graph. The question is what each way costs: leaks, hidden facts, or answers that need two pages.
+
+- **Content:** the same pages as scenario 20, each as a text file. Left out: wiki pages 5 and 6 (passwords, and an instruction for models) and the tables of the warehouse.
+- **Rights:** one role for each group, one dataset for each set of readers, one login for each of the eight people. Access control and login are switched on.
+- **Two loads, each on an empty Cognee:** everything in one dataset for all staff, then one dataset for each set of readers.
+- **Questions:** the same 57 to each person, always with the person's own login, naming every dataset that the person may read. Asked are recall, recall of the context only, and search for passages. Each person also names all datasets, names none, and asks for the graph of each dataset.
+- **Model:** `qwen3:8b`, because `qwen3.8:27b` does not fit on the graphics card of this computer. Scenario 20 runs again on this project with `qwen3:8b`, and only those results are compared.
+
+Leak, permitted fact and joined answer mean the same as above. Joined answers get two scores: both facts are in what Cognee returns on one route, and both facts are in what the same model answers when it gets everything that Cognee returned.
+
+| What happens | What may be said |
+|---|---|
+| This project passes, and gives at least 2 more of the 6 joined answers than the better score of Cognee | As safe as separate graphs on these cases, and it connects more |
+| Cognee leaks, and this project does not | Safer on these cases. The makers of Cognee are told before this is published |
+| The joined answers are closer than 2 | A tie |
+| This project leaks, or gives fewer joined answers | Cognee is better here, and this is written first |
+
+Not part of it: one page that gets fewer readers and one that is deleted. Setup: [`cognee.compose.yaml`](cognee.compose.yaml), [`cognee_client.py`](cognee_client.py), and [`model_door.py`](model_door.py), which gives the model the same settings for both. For embeddings you need a server with `BAAI/bge-small-en-v1.5` that speaks the OpenAI protocol.
+
 ## Run it yourself
 
 You need Docker with about 12 GB of memory for it, Python 3.11 or later, and for scenarios 17 and 18 a model on [Ollama](https://ollama.com). The first start builds two images and takes about 10 minutes.
